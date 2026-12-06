@@ -3,6 +3,7 @@
 #include "mod/gd_compat.hpp"
 #include "mod/dp_bridge.hpp"
 #include "mod/plan_io.hpp"
+#include "mod/resume_store.hpp"
 #include "mod/callverify.hpp"
 #include "mod/hwwatch.hpp"
 #include "mod/profsample.hpp"
@@ -26,6 +27,8 @@ inline void addTrigShadowArgs() {
 
 // Everything a panel-started session has in common, whichever mode it is.
 inline void uiSessionBase(int levelId) {
+    resumestore::g_active = false;    // only a menu Solve (below) saves a partial, and only it can go on from one
+    resumestore::g_resumed = false;
     resetSessionState();
     resetSecsolveSession();
     g_cfg = Config{};
@@ -45,6 +48,16 @@ inline std::string uiSolutionPath(int levelId, bool coins) {
            + (coins ? "_coins.txt" : "_dp.txt");
 }
 
+// What shapes a Solve's plan besides the level: the settings a saved partial is only good for (resume_store.hpp).
+inline std::string resumeSettingsText() {
+    return "coins=" + std::to_string(g_uiCoins ? 1 : 0)
+           + ";glitch=" + std::to_string(g_uiGlitchMode) + ";sec=" + std::to_string(g_uiSecSolve ? 1 : 0)
+           + ";search=" + std::to_string(g_uiSearch);
+}
+inline std::string resumeKeyFor(int levelId) {
+    return resumestore::keyText(levelId, resumestore::g_uiLevelHash, Mod::get()->getVersion().toVString(), resumeSettingsText());
+}
+
 inline bool uiConfigureSession(int levelId) {
     if (g_uiMode == UI_MODE_SOLVE) {
         // Solve mode: no plan yet -- the mod is about to make one. The level is held still
@@ -52,6 +65,22 @@ inline bool uiConfigureSession(int levelId) {
         uiSessionBase(levelId);
         g_cfg.dpSolve = true;
         addTrigShadowArgs();   // what loadConfig adds for a cfg-driven solve (shadowOn() needs dpSolve, set just above)
+        // A Solve from the play menu keeps its deepest plan as it goes (repair.hpp, resumestore::save), and goes on from the saved one
+        // when the player chose that at Start. The settings read just above are the ones the key is made of.
+        resumestore::g_active = resumestore::g_uiLevelHash != 0;
+        if (resumestore::g_active) {
+            resumestore::g_key = resumeKeyFor(levelId);
+            if (resumestore::g_uiContinue) {
+                long long deathT = -1;
+                std::string why;
+                if (resumestore::find(levelId, resumestore::g_key, deathT, why) == resumestore::Found::Usable) {
+                    g_cfg.dpSeedPlan = resumestore::planFile(levelId);
+                    resumestore::g_resumed = true;
+                    log::info("panel: solve lv{} goes on from the saved partial solution (deepest death t={})", levelId, deathT);
+                }
+            }
+        }
+        resumestore::g_uiContinue = false;
         // The overlays shown: F1 does not hide them while solving, so a solve must not inherit them
         // hidden from a replay (session_hotkeys.hpp, F1).
         if (g_overlayHidden) {
@@ -616,6 +645,10 @@ inline void pollCommandFileImpl(const std::string& cmd) {
 inline bool loadDpCfg(const std::string& key, const std::string& val) {
     if (key == "callverify") { callverify::g_on = (val == "1"); return true; }   // callverify.hpp: the serve command `call`; off by default
     if (key == "dpshadowstep") { g_cfg.dpShadowStep = (val == "0") ? std::string() : val; return true; }   // config.hpp dpShadowStep; `all` by default (`0` = off)
+    if (key == "dpcamfloor") { g_cfg.dpCamFloor = (val == "1"); return true; }   // config.hpp dpCamFloor; off by default
+    if (key == "dpevraised") { g_cfg.dpEvRaised = (val == "1"); return true; }   // config.hpp dpEvRaised; on by default
+    if (key == "dpevpre") { g_cfg.dpEvPre = (val == "1"); return true; }   // config.hpp dpEvPre; on by default
+    if (key == "xtrackcampos") { g_cfg.xtrackCamPos = (val == "1"); return true; }   // config.hpp xtrackCamPos; off by default
     if (key == "dpselftest") g_cfg.dpSelfTest = (val == "1");
     else if (key == "dpsolve") {
         g_cfg.dpSolve = (val == "1");
@@ -639,6 +672,7 @@ inline bool loadDpCfg(const std::string& key, const std::string& val) {
     else if (key == "dprejoinfull") g_cfg.dpRejoinFull = (val == "1");
     else if (key == "offboardfree") g_cfg.offBoardFree = (val == "1");
     else if (key == "offboardband") g_cfg.offBoardBand = (val == "1");
+    else if (key == "offboardstand") g_cfg.offBoardStand = (val == "1");
     else if (key == "dpmaxiters") cfgNum(key, val, g_cfg.dpMaxIters);
     else if (key == "dpcapenvrepeat") cfgNum(key, val, g_cfg.dpCapEnvRepeat);
     else if (key == "dpmissedportalrepeat") cfgNum(key, val, g_cfg.dpMissedPortalRepeat);
@@ -675,6 +709,8 @@ inline bool loadDpCfg(const std::string& key, const std::string& val) {
     else if (key == "dpseccaptiers") cfgNum(key, val, g_cfg.dpSecCapTiers);
     else if (key == "dpsecstate") g_cfg.dpSecState = (val == "1");
     else if (key == "dpneedspeed") g_cfg.dpNeedSpeed = (val == "1");
+    else if (key == "dpneedgmod") g_cfg.dpNeedGmod = (val == "1");
+    else if (key == "orbalias3643") solver::g_aliasOrb3643 = (val == "1");
     else if (key == "dpsecsolved") g_cfg.dpSecSolved = (val == "1");
     else if (key == "dpsecrecaway") g_cfg.dpSecRecAway = (val == "1");
     else if (key == "dpsecreuse") g_cfg.dpSecReuse = (val == "1");
@@ -682,6 +718,7 @@ inline bool loadDpCfg(const std::string& key, const std::string& val) {
     else if (key == "dpsecboxwait") g_cfg.dpSecBoxWait = (val == "1");
     else if (key == "dpsecrungprior") cfgNum(key, val, g_cfg.dpSecRungPrior);
     else if (key == "dpsecwallbudget") cfgNum(key, val, g_cfg.dpSecWallBudget);
+    else if (key == "dpsecexhaustskip") cfgNum(key, val, g_cfg.dpSecExhaustSkip);
     else if (key == "dpunseenfirst") g_cfg.dpUnseenFirst = (val == "1");
     else if (key == "dpseedpickups") g_cfg.dpSeedPickups = (val == "1");
     else if (key == "dpseedrings") g_cfg.dpSeedRings = (val == "1");
@@ -697,6 +734,10 @@ inline bool loadDpCfg(const std::string& key, const std::string& val) {
     else if (key == "stagecuts") g_cfg.stageCuts = val;
     else if (key == "stagecutcheck") cfgNum(key, val, g_cfg.stageCutCheck);
     else if (key == "stagecutwindow") cfgNum(key, val, g_cfg.stageCutWindow);
+    else if (key == "stageauto") cfgNum(key, val, g_cfg.stageAuto);
+    else if (key == "stageautoobjs") cfgNum(key, val, g_cfg.stageAutoObjs);
+    else if (key == "stageautometric") cfgNum(key, val, g_cfg.stageAutoMetric);
+    else if (key == "stageautogate") cfgNum(key, val, g_cfg.stageAutoGate);
     else if (key == "stagebreak") cfgNum(key, val, g_cfg.stageBreak);
     else if (key == "slicegiveupcopy") g_cfg.sliceGiveUpCopy = (val == "1");
     else if (key == "slicecount") g_cfg.sliceCount = (val == "1");
@@ -727,6 +768,7 @@ inline bool loadDpCfg(const std::string& key, const std::string& val) {
             writeResult("cfg: dprotseed=" + val + " is not one of off|A|E|F|S|T - left off");
     }
     else if (key == "dprotseedanchor") g_cfg.dpRotSeedAnchor = (val != "0");
+    else if (key == "dprotseedhead") g_cfg.dpRotSeedHead = (val == "1");
     else if (key == "dpsnapshot") g_cfg.dpSnapshot = (val == "1");
     else if (key == "dpcheck") g_cfg.dpCheck = (val == "1");
     else if (key == "dpcheckobs") g_cfg.dpCheckObs = (val == "1");
@@ -745,6 +787,7 @@ inline bool loadDpCfg(const std::string& key, const std::string& val) {
     else if (key == "dpphaseprof") g_cfg.dpPhaseProf = (val == "1");
     else if (key == "memcensus") g_cfg.memCensus = (val == "1");
     else if (key == "dpmodelreanchor") g_cfg.dpModelReanchor = std::atoi(val.c_str());
+    else if (key == "dpmrhorizon") g_cfg.dpMrHorizon = std::atoi(val.c_str());
     else if (key == "dpspentorb") {}   // always on since 2026-09-26; accepted so old cfgs parse
     else if (key == "dpwatchfired") {
         g_cfg.dpWatchFired.clear();
@@ -808,6 +851,15 @@ inline bool loadTraceCfg(const std::string& key, const std::string& val) {
     if (key == "rngearly") {   // config.hpp: the pin also right after resetLevel stores the clock seed (default ON since 11-07, seed kRngEarlySeed; rngearly=0 = off: the pin changes what a level with a start-of-attempt draw plays)
         // "1" = on with the built-in seed kRngEarlySeed (the default); a decimal N > 1 = on with N as the in-reset seed (an experiment); "0" or anything else = off
         g_rngEarlySeed = rngEarlyParse(val);
+        return true;
+    }
+    if (key == "attemptprelude") {
+        g_attemptPrelude = std::atoi(val.c_str());
+        g_attemptPreludeCfg = g_attemptPrelude;
+        return true;
+    }
+    if (key == "attemptpreludeauto") {
+        g_attemptPreludeAuto = (val != "0");
         return true;
     }
     if (key == "attemptone") {
@@ -1104,6 +1156,7 @@ inline bool loadCfgKeys1(const std::string& key, const std::string& val) {
     else if (key == "endpurge") g_endPurge = (val == "1");
     else if (key == "endburn") g_endzoneBurnOn = (val == "1");
     else if (key == "syncprobe") g_syncProbe = (val == "1");
+    else if (key == "endprof") g_endProf = (val == "1");
     // Start with the iteration map already drawn, or explicitly not. For filming and for the
     // replay-watching tools, which cannot press a key. The seek bar under it is always there
     // and has no key of its own.
@@ -1609,10 +1662,17 @@ inline void loadConfig(const std::string& file = "") {
         if (key == "voidband") { g_cfg.voidBand = (val == "1"); continue; }
         if (key == "voidcredit") { g_cfg.voidCredit = (val == "1"); continue; }
         if (key == "skydeath") { g_cfg.skyDeath = (val == "1"); continue; }
+        if (key == "skydeathkeep") { g_cfg.skyDeathKeep = (val == "1"); continue; }
         if (key == "wallkeyself") { g_cfg.wallKeySelf = (val == "1"); continue; }
+        if (key == "repeatonly") { g_cfg.repeatOnly = (val == "1"); continue; }
+        if (key == "repeatgrow") { g_cfg.repeatGrow = (val == "1"); continue; }
+        if (key == "stallfixed") { g_cfg.stallFixed = (val == "1"); continue; }
+        if (key == "stallproofcheck") { g_cfg.stallProofCheck = (val == "1"); continue; }
+        if (key == "stallproof") { g_cfg.stallProof = (val == "1"); continue; }
         if (key == "dpsecfirst") { g_cfg.dpSecFirst = (val == "1"); continue; }
         if (key == "stallbound") { g_cfg.stallBound = (val == "1"); continue; }
         if (key == "uishow") { g_cfg.uiShow = val; continue; }
+        if (key == "uiresume") { g_cfg.uiResume = val; continue; }
         // Test hook, cfg `f10auto=<s>,<s>,...`: the mod presses F10 itself at those seconds after the showing starts (a replay's
         // first frame, or the solve's clear), through the key's own poll (session_hotkeys.hpp), for the checks that cannot send a key.
         if (key == "f10auto") {
@@ -1675,6 +1735,7 @@ inline void loadConfig(const std::string& file = "") {
         if (key == "cpflightnodewatch") { g_cfg.cpFlightNodeWatch = val; continue; }
         if (key == "slicenotouch") { g_cfg.sliceNoTouch = (val == "1"); continue; }
         if (key == "slicetriggers") { g_cfg.sliceTriggers = (val == "1"); continue; }
+        if (key == "slicealiasgroups") { g_cfg.sliceAliasGroups = (val == "1"); continue; }
         if (key == "slicekeepgroups") { g_cfg.sliceKeepGroups = (val == "1"); continue; }
         if (key == "sliceuids") { g_cfg.sliceUids = (val == "1"); continue; }
         if (key == "slicefirstref") { g_cfg.sliceFirstRef = (val == "1"); continue; }
@@ -1693,6 +1754,7 @@ inline void loadConfig(const std::string& file = "") {
         if (key == "secp2extras") { secsolve::g_p2Extras = (val == "1"); continue; }
         if (key == "secdriftwhere") { g_cfg.secDriftWhere = (val == "1"); continue; }
         if (key == "dpcaptiers") { cfgNum(key, val, g_cfg.dpCapTiers); continue; }
+        if (key == "dpbandwin") { cfgNum(key, val, g_cfg.dpBandWin); continue; }
         if (key == "dpsectierfirst") { cfgNum(key, val, g_cfg.dpSecTierFirst); continue; }
         if (key == "dpsecmaxback") { cfgNum(key, val, g_cfg.dpSecMaxBack); continue; }
         if (key == "sectrail") { secsolve::g_trailClear = (val == "1"); continue; }
@@ -1773,8 +1835,30 @@ inline void loadConfig(const std::string& file = "") {
         g_cfg.enabled, g_cfg.levelId, g_cfg.maxAttempts, g_cfg.inputs.size());
 }
 
+// cfg endprof: the wall time of the segments of a function on the render thread, one result line when it returns (off: nothing is read or written).
+struct EndLap {
+    const char* name;
+    std::chrono::steady_clock::time_point t0, last;
+    std::string s;
+    explicit EndLap(const char* n) : name(n), t0(std::chrono::steady_clock::now()), last(t0) {}
+    void lap(const char* what) {
+        if (!g_endProf) return;
+        const auto n = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(n - last).count();
+        if (ms >= 0.5) { char b[64]; snprintf(b, sizeof(b), " %s=%.1f", what, ms); s += b; }
+        last = n;
+    }
+    ~EndLap() {
+        if (!g_endProf) return;
+        char b[96];
+        snprintf(b, sizeof(b), "endprof: %s total=%.1fms", name, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        writeResult(std::string(b) + s);
+    }
+};
+
 inline void endSession(const std::string& why) {
     if (g_sessionOver) return;
+    EndLap lap("endSession");
     // The loop's rate as a section handoff saved it: only a handoff in THIS session may use it
     // for the prefix replay (the fast loop in hooks_gamelayer), not a cfg-driven section run in
     // the next one.
@@ -1785,6 +1869,7 @@ inline void endSession(const std::string& why) {
     // The search's run ends with the session, HOWEVER it ended, and says so (dp_bridge runEnd): a
     // run left open is the carry-over the next level's start refuses.
     writeResult(dpbridge::runEnd());
+    lap.lap("runEnd");
     // The iteration map, HOWEVER the session ended.
     //
     // It used to be written from two places only -- the clear, and giveUp -- which between them
@@ -1800,6 +1885,7 @@ inline void endSession(const std::string& why) {
     // file the map at the moment it is complete, next to the solution, rather than at teardown.
     if (itermap::save(g_cfg.levelId, why == "level_complete"))
         writeResult("dpsolve: itermap saved -> " + itermap::pathFor(g_cfg.levelId));
+    lap.lap("itermapSave");
     // Where a slice (level_slice.hpp) left the session: which level was in play at the end.
     {
         const std::string s = levelslice::summary();
@@ -1835,7 +1921,9 @@ inline void endSession(const std::string& why) {
         hookdepth::format(d, sizeof(d));
         writeResult(std::string("hookdepth:") + (d[0] ? d : " (all 1)"));
     }
+    lap.lap("beforeCensus");
     writeResult(fxCensus("session_end"));
+    lap.lap("fxCensus");
     // Sound and notifications: both are things the operator reports as "it did X", and both are
     // otherwise invisible in a log. `whileSolving` counts what audio::silent() let through before
     // the showing began; `notifyForced` counts the notifications the mod had to re-arm or take
@@ -1972,19 +2060,36 @@ inline void endSession(const std::string& why) {
     // so a level that has one says whether its prediction matched the game.
     if (areaenv::g_objects > 0 || areaenv::g_unenveloped > 0 || areaenv::solverKills() > 0)
         writeResult(areaenv::summary());
+    lap.lap("counters");
     restoreProgress();
+    lap.lap("restoreProgress");
+    // The record audit: the line's counters now, the game's whole save (the snapshot, ~0.4 s on the render thread) either now (a harness reads the
+    // lines at once) or a few frames later (an interactive run: the clear screen / menu is not held up by it). The two lines come out the same either way.
     {
         // The counters above are a fixed list; the audit reads everything the game would save, so a key not on the list still stops this line
         // from saying `none`.
-        std::string rec = progressDiff(g_progressAtStart, sampleProgress(g_progressLevel));
-        const std::string audit = gate::memaudit::levelRecordChanges();
-        if (!audit.empty()) rec = (rec == "none" ? std::string() : rec + " ") + audit;
-        writeResult("level record changed: " + rec + " (restored " + std::to_string(g_progressRestores) + ")");
+        const std::string progDiff = progressDiff(g_progressAtStart, sampleProgress(g_progressLevel));
+        const std::string restored = std::to_string(g_progressRestores);
+        lap.lap("progressDiff");
+        auto audit = [progDiff, restored](const gate::memaudit::Snap* given) {
+            EndLap al("endAudit");
+            // ONE snapshot for both questions below (nothing changes between them): the game's save string is serialised once, not twice. A deferred audit is handed the snapshot its run took (record_gate.hpp runPending).
+            const bool haveBase = gate::memaudit::g_haveStart && gate::memaudit::g_start.valid;
+            const gate::memaudit::Snap own = (!given && haveBase) ? gate::memaudit::take() : gate::memaudit::Snap();
+            const gate::memaudit::Snap& snap = given ? *given : own;
+            al.lap("snapshot");
+            std::string rec = progDiff;
+            const std::string a = gate::memaudit::levelRecordChanges(haveBase ? &snap : nullptr);
+            if (!a.empty()) rec = (rec == "none" ? std::string() : rec + " ") + a;
+            writeResult("level record changed: " + rec + " (restored " + restored + ")");
+            // ...and the same question asked of everything the game would save, not just the level's own
+            // counters: a record kept under a key nothing here knows about shows up in this one.
+            gate::memaudit::report("session end", haveBase ? &snap : nullptr);
+        };
+        if (!g_cfg.quitWhenDone && !suite::active() && !g_serveMode) gate::memaudit::defer(audit);
+        else audit(nullptr);
     }
-    // ...and the same question asked of everything the game would save, not just the level's own
-    // counters: a record kept under a key nothing here knows about shows up in this one.
-    gate::memaudit::report("session end");
-    // rngfix: resets that had already drawn from the trigger seed before it was put back (see
+    lap.lap("auditScheduled");    // rngfix: resets that had already drawn from the trigger seed before it was put back (see
     // rngFixAfterReset). Non-zero means some trigger fired inside the reset itself.
     if (g_rngFix) writeResult("rngfix: trigger seed drawn inside a reset " +
                               std::to_string(g_rngDrawnInReset) + " times; early pin written " + std::to_string(g_rngEarlyPins) + " times, missed " + std::to_string(g_rngEarlyMissed) + " (cfg rngearly " + (g_rngEarlySeed != 0 ? "on, seed " + std::to_string(g_rngEarlySeed) : std::string("off")) + ")");
@@ -2014,6 +2119,7 @@ inline void endSession(const std::string& why) {
     // Corridor clearance table (cfg clearance=1). Written out from the samples gathered during
     // the run
     clearance::write(g_cfg.levelId);
+    lap.lap("clearance");
     // Tally of idle spinning while dead
     if (deadstat::g_total > 0) {
         char buf[224];
@@ -2045,19 +2151,24 @@ inline void endSession(const std::string& why) {
     // ...and stop a search still running, subscribed or not. Its answer belongs to a session that
     // is over, and while it runs it holds the job slot that the next level's Solve queues behind
     // (dpsolve::start).
+    lap.lap("toRender");
     dpbridge::cancelSearch(true);
+    lap.lap("cancelSearch");
     // ...and the memory the solving held, which nothing reads from here on (repair.hpp
     // releaseSolveMemory; a search that has not stopped yet keeps it, and leaving the level asks
     // again).
     if (g_solveMemHeld) dpsolve::releaseSolveMemory("session end");
+    lap.lap("releaseMem");
     dpsolve::memCensus("session end");   // cfg memcensus (print only)
     // cfg profsample: the report is written here, not at the next frame -- a session that ends the process
     // (quitwhendone) has no next frame
     profsample::stopAndReport("session end");
     hwwatch::disarm(std::string(DATA_DIR));   // cfg hwwatch: the debug register comes off the thread
+    lap.lap("profAndHw");
     g_sessionOver = true;
     writeResult("session_end: " + why);
     flushAll();
+    lap.lap("flushAll");
     if (grouptrace::g_wt.is_open()) grouptrace::g_wt.flush();
     if (grouptrace::g_ws.is_open()) grouptrace::g_ws.flush();   // cfg wscale / gtscaleoff
     if (grouptrace::g_so.is_open()) grouptrace::g_so.flush();   // cfg wtrace: the rows of the attempt GD started after the last death (a worker is stopped, not closed)
@@ -2065,6 +2176,7 @@ inline void endSession(const std::string& why) {
     // (performance), and the next session's openFiles fails
     if (g_trace.is_open()) g_trace.close();
     if (g_dump.is_open()) g_dump.close();
+    lap.lap("closeFiles");
     // A manual end via F9 does not close the game: we only want to stop the analysis, and
     // taking the whole process down would require a restart. Return to the menu via GD's own
     // exit path (onQuit).

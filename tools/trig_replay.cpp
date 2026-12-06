@@ -193,7 +193,7 @@ bool areaScaleOpt = false;             // --areascale: run the Area Scale trigge
         else if (a == "--remapchain") remapChain = true;
         else if (a == "--pickup") { pickupTrig = true; orbHeld = orbObb = orbMode = orbDelayOpt = true; }   // the measured Toggle Orb rule (push + contact path, oriented box, the spider's 27 x 27); --orbplain below turns them off again
         else if (a == "--orbplain") { orbHeld = orbObb = orbMode = orbDelayOpt = false; }
-        else if (a == "--scale") scaleTrig = true;
+        else if (a == "--scale") { scaleTrig = true; dp::gdtrig::g_collectSclMoved = true; }
         else if (a == "--areascale") areaScaleOpt = true;
     else if (a == "--settingsinert") settingsInertOpt = true;
     else if (a == "--camlock") camLockOpt = true;
@@ -207,7 +207,7 @@ bool areaScaleOpt = false;             // --areascale: run the Area Scale trigge
         else if (a == "--orbhalf") orbHalf = std::atof(argv[++i]);   // the player's half size for a Toggle Orb, times vsize (collisionCheckObjects tests the 27 x 27 object rect: 13.5), 0 = the 30 x 30 touch rect
         else if (a == "--orbdbg") { orbDbgUid = std::atoi(argv[++i]); orbDbgFrom = std::atoll(argv[++i]); orbDbgTo = std::atoll(argv[++i]); }
         else if (a == "--sizeuid") sizeDbgUid = std::atoi(argv[++i]);   // with --from / --upto: the shadow's Area Scale factors of one object next to the game's w / h
-        else if (a == "--orbdelay") orbDelayOpt = true;   // the ordered delays of a chain a Toggle Orb starts one step later (c130820269)
+        else if (a == "--orbdelay") orbDelayOpt = true;   // the ordered delays of a chain a Toggle Orb starts one step later (c<custom>)
         else if (a == "--orbmode") orbMode = true;   // the player's box for a Toggle Orb is the mode's own (the spider's is 27 x 27)
         else if (a == "--orbobb") orbObb = true;   // a rotated Toggle Orb is tested by its oriented box (SAT) instead of the bounding box
         else if (a == "--orbheld") orbHeld = true;   // a click fires a Toggle Orb the player is on, and so does a button already held when the player reaches it (until the button is released)
@@ -259,7 +259,7 @@ bool areaScaleOpt = false;             // --areascale: run the Area Scale trigge
         px = cur; py = curY; camRows = curCam;
     }
     {   // dump.csv, wtrace.csv and trigfire.csv must be one flight: the last attempt of each follows the same player. A trigfire row (tick T, px) is the player's x as the dump has it at tick T + 1 (T itself for a call made before the player's update); the recording
-        // (wtrace) cannot run longer than the dump. A mix-up (a recording of one flight with a dump of another: c144489282, 3,589 ticks against 3,540) gave a convincing wrong timeline once.
+        // (wtrace) cannot run longer than the dump. A mix-up (a recording of one flight with a dump of another: c<custom>, 3,589 ticks against 3,540) gave a convincing wrong timeline once.
         std::string why;
         const long long lastDump = px.empty() ? 0 : px.rbegin()->first;
         if (px.empty()) why = "dump.csv holds no rows";

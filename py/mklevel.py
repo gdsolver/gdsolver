@@ -51,6 +51,8 @@ import json
 import math
 from pathlib import Path
 
+from gdtas.tickrate import TICKS_PER_SECOND
+
 # ---- Object IDs (all from the measured table in objpalette.py) ----
 BLOCK = 1
 SPIKE = 8
@@ -173,6 +175,28 @@ def header(start_mode: str = "cube", mini: bool = False, speed: int = 0,
 # this, not a physics bug.
 # cy=75 (top=90) is flush with the world ground, so paving it blocks no path.
 PAVE_X = 60000.0
+
+
+# Which tick's scale GD sizes a hitbox by, per way a Scale (2067) is started: one saw (round), one block and one portal (plain
+# rects) per group, scaled about a centre object, far above the run. x: x-crossed, 0.5 s; spawn: a Spawn trigger crossed at its x
+# fires a spawn-triggered Scale; now: x-crossed, duration 0. Instrument only: the player just runs under it; the sizes are read from
+# GD's moving-geometry record.
+def build_scaletick() -> str:
+    objs = floor_run(0, 2700.0)
+    for k, (way, tx) in enumerate((("x", 450.0), ("spawn", 1050.0), ("now", 1650.0))):
+        g, c, s = 10 + 10 * k, 11 + 10 * k, 12 + 10 * k
+        ox = tx + 240.0
+        objs.append(obj(1705, ox - 90.0, 480.0, extra={57: str(g)}))
+        objs.append(obj(BLOCK, ox, 480.0, extra={57: str(g)}))
+        objs.append(obj(P_CUBE, ox + 90.0, 480.0, extra={57: str(g)}))
+        objs.append(obj(BLOCK, ox, 600.0, extra={57: str(c)}))
+        scale = {51: str(g), 71: str(c), 10: "0" if way == "now" else "0.5", 150: "1.5", 151: "1.5"}
+        if way == "spawn":
+            objs.append(obj(1268, tx, 105.0, extra={51: str(s), 63: "0"}))
+            objs.append(obj(2067, tx, 900.0, extra={**scale, 57: str(s), 62: "1", 87: "1"}))
+        else:
+            objs.append(obj(2067, tx, 105.0, extra=scale))
+    return header() + ";" + ";".join(objs) + ";"
 
 
 def floor_run(x0: float, x1: float, y: float = GROUND_Y,
@@ -6860,6 +6884,49 @@ def build_gravtrig2() -> str:
     return header() + ";" + ";".join(objs) + ";"
 
 
+# --- Touch-triggered Gravity trigger inside a dual: whom does it write? -----------------
+# --dualgravtouch (dp) gives the second body the value of a touch-triggered Gravity trigger player 1 meets. The trigger names its players by m_targetPlayer1 / m_targetPlayer2
+# (keys 138 / 200); with neither it writes both bodies (EffectGameObject::triggerObject 0x4a5f30). This rig measures it in a dual that starts dual (header kA8): player 1 on the
+# floor, player 2 on the ceiling of a 150 px corridor, a touch Gravity trigger on the floor in player 1's path only (a 30 x 30 box at the floor, player 2 is on the ceiling), then a
+# yellow pad on the floor and a flipped one on the ceiling at one x launch both bodies, so each body's arc shows the gravity it has. Units: no target (both), player 1 only, player 2
+# only, and a control with no trigger. A crossing Gravity x1 puts the value back at the unit's end. Zero input.
+GDT_PITCH = 40 * GRID
+
+
+def gravdualtouch_unit(x: float, who: str, value: float) -> tuple[list[str], float, dict]:
+    objs: list[str] = []
+    # No ceiling: a dual that starts dual puts player 2 on the level's mirror axis (y 345, its floor 360) and player 1 on the ground; a flipped yellow pad at 355 launches player 2 downward.
+    ceil = GROUND_TOP + 270.0
+    x_end = x + GDT_PITCH
+    x_pad = x + 16 * GRID
+    x_trig = x_pad + 10.0   # in the arc: player 1 rises through the box about 8 ticks after the pad; player 2, mirrored, passes 60 px above it
+    if who != "none":
+        extra = {K_GRAV_VALUE: f"{value:g}", K_TOUCH: "1"}
+        if who == "p1":
+            extra[138] = "1"
+        elif who == "p2":
+            extra[200] = "1"
+        objs.append(obj(GRAV_TRIG, x_trig, 190.0, extra=extra))
+    objs.append(obj(PAD_YELLOW, x_pad, GROUND_TOP + 5.0))
+    objs.append(obj(PAD_YELLOW, x_pad, ceil - 5.0, flip_y=True))   # (y 355)
+    x_back = x_end - 3 * GRID
+    objs.append(obj(GRAV_TRIG, x_back, 200.0, extra={K_GRAV_VALUE: "1"}))
+    meta = {"x0": x, "x1": x_end, "who": who, "value": value, "trig_x": x_trig, "pad_x": x_pad, "back_x": x_back,
+            "t_trig": tick_at(x_trig), "t_pad": tick_at(x_pad)}
+    return objs, x_end, meta
+
+
+def build_gravdualtouch() -> str:
+    objs: list[str] = []
+    x = 300.0
+    for who in ("none", "both", "p1", "p2"):
+        u, x, meta = gravdualtouch_unit(x, who, 2.0)
+        objs += u
+        UNITS.append(meta)
+    objs += floor_run(0, x + 300.0)
+    PLAN.append((0, 0))
+    return header(dual=True) + ";" + ";".join(objs) + ";"
+
 # --- Teleport orb (id 3027) ------------------------------------------------
 # Read from the binary: PlayerObject::ringJump (0x398c00) sends a ring of
 # GameObjectType 46 to GJBaseGameLayer::teleportPlayer (0x20fdb0) with the
@@ -7042,7 +7109,7 @@ def followy_unit(x: float, i: int, mode: str = "cube", speed: float = 1.0,
                  delay: float = 0.0, offset: int = 0, vmax: float = 0.0,
                  presses: tuple[tuple[int, int], ...] = ((4, 3), (12, 3)),
                  marks: tuple[float, ...] = (105.0,), portal: str | None = None,
-                 portal_y: float = 300.0) -> tuple[list[str], float, dict]:
+                 portal_y: float = 300.0, dur: float = 2.0) -> tuple[list[str], float, dict]:
     """One 1814 fired on crossing, its group's markers behind it, and presses at
     (cells after the trigger, ticks held). With `portal`, a mode portal of that
     kind joins the group 16 cells ahead, starting at `portal_y`."""
@@ -7055,7 +7122,7 @@ def followy_unit(x: float, i: int, mode: str = "cube", speed: float = 1.0,
     x_t = x + 8 * GRID
     g = 200 + i
     # 2 s: over within the unit (480 ticks, 623 px at 1x), so each unit's trigger runs alone
-    props: dict[int, str] = {K_TARGET: str(g), K_DURATION: "2", K_FY_SPEED: f"{speed:g}"}
+    props: dict[int, str] = {K_TARGET: str(g), K_DURATION: f"{dur:g}", K_FY_SPEED: f"{speed:g}"}
     if delay:
         props[K_FY_DELAY] = f"{delay:g}"
     if offset:
@@ -7075,7 +7142,7 @@ def followy_unit(x: float, i: int, mode: str = "cube", speed: float = 1.0,
         PLAN.append((tp, 1))
         PLAN.append((tp + hold, 0))
     meta = {"x0": x, "x1": x + FY_PITCH, "mode": mode, "group": g, "speed": speed,
-            "delay": delay, "offset": offset, "vmax": vmax, "dur": 2, "trig_x": x_t,
+            "delay": delay, "offset": offset, "vmax": vmax, "dur": 2 if dur == 2.0 else dur, "trig_x": x_t,
             "marks": [[x_t - (2 + k) * GRID, my] for k, my in enumerate(marks)],
             "portal": portal, "portal_x": x_p, "portal_y": portal_y if portal else None,
             "presses": [list(p) for p in presses], "t_pad": t_trig}
@@ -7097,6 +7164,24 @@ def build_followy() -> str:
         dict(speed=10.0),
         dict(mode="ship", presses=ship, portal="cube"),
         dict(marks=(300.0, 60.0)),
+    ]
+    objs: list[str] = []
+    x = 300.0
+    for i, kw in enumerate(units):
+        u, x, meta = followy_unit(x, i, **kw)
+        objs += u
+        UNITS.append(meta)
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_followyend() -> str:
+    """Follow Player Y, where a command's end leaves its objects: two markers 240 px apart under a command too short or too slow to close
+    them (speed 0.05 for 0.5 s; 0.2 for 0.1 s; 1 for 0.05 s), then a second of flight with no command. Does an object keep closing on the
+    player once the command is over?"""
+    units = [
+        dict(speed=0.05, dur=0.5, marks=(300.0, 60.0)),
+        dict(speed=0.2, dur=0.1, marks=(300.0, 60.0)),
+        dict(speed=1.0, dur=0.05, marks=(300.0, 60.0)),
     ]
     objs: list[str] = []
     x = 300.0
@@ -7230,7 +7315,7 @@ def build_p2orb() -> str:
         objs.append(obj(YELLOW_ORB, x, P2_CEIL - 75.0))
     # presses meant to meet the orbs: P1 only at the first x, P2 only at the second, both at the third (ticks are for the 1x speed: x / 311 * 240)
     for x, mask in ((1500.0, 1), (2700.0, 2), (3900.0, 3)):
-        t = int(x / 311.6 * 240.0)
+        t = int(x / 311.6 * TICKS_PER_SECOND)
         PLAN.append((t - 6, mask))
         PLAN.append((t + 14, 0))
     UNITS.append({"what": "p2orb", "orbs": [[1500, "both lanes", 1], [2700, "both lanes", 2], [3900, "both lanes", 3]]})
@@ -7244,6 +7329,474 @@ def build_p2death() -> str:
     PLAN.append((0, 0))
     UNITS.append({"what": "p2death", "spikes": [[1800, "floor lane"], [4200, "ceiling lane"]]})
     return header(dual=True, two_player=True) + ";" + ";".join(objs) + ";"
+
+
+# ---- a game event raised inside a dual: does an Event trigger (3604) hear it, and whose -------------------------------------------
+#   p2event         a two-player dual with a yellow orb in each lane at four x. Two Event triggers at the start, one listening for
+#   p2event_1pdual  OrbActivated (8) and one for the yellow orb's own event (34), no extra IDs; each spawns a multi-activate Move that
+#                   pushes its marker block 30 units to the right per call (grouptrace). The presses: P1 alone at the first x, P2
+#                   alone at the second, both on one tick at the third, P1 and then P2 a few ticks apart at the fourth.
+#                   What the game is asked: is a listener called for a ring fired inside a dual, for player 2's as for player 1's,
+#                   and once or twice when both fire on one step. p2event_1pdual: a single-player dual (one button for both bodies).
+TRIG_EVENT = 3604
+P2EVENT_X = (1500.0, 2700.0, 3900.0, 5100.0)
+
+
+def build_p2event(two_player: bool = True) -> str:
+    objs = _p2_run(7200.0)
+    for x in P2EVENT_X:   # at each body's own height: a body running on its floor / ceiling is on the orb when the press comes (an orb at jump height took no press: the press began on the ground and was spent on the jump)
+        objs.append(obj(YELLOW_ORB, x, GROUND_TOP + 15.0))
+        objs.append(obj(YELLOW_ORB, x, P2_CEIL - 15.0))
+    for k, ev in enumerate((8, 34)):
+        marker, chain = 100 + k, 200 + k
+        y = 600.0 + 60.0 * k   # far above both bodies' lanes
+        objs.append(obj(TRIG_EVENT, 300.0 + 30.0 * k, y, extra={K_TARGET: str(chain), 36: "1", 430: str(ev)}))
+        objs.append(obj(TRIG_MOVE, 150.0, y, extra={K_GROUPS: str(chain), K_TARGET: str(marker), K_MOVE_X: "30", K_MOVE_Y: "0",
+                                                    K_DURATION: "0", 62: "1", 87: "1"}))
+        objs.append(obj(BLOCK, 1500.0, y, extra={K_GROUPS: str(marker)}))
+        UNITS.append({"unit": k, "event": ev, "event_trigger_x": 300.0 + 30.0 * k, "chain_group": chain, "marker_group": marker})
+    # the presses that meet the orbs (ticks for the 1x speed, x / 311.6 * 240): P1, P2, both on one tick, then P1 and P2 four ticks apart
+    presses = []
+    for x, masks in zip(P2EVENT_X, ((1,), (2,), (3,), (1, 2))):
+        t = int(x / 311.6 * TICKS_PER_SECOND)
+        if len(masks) == 1:
+            presses.append((t, t + 14, masks[0]))
+        else:
+            presses.append((t - 2, t + 14, masks[0]))
+            presses.append((t + 2, t + 14, masks[1]))
+    for t in sorted({t for a, b, _ in presses for t in (a, b)}):
+        PLAN.append((t, sum(m for m in (1, 2) if any(a <= t < b and mask & m for a, b, mask in presses))))
+    UNITS.append({"what": "p2event", "two_player": int(two_player), "orbs_x": list(P2EVENT_X), "presses": [list(p) for p in presses]})
+    return header(dual=True, two_player=two_player) + ";" + ";".join(objs) + ";"
+
+
+# ---- a Timer (3614), a mode portal's event, a dash ring's DashStart: what the game does, counted by marker blocks --------------------
+#   timer     a Touch trigger (1595) spawns a group with two Timers, each of which spawns a multi-activate Move pushing its marker 30
+#             units: A (item 7, stop 1.05 s, modifier 1), B (item 8, stop 0.5 s, modifier 2, "don't override"). Presses at 480 and 600.
+#             Read of the game (FUN_14036db30 / startTimer): A is set back by the second press and spawns once, 252 counts after it;
+#             B spawns 60 counts after the first press and never again (it stands at its stop time and is not set back).
+#   evportal  a spider portal and then a cube portal on the floor; Event triggers for PortalSpider (32) and PortalNormal (26).
+#             Read: each marker moves once, in the pass the body takes the portal.
+#   evdash    two dash rings at the body's height, each pressed and held; Event triggers for DashStart (23), DashStop (24) and
+#             DashOrb (41). Read: 41 and 23 once per ring; 24 at each release (not made by the shadow).
+TRIG_TIMER, DASH_ORB = 3614, 1704
+
+
+def _marker(objs, k, y, chain):
+    marker = 100 + k
+    objs.append(obj(TRIG_MOVE, 150.0, y, extra={K_GROUPS: str(chain), K_TARGET: str(marker), K_MOVE_X: "30", K_MOVE_Y: "0",
+                                                K_DURATION: "0", 62: "1", 87: "1"}))
+    objs.append(obj(BLOCK, 1500.0, y, extra={K_GROUPS: str(marker)}))
+    return marker
+
+
+def build_timer() -> str:
+    objs = floor_run(0, 7200.0)
+    objs.append(obj(TRIG_TOUCH, 300.0, 600.0, extra={K_TARGET: "200", 81: "0", 82: "1"}))
+    for k, (item, stop, mod, extra) in enumerate(((7, "1.05", "1", {}), (8, "0.5", "2", {468: "1"}))):
+        chain = 201 + k
+        y = 660.0 + 60.0 * k
+        objs.append(obj(TRIG_TIMER, 330.0 + 30.0 * k, y, extra={K_GROUPS: "200", K_TARGET: str(chain), 62: "1", 87: "1", 36: "1", 80: str(item),
+                                                               473: stop, 474: "1", 470: mod, **extra}))
+        m = _marker(objs, k, y, chain)
+        UNITS.append({"unit": k, "item": item, "stop": float(stop), "mod": float(mod), "dont_override": int(468 in extra), "marker_group": m})
+    for t0 in (480, 600):
+        PLAN.append((t0, 1))
+        PLAN.append((t0 + 15, 0))
+    UNITS.append({"what": "timer", "presses": [480, 600], "tap_x": 300.0})
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def _fire_marker(objs, x, y, chain, marker):
+    """A block of group `marker` that a spawn-triggered Move standing in group `chain` at (x, y) shifts 30 px the step the group is spawned: grouptrace shows the tick."""
+    objs.append(obj(TRIG_MOVE, x, y, extra={K_GROUPS: str(chain), K_TARGET: str(marker), K_MOVE_X: "30", K_MOVE_Y: "0", K_DURATION: "0", 62: "1", 87: "1"}))
+    objs.append(obj(BLOCK, 3000.0 + 60.0 * (marker - 100), 900.0, extra={K_GROUPS: str(marker)}))
+
+
+def build_gravord() -> str:
+    """A touch Spawn with Spawn Ordered (441) whose group holds two spawn-triggered Gravity triggers 330 px apart: x0.5 at once, x1 again 330 / 311.58 s later
+    (254 steps). No input; yellow pads before the touch (gravity 1), right after it (0.5) and after the second trigger (1 again) show the value in the arc.
+    Markers 100 / 101 move with each trigger. A custom level's start: the game's gravityMod is 0.52 from the touch and 1 again 254 ticks on; the model kept 0.52."""
+    objs = floor_run(0, 3000.0)
+    chain = 300
+    objs.append(obj(1268, 600.0, GROUND_TOP + 15.0, extra={K_TARGET: str(chain), K_TOUCH: "1", 441: "1"}))
+    for k, (gx, val) in enumerate(((-75.0, "0.5"), (255.0, "1"))):
+        objs.append(obj(GRAV_TRIG, gx, 600.0, extra={K_GROUPS: str(chain), K_GRAV_VALUE: val, 62: "1", 87: "1"}))
+        _fire_marker(objs, gx, 660.0, chain, 100 + k)
+    for px in (420.0, 690.0, 1140.0):
+        objs.append(obj(PAD_YELLOW, px, GROUND_TOP + 5.0))
+    PLAN.append((0, 0))
+    UNITS.append({"what": "gravord", "touch_x": 600.0, "grav_x": [-75.0, 255.0], "values": [0.5, 1.0], "pads_x": [420.0, 690.0, 1140.0],
+                  "t_touch": tick_at(600.0 - 30.0), "delay_steps": 330.0 / 311.58 * 240.0})
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_gravord2() -> str:
+    """calib_gravord without the markers: the touch Spawn's group holds the two Gravity triggers and NOTHING the level's geometry feels. That is the custom level's form -- and what the model
+    reads differently: a touch trigger whose chain moves nothing is no touch box of the trigger shadow's, so its timeline is never told the touch and the delayed trigger (x1, 254 steps on) never
+    fires; the one with no delay is taken by the touch box of the gravity rule. Same pads, same places as calib_gravord."""
+    objs = floor_run(0, 3000.0)
+    chain = 300
+    objs.append(obj(1268, 600.0, GROUND_TOP + 15.0, extra={K_TARGET: str(chain), K_TOUCH: "1", 441: "1"}))
+    for gx, val in ((-75.0, "0.5"), (255.0, "1")):
+        objs.append(obj(GRAV_TRIG, gx, 600.0, extra={K_GROUPS: str(chain), K_GRAV_VALUE: val, 62: "1", 87: "1"}))
+    for px in (420.0, 690.0, 1140.0):
+        objs.append(obj(PAD_YELLOW, px, GROUND_TOP + 5.0))
+    PLAN.append((0, 0))
+    UNITS.append({"what": "gravord2", "touch_x": 600.0, "grav_x": [-75.0, 255.0], "values": [0.5, 1.0], "pads_x": [420.0, 690.0, 1140.0],
+                  "t_touch": tick_at(600.0 - 30.0), "delay_steps": 330.0 / 311.58 * 240.0})
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_tpord2() -> str:
+    """calib_gravord2 with Teleport triggers: a touch Spawn with Spawn Ordered whose group holds two spawn-triggered Teleports (x kept) 330 px apart and NOTHING the geometry feels -- to y=300 at
+    once and to y=500 again 330 / 311.58 s later (254 steps). The undelayed one is the model's touch box (--tptouch); the delayed one is left to the trigger shadow's timeline, which in a level
+    that supplies no object was never stepped (--timelinealone covers the Gravity form: calib_gravord2)."""
+    objs = floor_run(0, 3000.0)
+    chain = 310
+    objs.append(obj(1268, 600.0, GROUND_TOP + 15.0, extra={K_TARGET: str(chain), K_TOUCH: "1", 441: "1"}))
+    for k, (gx, ty) in enumerate(((-75.0, 300.0), (255.0, 500.0))):
+        g = 311 + k
+        objs.append(obj(TELEPORT_TRIG, gx, 600.0, extra={K_GROUPS: str(chain), K_TARGET: str(g), K_IGNORE_X: "1", 62: "1", 87: "1"}))
+        objs.append(obj(TP_MARK, 660.0, ty, extra={K_GROUPS: str(g), 170: "9"}))
+    PLAN.append((0, 0))
+    UNITS.append({"what": "tpord2", "touch_x": 600.0, "tp_x": [-75.0, 255.0], "to_y": [300.0, 500.0], "t_touch": tick_at(600.0 - 30.0), "delay_steps": 330.0 / 311.58 * 240.0})
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_ordkeyed() -> str:
+    """Which member of an ordered Spawn's group gives x0 when the members carry a channel (170) or an order value (115). Each unit: a crossing Spawn with Spawn
+    Ordered whose group holds two spawn-triggered Moves, A at x=-195 and B at x=-225, each shifting its own marker. The ordered body runs the group's array as it
+    stands: the first member runs at once and gives x0, a later one waits (x - x0) / 311.58 s (23 steps for 30 px), at once when that is not positive. So B first
+    means A's marker moves 23 steps after B's; A first means both move on the crossing.
+      unit 0  no keys (the control)            unit 1  A channel 2, B channel 0 (a custom level's start: the game runs B at once and A 23 ticks later)
+      unit 2  A channel 0, B channel 2         unit 3  A order 1, B order 2          unit 4  A order 2, B order 1"""
+    objs = floor_run(0, 3000.0)
+    forms = (({}, {}), ({170: "2"}, {}), ({}, {170: "2"}), ({115: "1"}, {115: "2"}), ({115: "2"}, {115: "1"}))
+    for k, (ka, kb) in enumerate(forms):
+        g = 320 + k
+        sx = 600.0 + 300.0 * k
+        objs.append(obj(1268, sx, 600.0 + 60.0 * k, extra={K_TARGET: str(g), 441: "1"}))
+        for j, (mx, keys) in enumerate(((-195.0, ka), (-225.0, kb))):
+            marker = 120 + 2 * k + j
+            objs.append(obj(TRIG_MOVE, mx, 1200.0 + 60.0 * (2 * k + j), extra={K_GROUPS: str(g), K_TARGET: str(marker), K_MOVE_X: "30", K_MOVE_Y: "0", K_DURATION: "0",
+                                                                             62: "1", 87: "1", **keys}))
+            objs.append(obj(BLOCK, 3000.0 + 60.0 * (marker - 100), 900.0, extra={K_GROUPS: str(marker)}))
+        UNITS.append({"unit": k, "spawn_x": sx, "t_cross": tick_at(sx), "a": {"x": -195.0, "marker": 120 + 2 * k, "keys": {str(q): v for q, v in ka.items()}},
+                      "b": {"x": -225.0, "marker": 121 + 2 * k, "keys": {str(q): v for q, v in kb.items()}}})
+    PLAN.append((0, 0))
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_gravtwo() -> str:
+    """Two spawn-triggered Gravity triggers of one group fired by one touch Spawn with no delay and no order: which value is in force on the next tick. The game
+    runs a group's triggers one after the other, so the later one's value stands; which is later is the group array's order. Four units, no input, a yellow pad
+    right after each touch to show the value in the arc and a crossing Gravity x1 before the next unit:
+      unit 0  x0.5 placed first (x=-75), x2 second (x=-45)        unit 1  x2 first (x=-75), x0.5 second (x=-45)
+      unit 2  x0.5 at x=-45 placed first, x2 at x=-75 second      unit 3  the same two at one x (-75), x0.5 placed first
+    (units 0 / 2 tell placing order from x order.)"""
+    objs = floor_run(0, 4500.0)
+    forms = (((-75.0, "0.5"), (-45.0, "2")), ((-75.0, "2"), (-45.0, "0.5")), ((-45.0, "0.5"), (-75.0, "2")), ((-75.0, "0.5"), (-75.0, "2")))
+    for k, pair in enumerate(forms):
+        g = 330 + k
+        sx = 600.0 + 900.0 * k
+        objs.append(obj(1268, sx, GROUND_TOP + 15.0, extra={K_TARGET: str(g), K_TOUCH: "1"}))
+        for j, (gx, val) in enumerate(pair):
+            objs.append(obj(GRAV_TRIG, gx, 600.0 + 60.0 * (2 * k + j), extra={K_GROUPS: str(g), K_GRAV_VALUE: val, 62: "1", 87: "1"}))
+        objs.append(obj(PAD_YELLOW, sx + 120.0, GROUND_TOP + 5.0))
+        objs.append(obj(GRAV_TRIG, sx + 600.0, 200.0, extra={K_GRAV_VALUE: "1"}))
+        UNITS.append({"unit": k, "touch_x": sx, "pad_x": sx + 120.0, "reset_x": sx + 600.0, "first": {"x": pair[0][0], "value": float(pair[0][1])},
+                      "second": {"x": pair[1][0], "value": float(pair[1][1])}})
+    PLAN.append((0, 0))
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_gravorb2() -> str:
+    """A Toggle Orb (1594: activate 56, spawn only 504) that activates a group of TWO spawn-triggered Gravity triggers, pressed on the ground: which value the game
+    has on the next row. The custom level this form comes from has one trigger in the group; with two, the timeline fires both after the step and the state has
+    to take the last one's value (calib_gravtwo, the same pair behind a touch Spawn, goes through the touch box instead). Four units, one press on each orb, a
+    crossing Gravity x1 before the next:
+      unit 0  x0.5 at x=-75, x2 at x=-45       unit 1  x2 at x=-75, x0.5 at x=-45       unit 2  x0.5 at x=-45 placed first, x2 at x=-75       unit 3  one trigger, x0.5"""
+    objs = floor_run(0, 4500.0)
+    forms = (((-75.0, "0.5"), (-45.0, "2")), ((-75.0, "2"), (-45.0, "0.5")), ((-45.0, "0.5"), (-75.0, "2")), ((-75.0, "0.5"),))
+    for k, members in enumerate(forms):
+        g = 340 + k
+        sx = 600.0 + 900.0 * k
+        objs.append(obj(1594, sx, GROUND_TOP + 15.0, extra={K_TOUCH: "1", K_TARGET: str(g), 56: "1", 504: "1"}))
+        for j, (gx, val) in enumerate(members):
+            objs.append(obj(GRAV_TRIG, gx, 600.0 + 60.0 * (2 * k + j), extra={K_GROUPS: str(g), K_GRAV_VALUE: val, 62: "1", 138: "1"}))
+        objs.append(obj(GRAV_TRIG, sx + 600.0, 200.0, extra={K_GRAV_VALUE: "1"}))
+        tp = tick_at(sx)
+        PLAN.append((tp, 1))
+        PLAN.append((tp + 6, 0))
+        UNITS.append({"unit": k, "orb_x": sx, "t_press": tp, "reset_x": sx + 600.0, "members": [{"x": gx, "value": float(val)} for gx, val in members]})
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_ordkeyed2() -> str:
+    """calib_ordkeyed with members the player feels: an ordered crossing Spawn whose group holds two spawn-triggered Teleport triggers (x kept), A at x=-195 to
+    y=300 and B at x=-225 to y=500, in the same five forms (no keys; channel 2 on A; on B; order values 1 / 2; 2 / 1). B runs on the crossing tick and A 23
+    steps later, so the game's body goes to 500 and, 23 ticks on, to 300. A model that does not run the Spawn stays on the floor."""
+    objs = floor_run(0, 5400.0)
+    forms = (({}, {}), ({170: "2"}, {}), ({}, {170: "2"}), ({115: "1"}, {115: "2"}), ({115: "2"}, {115: "1"}))
+    for k, (ka, kb) in enumerate(forms):
+        g, ga, gb = 350 + 10 * k, 351 + 10 * k, 352 + 10 * k
+        sx = 600.0 + 900.0 * k
+        objs.append(obj(1268, sx, 600.0 + 60.0 * k, extra={K_TARGET: str(g), 441: "1"}))
+        objs.append(obj(TELEPORT_TRIG, -195.0, 1200.0 + 120.0 * k, extra={K_GROUPS: str(g), K_TARGET: str(ga), K_IGNORE_X: "1", 62: "1", 87: "1", **ka}))
+        objs.append(obj(TELEPORT_TRIG, -225.0, 1260.0 + 120.0 * k, extra={K_GROUPS: str(g), K_TARGET: str(gb), K_IGNORE_X: "1", 62: "1", 87: "1", **kb}))
+        objs.append(obj(TP_MARK, sx + 60.0, 300.0, extra={K_GROUPS: str(ga)}))
+        objs.append(obj(TP_MARK, sx + 60.0, 500.0, extra={K_GROUPS: str(gb)}))
+        UNITS.append({"unit": k, "spawn_x": sx, "t_cross": tick_at(sx), "a": {"x": -195.0, "to_y": 300.0, "keys": {str(q): v for q, v in ka.items()}},
+                      "b": {"x": -225.0, "to_y": 500.0, "keys": {str(q): v for q, v in kb.items()}}})
+    PLAN.append((0, 0))
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_chanhead() -> str:
+    """Crossing triggers on a gameplay channel other than 0 (key 170), behind the start and ahead of it, with no channel ever switched: which of them the game runs.
+    Teleport triggers that keep x, each to its own height, so the body shows it:
+      A  x=-15,  channel 2  -> y=300      (behind the start: a custom level's Item Compare stands like this and the game seems to run it at the start)
+      B  x=-45,  channel 0  -> y=200      (the control behind the start)
+      C  x=900,  channel 2  -> y=500      (ahead: crossed with channel 0 active)
+      D  x=1800, channel 0  -> y=400      (the control ahead)
+      E  x=2700, channel 5  -> y=600"""
+    objs = floor_run(0, 3900.0)
+    forms = ((-15.0, "2", 300.0), (-45.0, "0", 200.0), (900.0, "2", 500.0), (1800.0, "0", 400.0), (2700.0, "5", 600.0))
+    for k, (x, ch, y) in enumerate(forms):
+        g = 370 + k
+        extra = {K_TARGET: str(g), K_IGNORE_X: "1"}
+        if ch != "0": extra[170] = ch
+        objs.append(obj(TELEPORT_TRIG, x, 900.0 + 60.0 * k, extra=extra))
+        objs.append(obj(TP_MARK, max(x, 0.0) + 60.0, y, extra={K_GROUPS: str(g)}))
+        UNITS.append({"unit": k, "x": x, "channel": int(ch), "to_y": y, "t_cross": tick_at(x) if x > 0 else 0})
+    PLAN.append((0, 0))
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_chanswitch() -> str:
+    """The gameplay channel switched by spawn-triggered Rotate Gameplay triggers (2900, key 173 = the channel; none = 0), as a custom level does at its start, and which crossing
+    triggers of the old and the new channel the game then runs. The 2900s carry that level's keys (166=2, 167=4: the default directions, no turn). Crossing Teleports (x kept) show it;
+    the ones behind the start show only in the fire log (a Teleport at tick 0 does not move the body).
+      x=-75   Spawn (channel 0) -> a 2900 to channel 2            the start: channel 2
+      x=-15   Teleport T0, channel 2 -> y=300                     behind the start, on the new channel: run at tick 0?
+      x=-45   Teleport T1, channel 0 -> y=200                     behind the start, on the old channel (the Spawn's own)
+      x=900   Teleport T2, channel 2 -> y=500                     ahead, channel 2 active
+      x=1500  Teleport T3, channel 0 -> y=400                     ahead, channel 0 not active: skipped?
+      x=2100  Spawn (channel 2) -> a 2900 to channel 0            back to 0: is T3 (passed on channel 2) run now?
+      x=2700  Teleport T4, channel 2 -> y=600                     passed with channel 0 active
+      x=3300  Teleport T5, channel 0 -> y=250
+      x=3900  Spawn (channel 0) -> a 2900 to channel 2            to 2 again: is T4 run now? are T0 / T2 run again?
+      x=4500  Teleport T6, channel 2 -> y=350"""
+    objs = floor_run(0, 5700.0)
+    rot_keys = {62: "1", 582: "1", 583: "1", 166: "2", 167: "4", 171: "1"}
+    def switch(x, at_chan, to_chan, g, yy):
+        ex = {K_TARGET: str(g)}
+        if at_chan: ex[170] = str(at_chan)
+        objs.append(obj(1268, x, yy, extra=ex))
+        rk = dict(rot_keys); rk[K_GROUPS] = str(g)
+        if to_chan: rk[173] = str(to_chan)
+        objs.append(obj(ROT_TRIG, -15.0, yy + 600.0, extra=rk))
+        UNITS.append({"kind": "switch", "x": x, "spawn_channel": at_chan, "to_channel": to_chan})
+    def tele(name, x, chan, y, g, yy):
+        ex = {K_TARGET: str(g), K_IGNORE_X: "1"}
+        if chan: ex[170] = str(chan)
+        objs.append(obj(TELEPORT_TRIG, x, yy, extra=ex))
+        objs.append(obj(TP_MARK, max(x, 0.0) + 60.0, y, extra={K_GROUPS: str(g)}))
+        UNITS.append({"kind": "teleport", "name": name, "x": x, "channel": chan, "to_y": y})
+    switch(-75.0, 0, 2, 380, 900.0)
+    tele("T0", -15.0, 2, 300.0, 381, 960.0)
+    tele("T1", -45.0, 0, 200.0, 382, 1020.0)
+    tele("T2", 900.0, 2, 500.0, 383, 1080.0)
+    tele("T3", 1500.0, 0, 400.0, 384, 1140.0)
+    switch(2100.0, 2, 0, 385, 1200.0)
+    tele("T4", 2700.0, 2, 600.0, 386, 1260.0)
+    tele("T5", 3300.0, 0, 250.0, 387, 1320.0)
+    switch(3900.0, 0, 2, 388, 1380.0)
+    tele("T6", 4500.0, 2, 350.0, 389, 1440.0)
+    PLAN.append((0, 0))
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_chandir() -> str:
+    """Which Rotate Gameplay trigger gives a channel's crossing list its direction (the list is sorted along it): the model takes the first 2900 (object order) that switches to the channel, whatever
+    sets it off, and reads its ground direction (key 167). The game (LevelTools::sortChannelOrderObjects 0x468200) takes the first PLAIN one of its trigger array and reads the direction off the OBJECT's own rotation (FUN_140299560 after determineSlopeDirection). Both namers here are rotated 180 degrees. A custom level has a TOUCH 2900 turned 180 degrees (ground direction 3) switching to channel 2, placed before the spawned 2900 (direction 4) that really switches
+    to it at the start -- and the game runs the channel-2 trigger behind the start at once, as an ascending list would.
+      channel 2: a touch 2900 (167=3, never touched) names it first; a spawned 2900 (167=4) switches to it at the start. Teleports at x=-15 (fire log only), 600 (y=300), 900 (y=500).
+                 Ascending list: each at its own crossing. Descending: nothing until x=900, then all three on one tick.
+      channel 3: a PLAIN 2900 (167=3, on channel 0 at x=3600, never run: channel 0 is not active again) names it first; a spawned 2900 (167=4) switches to it at x=1200.
+                 Teleports at x=1500 (y=400), 1800 (y=600). Ascending: each at its crossing. Descending: both at x=1800."""
+    objs = floor_run(0, 4200.0)
+    def tele(name, x, chan, y, g, yy):
+        objs.append(obj(TELEPORT_TRIG, x, yy, extra={K_TARGET: str(g), K_IGNORE_X: "1", 170: str(chan)}))
+        objs.append(obj(TP_MARK, max(x, 0.0) + 60.0, y, extra={K_GROUPS: str(g), 170: "9"}))   # (the marker is a trigger object: on a channel nothing switches to, so it never fires)
+        UNITS.append({"kind": "teleport", "name": name, "x": x, "channel": chan, "to_y": y})
+    objs.append(obj(ROT_TRIG, 3000.0, 2400.0, extra={6: "-180", K_TOUCH: "1", 582: "1", 583: "1", 166: "1", 167: "3", 171: "1", 173: "2"}))
+    objs.append(obj(ROT_TRIG, 3600.0, 2460.0, extra={6: "-180", 582: "1", 583: "1", 166: "1", 167: "3", 171: "1", 173: "3"}))
+    objs.append(obj(1268, -75.0, 900.0, extra={K_TARGET: "390"}))
+    objs.append(obj(ROT_TRIG, -15.0, 1500.0, extra={K_GROUPS: "390", 62: "1", 582: "1", 583: "1", 166: "2", 167: "4", 171: "1", 173: "2"}))
+    tele("A0", -15.0, 2, 300.0, 391, 960.0)
+    tele("A1", 600.0, 2, 300.0, 392, 1020.0)
+    tele("A2", 900.0, 2, 500.0, 393, 1080.0)
+    objs.append(obj(1268, 1200.0, 1140.0, extra={K_TARGET: "394", 170: "2"}))
+    objs.append(obj(ROT_TRIG, -15.0, 1560.0, extra={K_GROUPS: "394", 62: "1", 582: "1", 583: "1", 166: "2", 167: "4", 171: "1", 173: "3"}))
+    tele("B0", 1500.0, 3, 400.0, 395, 1200.0)
+    tele("B1", 1800.0, 3, 600.0, 396, 1260.0)
+    UNITS.append({"kind": "namers", "channel2": "touch 2900 at x=3000, ground direction 3", "channel3": "plain 2900 at x=3600 on channel 0, ground direction 3"})
+    PLAN.append((0, 0))
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_tprefire() -> str:
+    """Spawn-triggered triggers WITHOUT multi-trigger, spawned twice: which of them run the second time. A custom level's start spawns one group three times on tick 0 and once more 23 ticks on (an
+    ordered Spawn's delay): its Teleports (3022) are in the fire log every time, its Alpha / Toggle / Rotate Gameplay triggers once. Two crossing Spawns 600 px apart fire one group that holds
+      a Teleport (x kept) to y=300, a Move of a marker block by +30 in y, and a Gravity x0.5,
+    none of them multi-trigger; a second unit has the same three WITH multi-trigger (key 87). A crossing Gravity x1 resets between and after."""
+    objs = floor_run(0, 4500.0)
+    for k, multi in enumerate((False, True)):
+        g, gt, gm = 400 + 10 * k, 401 + 10 * k, 402 + 10 * k
+        sx = 600.0 + 1800.0 * k
+        mk = {87: "1"} if multi else {}
+        objs.append(obj(1268, sx, 900.0 + 300.0 * k, extra={K_TARGET: str(g), 87: "1"}))
+        objs.append(obj(1268, sx + 600.0, 960.0 + 300.0 * k, extra={K_TARGET: str(g), 87: "1"}))
+        objs.append(obj(TELEPORT_TRIG, -195.0, 1500.0 + 300.0 * k, extra={K_GROUPS: str(g), K_TARGET: str(gt), K_IGNORE_X: "1", 62: "1", **mk}))
+        objs.append(obj(TP_MARK, sx + 60.0, 300.0, extra={K_GROUPS: str(gt), 170: "9"}))
+        objs.append(obj(901, -195.0, 1560.0 + 300.0 * k, extra={K_GROUPS: str(g), K_TARGET: str(gm), 29: "30", 10: "0", 62: "1", **mk}))
+        objs.append(obj(1, sx + 300.0, 2100.0, extra={K_GROUPS: str(gm)}))
+        objs.append(obj(GRAV_TRIG, -195.0, 1620.0 + 300.0 * k, extra={K_GROUPS: str(g), K_GRAV_VALUE: "0.5", 62: "1", **mk}))
+        objs.append(obj(GRAV_TRIG, sx + 300.0, 200.0, extra={K_GRAV_VALUE: "1"}))
+        objs.append(obj(GRAV_TRIG, sx + 900.0, 200.0, extra={K_GRAV_VALUE: "1"}))
+        UNITS.append({"unit": k, "multi": multi, "spawn_x": [sx, sx + 600.0], "teleport_to_y": 300.0, "move_dy": 30.0, "gravity": 0.5, "reset_x": [sx + 300.0, sx + 900.0]})
+    PLAN.append((0, 0))
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_tpchain() -> str:
+    """A spawn-triggered Teleport trigger (3022) fired by a crossing Spawn's chain, no input. Unit 0 (x 600): a Spawn with a delay of 0.05 s whose group holds the
+    Teleport (to 400 px up, x kept). Unit 1 (x 1500): a Spawn with no delay whose group holds a second Spawn (delay 0.05 s) whose group holds the Teleport. A
+    marker moves with each Teleport. A custom level's start: the game teleports the player 11 ticks after a crossing, through such a chain; the model stayed."""
+    objs = floor_run(0, 3000.0)
+    for k, (sx, nested) in enumerate(((600.0, False), (1500.0, True))):
+        g_tp, g_mid, g_exit = 310 + 10 * k, 311 + 10 * k, 312 + 10 * k
+        if nested:
+            objs.append(obj(1268, sx, 600.0, extra={K_TARGET: str(g_mid)}))
+            objs.append(obj(1268, sx - 60.0, 660.0, extra={K_GROUPS: str(g_mid), K_TARGET: str(g_tp), 63: "0.05", 62: "1", 87: "1"}))
+        else:
+            objs.append(obj(1268, sx, 600.0, extra={K_TARGET: str(g_tp), 63: "0.05"}))
+        objs.append(obj(TELEPORT_TRIG, sx - 120.0, 720.0, extra={K_GROUPS: str(g_tp), K_TARGET: str(g_exit), K_IGNORE_X: "1", 62: "1", 87: "1"}))
+        objs.append(obj(TP_MARK, sx + 90.0, 500.0, extra={K_GROUPS: str(g_exit)}))
+        _fire_marker(objs, sx - 120.0, 780.0, g_tp, 110 + k)
+        UNITS.append({"unit": k, "spawn_x": sx, "nested": int(nested), "delay_s": 0.05, "target_y": 500.0, "t_cross": tick_at(sx)})
+    PLAN.append((0, 0))
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_timerx() -> str:
+    """calib_timer with the Timers started by the body crossing them (x 600 and 780) and no input: the trigger shadow leaves a Tap's chain alone when an effect
+    in it outlasts the key's window, so the Tap rig measures the game only. Each item has two Timers; the read is the same (A once, 252 counts after the second
+    crossing; B once, 60 counts after the first)."""
+    objs = floor_run(0, 7200.0)
+    for k, (item, stop, mod, extra) in enumerate(((7, "1.05", "1", {}), (8, "0.5", "2", {468: "1"}))):
+        chain = 201 + k
+        y = 660.0 + 60.0 * k
+        for x in (600.0, 780.0):
+            objs.append(obj(TRIG_TIMER, x, y, extra={K_TARGET: str(chain), 36: "1", 80: str(item), 473: stop, 474: "1", 470: mod, **extra}))
+        m = _marker(objs, k, y, chain)
+        UNITS.append({"unit": k, "item": item, "stop": float(stop), "mod": float(mod), "dont_override": int(468 in extra), "marker_group": m})
+    PLAN.append((0, 0))
+    UNITS.append({"what": "timerx", "timers_x": [600.0, 780.0]})
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_timerstop() -> str:
+    """A Stop trigger (1616: stop / pause 580=1 / resume 580=2) on the group a crossing Timer stands in. Read of the game (controlTriggersInGroup -> FUN_140368bc0, FUN_14036db30): the
+    timers that Timer trigger's uid started are erased by a stop; a paused timer does not count. Each Timer: stop 1.05 s, modifier 1, at x 600 (tick ~463).
+      unit 0  Stop at x 780: the marker never moves.
+      unit 1  Pause at x 780, Resume at x 1000: the marker moves 252 counted steps after the start, the paused ones left out.
+      unit 2  a second Timer of the same item, outside the group, at x 700; Stop of the first one's group at x 780: is the timer the first trigger's still (erased) or the second's (moves 252 after x 700)?
+      unit 3  no Stop (the control): 252 steps after the start."""
+    objs = floor_run(0, 7200.0)
+    for k in range(4):
+        chain, grp, item = 201 + k, 301 + k, 7 + k
+        y = 660.0 + 60.0 * k
+        tm = {K_TARGET: str(chain), 36: "1", 80: str(item), 473: "1.05", 474: "1", 470: "1"}
+        objs.append(obj(TRIG_TIMER, 600.0, y, extra={K_GROUPS: str(grp), **tm}))
+        if k == 0:
+            objs.append(obj(1616, 780.0, y, extra={K_TARGET: str(grp), 36: "1"}))
+        elif k == 1:
+            objs.append(obj(1616, 780.0, y, extra={K_TARGET: str(grp), 36: "1", 580: "1"}))
+            objs.append(obj(1616, 1000.0, y, extra={K_TARGET: str(grp), 36: "1", 580: "2"}))
+        elif k == 2:
+            objs.append(obj(TRIG_TIMER, 700.0, y, extra=tm))
+            objs.append(obj(1616, 780.0, y, extra={K_TARGET: str(grp), 36: "1"}))
+        m = _marker(objs, k, y, chain)
+        UNITS.append({"unit": k, "item": item, "timer_group": grp, "marker_group": m})
+    PLAN.append((0, 0))
+    UNITS.append({"what": "timerstop"})
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_timerpair() -> str:
+    """Two timers that reach their stop time in the same step, each one's group holding a Stop of the other's Timer trigger: whichever the game counts first erases the other before it spawns, so the
+    marker that moves names the order. A crossing Spawn (x 600) starts both Timers of a pair in one step (stop 0.5 s, modifier 1).
+      pair 0  items 7 then 8 (the order of the objects)   markers 100 (item 7) / 101 (item 8)
+      pair 1  items 12 then 11                           markers 102 (item 12) / 103 (item 11)
+    By the order they were started: 100 and 102 move. By the item number: 100 and 103."""
+    objs = floor_run(0, 7200.0)
+    k = 0
+    for pair, items in enumerate(((7, 8), (12, 11))):
+        start = 400 + pair
+        y0 = 660.0 + 180.0 * pair
+        objs.append(obj(1268, 600.0, y0 - 60.0, extra={K_TARGET: str(start), 36: "1"}))
+        grp = [301 + 2 * pair, 302 + 2 * pair]
+        for j, item in enumerate(items):
+            chain = 201 + k
+            y = y0 + 60.0 * j
+            objs.append(obj(TRIG_TIMER, 330.0 + 30.0 * j, y, extra={K_GROUPS: "%d.%d" % (start, grp[j]), K_TARGET: str(chain), 62: "1", 87: "1", 36: "1", 80: str(item),
+                                                                    473: "0.5", 474: "1", 470: "1"}))
+            objs.append(obj(1616, 180.0, y, extra={K_GROUPS: str(chain), K_TARGET: str(grp[1 - j]), 62: "1", 87: "1", 36: "1"}))
+            m = _marker(objs, k, y, chain)
+            UNITS.append({"unit": k, "pair": pair, "item": item, "started": j, "marker_group": m})
+            k += 1
+    PLAN.append((0, 0))
+    UNITS.append({"what": "timerpair"})
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_evportal() -> str:
+    objs = floor_run(0, 7200.0)
+    objs.append(obj(P_SPIDER, 1500.0, GROUND_TOP + 45.0))
+    objs.append(obj(P_CUBE, 2700.0, GROUND_TOP + 45.0))
+    for k, ev in enumerate((32, 26)):
+        chain = 200 + k
+        y = 600.0 + 60.0 * k
+        objs.append(obj(TRIG_EVENT, 300.0 + 30.0 * k, y, extra={K_TARGET: str(chain), 36: "1", 430: str(ev)}))
+        m = _marker(objs, k, y, chain)
+        UNITS.append({"unit": k, "event": ev, "marker_group": m})
+    PLAN.append((0, 0))
+    UNITS.append({"what": "evportal", "portals": [["spider", 1500], ["cube", 2700]]})
+    return header() + ";" + ";".join(objs) + ";"
+
+
+def build_evdash() -> str:
+    objs = floor_run(0, 7200.0)
+    xs = (1500.0, 3300.0)
+    for x in xs:
+        objs.append(obj(DASH_ORB, x, GROUND_TOP + 15.0))
+    for k, ev in enumerate((23, 24, 41)):
+        chain = 200 + k
+        y = 600.0 + 60.0 * k
+        objs.append(obj(TRIG_EVENT, 300.0 + 30.0 * k, y, extra={K_TARGET: str(chain), 36: "1", 430: str(ev)}))
+        m = _marker(objs, k, y, chain)
+        UNITS.append({"unit": k, "event": ev, "marker_group": m})
+    presses = []
+    for x in xs:
+        t = int(x / 311.6 * TICKS_PER_SECOND)
+        PLAN.append((t, 1))
+        PLAN.append((t + 60, 0))
+        presses.append([t, t + 60])
+    UNITS.append({"what": "evdash", "dash_rings_x": list(xs), "presses": presses})
+    return header() + ";" + ";".join(objs) + ";"
 
 
 TAPGATE = {"n0": None}   # --n0 FILE: {unit index: the tick the unit's pad is first overlapped}, read from the first pass's `padact:` lines
@@ -7292,8 +7845,36 @@ def build_tapgate() -> str:
     return header() + ";" + ";".join(objs) + ";"
 
 
-BUILDERS = {"p2mask": build_p2mask, "p2mask_solo": build_p2mask_solo, "p2hold": build_p2hold, "p2grav": build_p2grav, "p2orb": build_p2orb,
+# ---- whose press a Touch trigger (1595) hears -------------------------------------------------------------------------------------
+#   p2tap         a two-player dual: five Touch triggers differing in "dual mode" (key 89) and "player" (key 198), each counted by a
+#   p2tap_solo    marker block that a spawn-triggered, multi-activate Move pushes 30 units to the right per press the trigger hears
+#   p2tap_1p      (grouptrace). p2tap_solo: two-player without a dual (kA8=0); p2tap_1p: single-player; p2tap_1pdual: single-player
+#   p2tap_1pdual  dual. The same presses in all: P1 alone, P2 alone, both on one tick, then one button pressed while the other is held
+P2TAP_VARIANTS = (("both", {}), ("player1", {198: "1"}), ("player2", {198: "2"}), ("dualmode", {89: "1"}), ("dualmode_player1", {89: "1", 198: "1"}))
+P2TAP_PRESSES = ((480, 495, 1), (600, 615, 2), (720, 735, 3), (840, 870, 1), (850, 860, 2), (960, 990, 2), (970, 980, 1), (1080, 1110, 1), (1084, 1100, 2))
+
+
+def build_p2tap(dual: bool = True, two_player: bool = True) -> str:
+    objs = _p2_run(6000.0) if dual else floor_run(0, 6000.0)
+    for k, (name, keys) in enumerate(P2TAP_VARIANTS):
+        marker, chain = 100 + k, 200 + k
+        y = 600.0 + 60.0 * k   # far above both bodies' lanes
+        x = 300.0 + 30.0 * k
+        objs.append(obj(TRIG_TOUCH, x, y, extra={K_TARGET: str(chain), 81: "0", 82: "1", **keys}))
+        objs.append(obj(TRIG_MOVE, 150.0, y, extra={K_GROUPS: str(chain), K_TARGET: str(marker), K_MOVE_X: "30", K_MOVE_Y: "0",
+                                                    K_DURATION: "0", 62: "1", 87: "1"}))
+        objs.append(obj(BLOCK, 1500.0, y, extra={K_GROUPS: str(marker)}))
+        UNITS.append({"unit": k, "name": name, "tap_x": x, "keys": {str(a): b for a, b in keys.items()}, "marker_group": marker})
+    for t in sorted({t for a, b, _ in P2TAP_PRESSES for t in (a, b)}):   # the two buttons' levels, tick by tick of change
+        PLAN.append((t, sum(m for m in (1, 2) if any(a <= t < b and mask & m for a, b, mask in P2TAP_PRESSES))))
+    UNITS.append({"what": "p2tap", "dual": int(dual), "two_player": int(two_player), "presses": [list(p) for p in P2TAP_PRESSES]})
+    return header(dual=dual, two_player=two_player) + ";" + ";".join(objs) + ";"
+
+
+BUILDERS = {"scaletick": build_scaletick, "gravord": build_gravord, "tpchain": build_tpchain, "ordkeyed": build_ordkeyed, "gravtwo": build_gravtwo, "gravdualtouch": build_gravdualtouch, "gravorb2": build_gravorb2, "gravord2": build_gravord2, "tpord2": build_tpord2, "chanhead": build_chanhead, "chanswitch": build_chanswitch, "chandir": build_chandir, "tprefire": build_tprefire, "ordkeyed2": build_ordkeyed2, "timer": build_timer, "timerpair": build_timerpair, "timerstop": build_timerstop, "timerx": build_timerx, "evportal": build_evportal, "evdash": build_evdash, "p2event": build_p2event, "p2event_1pdual": lambda: build_p2event(two_player=False), "p2mask": build_p2mask, "p2mask_solo": build_p2mask_solo, "p2hold": build_p2hold, "p2grav": build_p2grav, "p2orb": build_p2orb,
             "p2death": build_p2death,
+            "p2tap": build_p2tap, "p2tap_solo": lambda: build_p2tap(dual=False),
+            "p2tap_1p": lambda: build_p2tap(dual=False, two_player=False), "p2tap_1pdual": lambda: build_p2tap(two_player=False),
             "p2bandgrav": build_p2bandgrav, "p2bandgrav_dual": lambda: build_p2bandgrav(two_player=False),
             "probe": build_probe, "slopes": build_slopes,
             "route1": build_route1, "route2": build_route2,
@@ -7466,12 +8047,51 @@ BUILDERS = {"p2mask": build_p2mask, "p2mask_solo": build_p2mask_solo, "p2hold": 
             "spiderpad": build_spiderpad, "gravtoggle": build_gravtoggle,
             "teleporttrig": build_teleporttrig, "tpback": build_tpback,
             "gravtrig": build_gravtrig, "gravtrig2": build_gravtrig2,
-            "followy": build_followy, "teleportorb": build_teleportorb,
+            "followy": build_followy, "followyend": build_followyend, "teleportorb": build_teleportorb,
             "tpportal": build_tpportal, "tporbforce": build_tporbforce, "tapgate": build_tapgate,
             "rotslide_00": lambda: build_rotslide(False, False),
             "rotslide_01": lambda: build_rotslide(False, True),
             "rotslide_10": lambda: build_rotslide(True, False),
             "rotslide_11": lambda: build_rotslide(True, True)}
+
+
+TRIG_RANDOM = 1912
+K_RND_CHANCE, K_RND_GROUP2, K_SPAWN_TRIGGERED = 10, 71, 62
+
+
+def _taprand(random_chain: bool, plain_toggle: bool = False) -> str:
+    u"""One saw that sits in a Tap's group and, with `random_chain`, in a second group that a Toggle OFF behind
+    a Random switches off (the --tapmoveron audit rig).
+
+      x=900   Random (chance 1: always group 80), spawning group 80   (random_chain only)
+              group 80 = a spawn-triggered Toggle OFF of group 71     (random_chain only)
+      x=1500  Touch (1595), hold mode, press = group 70 OFF, release = ON (the shape of a custom level's uid 30207:
+              thold 1, ttog 2). No other trigger switches group 70, so the model reads it from the Tap's own bit.
+      x=2000  saw 1734 on the cube's line, in group 70 and (random_chain) 71
+
+    The plan presses once at tick 100 (x=130, before the Touch is armed): after x=1500 nothing is pressed, group 70
+    stays on. Only group 70 holds the saw (the control): GD kills the cube at the saw. Behind the Random the game
+    keeps the saw off through group 71: GD passes. A recording in which the saw is off around the pass (a flight
+    whose presses held group 70 off) is what the model reads without --tapmoveron (rec_off.txt of the test).
+    """
+    ref = GROUND_TOP + 15.0
+    objs: list[str] = []
+    if plain_toggle:   # a plain x-crossing Toggle OFF of group 71 in place of the Random chain
+        objs.append(obj(TRIG_TOGGLE, 900.0, ref + 120.0, extra={K_TARGET: "71", K_ACTIVATE: "0"}))
+        random_chain = False
+    if random_chain:
+        objs.append(obj(TRIG_RANDOM, 900.0, ref + 120.0, extra={K_TARGET: "80", K_RND_GROUP2: "81", K_RND_CHANCE: "1"}))
+        objs.append(obj(TRIG_TOGGLE, 900.0, ref + 180.0, extra={K_TARGET: "71", K_ACTIVATE: "0", K_GROUPS: "80", K_SPAWN_TRIGGERED: "1"}))
+    objs.append(obj(TRIG_TOUCH, 1500.0, ref, extra={K_TARGET: "70", K_DURATION: "0.5", 81: "1", 82: "2"}))
+    objs.append(obj(1734, 2000.0, ref, extra={K_GROUPS: "70.71" if (random_chain or plain_toggle) else "70"}))
+    objs += floor_run(0, 3200.0)
+    PLAN.extend([(100, 1), (104, 0)])
+    UNITS.append({"what": "taprand", "random_chain": int(random_chain), "tap_group": 70, "random_group": 71 if random_chain else None,
+                  "touch_x": 1500.0, "saw_x": 2000.0, "press_tick": 100, "px_per_tick": 1.2983,
+                  "expect_gd": "passes (saw off behind the Random / the Toggle)" if (random_chain or plain_toggle) else "dies at the saw (group 70 stays on)", "plain_toggle": int(plain_toggle)})
+    return header() + ";" + ";".join(objs) + ";"
+
+BUILDERS.update({"taprand": lambda: _taprand(True), "taprand_ctrl": lambda: _taprand(False), "taprand_tog": lambda: _taprand(False, True)})
 
 
 def main() -> int:

@@ -19,13 +19,15 @@ level's own page — and a menu asks how to play it:
 * **Solve** — solve the level here and now.
 
 Under Replay and Solve a **Coins** switch makes the goal every coin as well as
-the end. Under Solve, **Options** (top right) holds the settings about how the
-level is searched, each with an (i) button that says what its values mean:
-Section search (on by default), Avoid glitches (Off, Glitches only, or the
-experimental Glitches + wave), and the search itself — the reachability DP, or
-one of two experimental ones. Level selection is the game's own, so any level
-can be picked. (Options can also make a click just play the level; holding the
-play button then opens the menu.)
+the end. The menu's **Options** button (a gear in its corner) opens the mod's page in
+Geode's settings, which holds the choices about how the level is searched, each with a
+description of what its values mean: Section search (on by default), Avoid glitches (Off,
+Glitches only, or the experimental Glitches + wave), and the search itself — the
+reachability DP, or one of two experimental ones — and a fixed replay step for Replay.
+Level selection is the game's own, so any level can be picked. (The setting *Choose the
+mode on Play* can make a click just play the level; holding the play button then opens
+the menu.) A Solve that stops before it clears keeps the deepest plan the game has
+verified; the next Start with Solve on that level asks whether to Resume it or Start Over.
 
 When a level has a Random or Advanced Random trigger, or an area or enter effect
 with a random variance, the menu says so. While the bot drives, the game's random seeds are
@@ -52,14 +54,15 @@ not for changing one.
 ## What it can solve
 
 **All 22 official levels**, from cold — no stored solutions, no hints, nothing
-but the level — with every coin or without, and the 16 levels of Meltdown, World
+but the level — with every coin or without, and the 17 levels of Meltdown, World
 and SubZero and The Challenge, the six of them that have coins with every coin as
 well. That is also the supported set. (Those 17 are not in the main game's level
 list: the solver reads them from level files, which are not distributed with it.)
 
 Custom levels can be solved too, without a guarantee. Nothing in the design is
-specific to the official levels: of 100 rated custom levels drawn at random, 93
-cleared within 20 minutes each, and some of the newest gimmicks do not solve yet. The
+specific to the official levels: of the 129 custom levels the game itself
+features (Daily, Weekly and Event), 106 cleared on v0.9.0, each given up to 5,400 s, and
+some of the newest gimmicks do not solve yet. The
 physics model is measured against what the official levels, and the calibration
 levels that come with the source, use, so a level leaning on something it has
 never met is a level it is wrong about. The play menu says so before a solve: a
@@ -71,7 +74,7 @@ steering input to choose.
 
 This version is for GD 2.2091 with Geode 6.0.0 or newer. On Windows it is for the Steam
 executable it was built for: on another one it stays off and says so on screen. The package
-also holds an experimental Android build (android64). Solutions were measured on Windows in a 1706x960 window; elsewhere the same level can be solved differently. See docs/ANDROID.md.
+also holds an experimental Android build (android64). The results and solutions published here were measured on Windows (GD 2.2091, Geode 6.0.0) in a 2560x1440 (16:9) window. At another resolution or texture quality, or on another platform (Android included), the same level can be solved differently and take a different time. See docs/ANDROID.md.
 
 ## Nothing is recorded while it drives
 

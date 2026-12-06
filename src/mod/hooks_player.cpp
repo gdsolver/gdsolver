@@ -78,6 +78,7 @@ class $modify(PadTraceGameObject, EnhancedGameObject) {
                     auto& m = padseed::g_first;
                     if (m.find(this->m_uniqueID) == m.end())
                         m[this->m_uniqueID] = (int)g_tick;
+                    if (g_cfg.dpEvPre && !l->m_gameState.m_isDualMode) ringseed::noteAll(this->m_uniqueID, (int)g_tick);   // dp --evpre
                 }
             }
         }
@@ -260,6 +261,20 @@ class $modify(OrbTouchLayer, GJBaseGameLayer) {
         GJBaseGameLayer::playerTouchedRing(player, object);
         g_inTouchedRing = false;
     }
+    // cfg dpevraised: the game events for dp's --evraised (ringseed::g_events). Every source goes through this one function.
+    void gameEventTriggered(GJGameEvent event, int material, int playerID) {
+        if (g_cfg.dpEvRaised && material == 0 && playerID == 0) {
+            if (!ringseed::g_listenedRead && this->m_objects) {
+                ringseed::g_listenedRead = true;
+                for (auto* o : CCArrayExt<GameObject*>(this->m_objects))
+                    if (o && o->m_objectID == 3604)
+                        for (const int id : static_cast<EventLinkTrigger*>(o)->m_eventIDs)
+                            if (id >= 0 && id < 128) ringseed::g_listened.set((size_t)id);
+            }
+            ringseed::noteEvent((int)event, (int)g_tick);
+        }
+        GJBaseGameLayer::gameEventTriggered(event, material, playerID);
+    }
 };
 // cfg `postcol=t0,t1`: what PlayerObject::postCollision (the slope transition, boostPlayer, the `m_isAccelerating = 1` tail) leaves behind, one row per call in the tick window, both players:
 // postcol.csv = attempt,tick,who,dt,between,onSlope,wasSlope,accel,f9bc (+0x9bc as a float), read after the original returns. Observation only: plain byte reads of the player.
@@ -396,27 +411,19 @@ class $modify(PlayerObject) {
         postColRow(this, l, dt, betweenSteps);
     }
 
-    // Name the spider's teleport target ON THE SPOT (cfg `standtrace=1`).
-    //
-    // Reading the raw fields from GJBaseGameLayer::update is too late: by the time the
-    // layer update runs, `[this+0x960]` is back to the player's bottom edge, `[this+0x968]`
-    // is 0 and `[this+0x5e8]` is null (measured, 7 points). Wrapping the function directly
-    // captures the values IMMEDIATELY AFTER the search.
-    //
-    // [Correction] Those three are not spiderTestJump's but the bookkeeping of
-    // updateCollide. The installed GD is 2.2081, not 2.208, and in 2.2081:
-    //   0x393ff0 updateCollide / 0x394340 spiderTestJump /
-    //   0x3943f0 spiderTestJumpInternal
-    // The search body is 0x3943f0: it builds a rect, extends it to the band
-    // (getMinPortalY / getMaxPortalY) and queries TWICE — staticObjectsInRect and
-    // damagingObjectsInRect. The from/to/gravity emitted by this instrumentation
-    // (`spidertp:` lines) were the evidence that pinned down those two rects.
-    void spiderTestJump(bool dynamic) {
+    // cfg standtrace=1: the body's actual position at the end of the spider search.
+    // GD Win 2.2091 PlayerObject::bumpPlayer calls the internal directly (0x4fdb6d -> 0x4f25f0),
+    // so a hook on spiderTestJump (0x4f2540) misses pads. The internal's bool denotes the widened retry.
+    void spiderTestJumpInternal(bool again) {
         auto* l = GJBaseGameLayer::get();
-        const bool isP1 = l && this == l->m_player1;
+        if (!l || this != l->m_player1 || !g_cfg.standTrace || !g_started || g_sessionOver) {
+            PlayerObject::spiderTestJumpInternal(again);
+            return;
+        }
+        const float x0 = this->getPositionX();
         const float y0 = this->getPositionY();
-        PlayerObject::spiderTestJump(dynamic);
-        if (!isP1 || !g_cfg.standTrace || !g_started || g_sessionOver) return;
+        PlayerObject::spiderTestJumpInternal(again);
+        // The legacy slope and collision fields are not the query's chosen target.
         auto* tg = *reinterpret_cast<GameObject**>((char*)this + gdoff::kPlayerCurrentSlope2);
         const double lo = *reinterpret_cast<double*>((char*)this + gdoff::kPlayerCollidedBottomMaxY);
         const double hi = *reinterpret_cast<double*>((char*)this + gdoff::kPlayerCollidedLeftMaxX);
@@ -432,9 +439,9 @@ class $modify(PlayerObject) {
         char b[320];
         snprintf(b, sizeof(b),
                  "spidertp: t=%lld dyn=%d y %.3f -> %.3f up=%d lo=%.3f hi=%.3f "
-                 "tgt=[%s]",
-                 (long long)g_tick, (int)dynamic, y0, this->getPositionY(),
-                 (int)this->m_isUpsideDown, lo, hi, tb);
+                 "tgt=[%s] x %.3f -> %.3f",
+                 (long long)g_tick, (int)again, y0, this->getPositionY(),
+                 (int)this->m_isUpsideDown, lo, hi, tb, x0, this->getPositionX());
         writeResult(b);
     }
 
@@ -696,6 +703,7 @@ class $modify(PlayerObject) {
             ++ringseed::g_calls;
             if ((latchBits() & ~latchBefore) == 0) return;
             const int uid = object->m_uniqueID;
+            if (g_cfg.dpEvPre && !l->m_gameState.m_isDualMode) ringseed::noteAll(uid, (int)g_tick);   // dp --evpre: every firing, before the first-only list below
             for (const auto& f : ringseed::g_fired)
                 if (f.first == uid) return;
             ringseed::g_fired.push_back({uid, (int)g_tick});

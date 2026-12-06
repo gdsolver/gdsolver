@@ -62,7 +62,27 @@ class $modify(AttemptPinEffects, GJEffectManager) {
         for (const auto& kv : s) { if (n++ >= 12) { t += " ..."; break; } t += " " + std::to_string(kv.first) + "=" + std::to_string(kv.second); }
         return t.empty() ? " -" : t;
     }
+    // cfg attemptprelude: with the pin on, the kept items of the first attempt are taken once and put back at every transfer (config.hpp g_attemptPrelude). False = not this call's business.
+    bool preludeTransfer() {
+        if (g_attemptPrelude <= 0 || !attemptPinActive()) return false;
+        if (!g_preludeHave) {
+            if (m_persistentItemCountMap.empty()) return false;   // the first attempt's start: nothing kept yet
+            g_preludeKept.clear();
+            for (const auto& kv : m_persistentItemCountMap) g_preludeKept.push_back({(int)kv.first, (int)kv.second});
+            g_preludeHave = true;
+            writeResult("attemptprelude: the kept items the first attempt left, taken as the start of every attempt:" + itemsText(m_persistentItemCountMap));
+        }
+        m_persistentItemCountMap.clear();
+        for (const auto& kv : g_preludeKept) m_persistentItemCountMap[kv.first] = kv.second;
+        GJEffectManager::transferPersistentItems();
+        ++g_preludeRestores;
+        return true;
+    }
     void transferPersistentItems() {
+        if (botDriving() && preludeTransfer()) {
+            if (g_itemLog && g_itemLogLines < 200) { ++g_itemLogLines; writeResult(std::string("itemlog: transfer prelude | kept:") + itemsText(m_persistentItemCountMap) + " | live after:" + itemsText(m_itemCountMap)); }
+            return;
+        }
         if (g_itemLog && botDriving()) {
             const bool pin = attemptPinActive();
             const std::string kept = itemsText(m_persistentItemCountMap), before = itemsText(m_itemCountMap);

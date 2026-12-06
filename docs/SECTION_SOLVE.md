@@ -267,7 +267,7 @@ Follow's variance is not detected yet.
 
 ## 9. Settings
 
-The loop's keys (autorun.cfg / the play menu's cfg):
+The loop's keys (`autorun.cfg`; the mod's settings page has only the Section search switch among them):
 
 | key | default | meaning |
 |---|---|---|
@@ -289,6 +289,8 @@ The loop's keys (autorun.cfg / the play menu's cfg):
 | `dpsecstate` | 1 | ask whether the player's size stops a wall, and keep the size that does not (§2) |
 | `seccpfallback` | 0 | 1 = a rung may search on checkpoints: where the snapshot cannot branch, and as the re-ask after its spine died early (§4; a diagnostic) |
 | `secredoreach` | 1 | with `seccpfallback=1`, no re-ask when the snapshot search lived to the plan's verified death (§4) |
+| `dpsecrecaway` | 1 | needs `dpsecauto`: when the deepest wall's section solve is due on a round whose own death is away from that wall, the death's fixup recorder runs first and the section solve after it, as with `dpsecsolved` |
+| `sectionhooklazy` | 1 | the game's two section hooks (`updateObjectSection`, `removeObjectFromSection`) are enabled only while a search runs or a session that can start one is open; 0 = always on |
 
 The search's own keys (by hand; a rung sets what it needs): `sectarget`,
 `sectargety` / `sectargetydir`, `sectargetdepth`, `sechorizon`, `seccap`, `secgrace`
@@ -296,7 +298,7 @@ The search's own keys (by hand; a rung sets what it needs): `sectarget`,
 2 sweep and decide), `secverifyevery` (0; a rung uses 20), `secslicems` (50),
 `secshaderskip` (1), `secforcesize` / `seckeepsize` (-1; 0 normal, 1 mini: start the
 search with player 1 at that size / drop every branch not at it). On by default and
-turned off with `=0`: `secsnapem`, `secjbkeep`, `secheaddash`, `secheadaccel`, `secwsnapauto`, `secwsnapgate` (what
+turned off with `=0`: `dpsecrecaway`, `sectionhooklazy`, `secsnapem`, `secjbkeep`, `secheaddash`, `secheadaccel`, `secwsnapauto`, `secwsnapgate` (what
 the snapshot carries, §4), `secgracedash` (§5), `secrungcoinoff` and `secbookfirst` (see
 [COINS.md](COINS.md#3-in-the-section-search)). The remaining `sec*` keys are
 measurement switches.

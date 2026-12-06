@@ -6,6 +6,7 @@
 // Observation only; nothing includes it but tools. Not in it: player 2 / dual, the speed portal's updateTimeMod call (the caller says setSpeed), the half step a click between steps makes
 // (dt is the caller's), trigger effects. What is not ported is counted in Ctx::unsupportedBy, summed in SelfOut::unsupported.
 #pragma once
+#include "dp/tickrate.hpp"
 #include "dp/buttons.hpp"
 #include "dp/collide.hpp"
 #include "dp/collide_tmpl.gen.hpp"
@@ -71,10 +72,10 @@ inline void ctxReset(Ctx& c) {
     c.bornFired = false; c.bornY = 0; c.bornVy = 0;
     c.ringsTouched.clear();
     c.hsKnown = false;
-    c.ringJump = nullptr; c.slopeRotation = nullptr; c.stopDash = nullptr; c.dashRot = nullptr; c.spiderJump = nullptr;
+    c.ringJump = nullptr; c.slopeRotation = nullptr; c.stopDash = nullptr; c.dashRot = nullptr; c.restartDashSpin = nullptr; c.spiderJump = nullptr;
     c.p22 = true; c.primeWords = false;
     c.usedRings = nullptr;
-    c.fired.clear(); c.everGuess = false;
+    c.fired.clear(); c.everGuess = false; c.gameEvents = nullptr;
     c.rotApply = false; c.rotSpent = nullptr; c.rotFired.clear();
     c.actLog = nullptr;
     c.dualH = nullptr;
@@ -96,6 +97,7 @@ struct SelfIn {
     int head = -1, end = -1;            // 1 / 0 = the game's own frame boundaries for this step (a frame is not always four steps: GJBaseGameLayer::update takes as many as the frame time asks); -1 = by the modulus
     bool rotApply = false;              // --shadowrotapply: a touch Rotate Gameplay the pass overlaps turns the body (collide.hpp playerRotateGameplay); rotSpent = the uids that have fired already (null: turns nothing)
     const std::vector<int>* rotSpent = nullptr;
+    bool recordGameEvents = false;
 };
 
 struct SelfOut {
@@ -109,8 +111,9 @@ struct SelfOut {
     bool everGuess = false;                       // --shadowrev: the pass went left through an object the gate holds as seen by the seeding guess alone (Ctx::everGuess)
 std::vector<std::pair<int, int>> fired;   // (type, uid) of the non-solid objects the pass overlapped, 1000 added when the once-only gate let one act
     std::vector<int> rotFired;                // the touch Rotate Gameplay triggers the pass turned the body with (SelfIn::rotApply)
+    std::vector<gdev::EvTok> gameEvents;      // events emitted by the head or the tail, in call order
     // back to what SelfOut{} holds, keeping the storage (a caller that steps many times reuses one; a member added above must be added here)
-    void reset() { ran = false; died = false; ret = 0; why = 0; whyUid = -1; unsupported = 0; unsupportedBy.clear(); tps.clear(); fired.clear(); rotFired.clear(); everGuess = false; }
+    void reset() { ran = false; died = false; ret = 0; why = 0; whyUid = -1; unsupported = 0; unsupportedBy.clear(); tps.clear(); fired.clear(); rotFired.clear(); gameEvents.clear(); everGuess = false; }
 };
 
 class SelfShadow {
@@ -133,7 +136,7 @@ public:
     EverRule everRule;
     static bool everRuleSays(const void* r, int uid) { const EverRule& e = *static_cast<const EverRule*>(r); return e.says(e.w, e.lo, e.hi, e.rev, uid); }
     double layerTime = 0.0;           // GJBaseGameLayer +0x3c8: the clock the player's +0xaa8 is set from at the head of a step
-    double stepSeconds = (1.0 / 60.0) / 4.0;   // dVar9 of the layer's update: the frame delta over the sub-steps (measured: the clock advances by 1/240 to 12 digits)
+    double stepSeconds = (1.0 / 60.0) / kSubstepsPerFrame;   // dVar9 of the layer's update: the frame delta over the sub-steps (measured: the clock advances by 1/240 to 12 digits)
     int frameLen = 4;                  // sub-steps to a frame
     int frameEndMod = 0;               // measured on 4 levels: the frame's last sub-step has tick % 4 == 0 (the mod numbers them so)
     std::function<void(long long)> worldPhase;   // called at the point of the step where the layer moves the objects (after the buttons, before the update): a live run puts the movers where they are now
@@ -150,22 +153,35 @@ public:
         p.ok = true; p.posX = m.f32(po::PosX); p.posY = m.f32(po::PosY); p.left = playerLeftOf(m); p.flipStamp = m.get<uint64_t>(0x828);
         return p;
     }
+    static float playerWidthOf(const Mem& m) {
+        return m.u8(0x368) ? plainPlayerRectSize(m, m.f32(0x394), m.f32(0x398)).first : m.f32(0x360);
+    }
     // the left edge of the player's rect in an image (1e30 for no image): shadow_state.hpp's slPlayerLeft is this
     static float playerLeftOf(const Mem& m) {
         if (m.b.size() < 0xc80) return 1e30f;
-        float rw;
-        if (m.u8(0x368)) rw = m.f32(0x2fc) * m.f32(0x488) * m.f32(0x394);
-        else rw = m.f32(0x360);
-        return m.f32(po::PosX) - rw * 0.5f;
+        return m.f32(po::PosX) - playerWidthOf(m) * 0.5f;
     }
     StepPoint ptButtons, ptEntry;
     bool keepImages = false;
     Mem atButtons, atEntry, atExit;
-    // The dash's child sprite turns 960 degrees a second from the dash's start (an action on +0x740's child, run by the scheduler once a FRAME, not a step), and stopDashing hands its angle to a cube. Measured on
-    // w_128992032_710 (16.000030517578125 after one frame) and w_86407629_635 (288.000549 = 18 frames): the frame that follows the start counts nothing (the action's first update has no time), every later frame adds
-    // 960 * the frame time (0.0166667 as the captures ran: 16.000030517578125 for four steps). Counted here at the head of each frame.
-    float dashRot = 0.0f, dashElapsed = 0.0f;   // the angle (960 * the action's elapsed time, a float summed frame by frame like the action's). Of six measured stops (1, 8, 10, 13, 18, 19 counted frames) this fits 1, 8, 13, 18 to the bit and is one ulp high at 10 and 19: the dt of a frame is not always the same float
+    // The scheduler updates the dash's child action once per frame; its first update counts no time.
+    // w_<custom>_710 measures 16.0000305 after one counted frame at normal gravity.
+    float dashRot = 0.0f, dashElapsed = 0.0f, dashSpinRate = 0.0f;
     bool dashOn = false, dashFirstDone = false;
+    static float dashRate(const Mem& P) {
+        if (P.u8(po::ModeShip) || P.u8(po::ModeUfo) || P.u8(po::ModeWave) || P.u8(po::ModeSwing) || P.u8(po::ModeRobot) || P.u8(po::ModeSpider)) return 0.0f;
+        // GD Win 2.2091: updateDashArt (RVAs 0x4f4713..0x4f47cd) latches gravity and orientation into a +/-288 degree, 0.3s action.
+        const bool neg = (P.u8(po::Upside) != 0) != (P.u8(po::Sideways) != 0);
+        return (neg ? -960.0f : 960.0f) * P.f32(0xb8c);
+    }
+    void restartDashAction(const Mem& P) {
+        dashOn = true; dashFirstDone = false;
+        dashRot = dashElapsed = 0.0f; dashSpinRate = dashRate(P);
+    }
+    void bindDashRestart(Ctx& c) {
+        g_self() = this;
+        c.restartDashSpin = [](Ctx& cc) { g_self()->restartDashAction(cc.P); };
+    }
     int frameSteps = 0, prevFrameSteps = 4;
     std::map<int, std::vector<int>> tpExit;   // a Teleport trigger's uid -> the uids of its target group, in group order
     long long curTickNow = 0;
@@ -185,6 +201,7 @@ public:
             if (it != uidIndex.end()) {
                 Ctx ct(P);
                 ct.L = L; ct.objs = world; ct.p22 = p22; ct.hsKnown = true; ct.usedRings = &usedRings; ct.fireOrder = &fireOrder;
+                bindDashRestart(ct);
                 GObj trg = (*world)[it->second];
                 // GJBaseGameLayer::teleportPlayer (0x315f20) picks the exit at random among the target group's objects when there are several: idx = (int)(count * r / 32767) from the C runtime's
                 // generator, state = state * 0x343fd + 0x269ec3 (one step per pick; a single object does not advance it). Without a seed (rngOn) the dump's exit stays.
@@ -313,7 +330,7 @@ public:
             if (dashOn) {
                 if (dashFirstDone) {
                     const float sched = (float)rawTimeWarpAt((double)P.f32(po::PosX));   // --shadowdashsched: the action manager runs on the scheduler's scaled dt
-                    dashElapsed += 0.0166667f * ((float)prevFrameSteps / 4.0f) * sched; dashRot = 960.0f * dashElapsed;
+                    dashElapsed += 0.0166667f * ((float)prevFrameSteps / 4.0f) * sched; dashRot = dashSpinRate * dashElapsed;
                 }
                 else dashFirstDone = true;
             }
@@ -330,14 +347,16 @@ public:
         if (sm.on) { ssTl().cnt[0] += 1; ssTl().cnt[1] += (long long)local.size(); }
         sm(1);
         Ctx& cb = stepCtx(0);
+        if (in.recordGameEvents) cb.gameEvents = &out.gameEvents;
         cb.L = L; cb.objs = &local; cb.p22 = p22; cb.hsKnown = true; cb.usedRings = &usedRings; cb.fireOrder = &fireOrder; cb.dashRot = &dashRot; cb.dualH = dualH;
+        bindDashRestart(cb);
         actLog.clear(); cb.actLog = &actLog;
         ButtonsBody b; b.c = &cb; b.touch = &rt; b.usedRings = &usedRings;
         for (int k = 1; k <= 3; ++k) b.holding[k] = holding[k];
         if (!headHooksSet) {   // (made once: they read only this shadow's members)
             headHooks.updateJump = [this](Ctx& cc, float dt) { auto* s = cc.objs; cc.objs = world; upd::updateJump(cc, dt); cc.objs = s; };
             headHooks.spiderTestJump = [this](Ctx& cc, const GObj*) { auto* s = cc.objs; cc.objs = world; const bool r = spider::spiderTestJump(cc); cc.objs = s; return r; };
-            headHooks.startDashing = [this](Ctx& cc, const GObj* ring) { upd::startDashing(cc, ring); dashOn = true; dashFirstDone = false; dashRot = 0.0f; dashElapsed = 0.0f; };
+            headHooks.startDashing = [this](Ctx& cc, const GObj* ring) { upd::startDashing(cc, ring); restartDashAction(cc.P); };
             headHooks.stopDashing = [this](Ctx& cc) { upd::stopDashing(cc); dashOn = false; };
             // the teleport orb (ringJump's 0x2e arm -> GJBaseGameLayer::teleportPlayer, the orb's own exit tpEx / tpEy) is the portal's teleport on a copy of the orb
             headHooks.teleportPlayer = [this](Ctx& cc, const GObj* ring) { GObj o = *ring; teleportPortal(cc, &o); };
@@ -387,6 +406,7 @@ public:
 
         // ---- update ----
         Ctx& cu = stepCtx(1);
+        if (in.recordGameEvents) cu.gameEvents = &out.gameEvents;
         cu.L = L; cu.objs = world; cu.p22 = p22; cu.hsKnown = true; cu.usedRings = &usedRings; cu.fireOrder = &fireOrder;
         sm(5);
         upd::playerUpdate(cu, in.dt, [](Ctx& cc, float d) { upd::updateJump(cc, d); });
@@ -422,13 +442,14 @@ public:
         cand.resize(nCand);   // (the same list as a clear and nCand push_backs, which were 0.5 us of a tick with 170 objects around the player)
         { GObj* const o0 = objs.data(); GObj** const c0 = cand.data(); for (size_t i = 0; i < nCand; ++i) c0[i] = o0 + i; }
         Ctx& cp = stepCtx(2);
+        if (in.recordGameEvents) cp.gameEvents = &out.gameEvents;
         cp.objs = &objs; cp.L = L;
         if (nb.ok) { cp.lkWorld = &uidOnce; cp.lkIndex = [](const void* m, int u) -> long long { const auto& M = *(const std::unordered_map<int, long long>*)m; const auto it = M.find(u); return it == M.end() ? -1 : it->second; }; cp.lkObjs = &objs; cp.lkStamp = nb.stamp[1].data(); cp.lkPos = nb.pos[1].data(); cp.lkGen = nb.gen[1]; }   // Ctx::byUid: nbPass by place (the cells' part and the slot uids appended above)
         cp.spiderJump = [](Ctx& cc) { return spider::spiderTestJump(cc); };
         cp.slopeRotation = [](Ctx& cc, float d) { upd::updateSlopeRotation(cc.P, d); };
         cp.dashRot = &dashRot;
         cp.stopDash = [](Ctx& cc) { SelfShadow& S = *g_self(); upd::stopDashing(cc); S.dashOn = false; };
-        g_self() = this;
+        bindDashRestart(cp);
         cp.ringJump = [](Ctx& cc, GObj* o) {   // the pass touches a ring: playerTouchedRing registers it, then PlayerObject::ringJump decides (buttons.hpp)
             SelfShadow& S = *g_self();
             S.rt.touched(o->uid);
@@ -437,7 +458,7 @@ public:
             ButtonsHooks hk;
             hk.updateJump = [&](Ctx& c2, float dt) { auto* sv = c2.objs; c2.objs = S.world; upd::updateJump(c2, dt); c2.objs = sv; };
             hk.spiderTestJump = [&](Ctx& c2, const GObj*) { return spider::spiderTestJump(c2); };
-            hk.startDashing = [&](Ctx& c2, const GObj* ring) { upd::startDashing(c2, ring); S.dashOn = true; S.dashFirstDone = false; S.dashRot = 0.0f; S.dashElapsed = 0.0f; };
+            hk.startDashing = [&](Ctx& c2, const GObj* ring) { upd::startDashing(c2, ring); S.restartDashAction(c2.P); };
             hk.stopDashing = [&](Ctx& c2) { upd::stopDashing(c2); S.dashOn = false; };
             hk.teleportPlayer = [&](Ctx& c2, const GObj* ring) { GObj og = *ring; teleportPortal(c2, &og); };
             return ringJump(b, o, hk);
@@ -546,8 +567,13 @@ private:
         w.activated = v;
     }
     void writeBack(const std::vector<GObj>& v, const std::vector<uint32_t>& idx) {
-        if (p2Phase) {   // player 2's fired rings go to its own set, not the world's flag
-            for (const GObj* p : actLog) if (p >= v.data() && p < v.data() + v.size() && p->activated) act2.insert(p->uid);
+        if (p2Phase) {   // Rings are per player; destroyObject (2.2091 0x31d536) writes the shared object.
+            for (const GObj* p : actLog) {
+                if (p < v.data() || p >= v.data() + v.size() || !p->activated) continue;
+                if (p->type != 0x15) { act2.insert(p->uid); continue; }
+                auto it = uidIndex.find(p->uid);
+                if (it != uidIndex.end()) { setActivated(it->second, true); activatedChangedAt((uint32_t)it->second); }
+            }
             actLog.clear();
             return;
         }
@@ -614,7 +640,7 @@ private:
 
     static int cellOfD(double v, float s) { if (!(v > 0.0)) return 0; return (int)(v < 1e7 ? (double)s * v : (double)(s * 1e7f)); }
     static uint64_t cellKey(int cx, int cy) { return ((uint64_t)(uint32_t)cx << 32) | (uint64_t)(uint32_t)cy; }
-    uint64_t keyOf(const GObj& o) const { return cellKey(cellOfD((double)o.cx + (double)o.secDx, tmpl::kScaleX), cellOfD((double)o.cy + (double)o.secDy, dynHeight ? 0.01f : 0.0f)); }
+    uint64_t keyOf(const GObj& o) const { return cellKey(cellOfD(o.realX(), tmpl::kScaleX), cellOfD(o.realY(), dynHeight ? 0.01f : 0.0f)); }
     void fileMover(uint32_t i, uint64_t k) {
         std::vector<uint32_t>& v = nb.mcells[k];
         const int u = (*world)[i].uid;
@@ -749,7 +775,7 @@ private:
         const int pcx = px > 0.0f ? (int)(px < 1e7f ? px * sxs : sxs * 1e7f) : 0, pcy = py > 0.0f ? (int)(py < 1e7f ? py * sys : sys * 1e7f) : 0;
         const std::vector<GObj>& W = *world;
         // The reuse (setNbReuse): the copies the last call into this buffer made, for the same cells, are what a fresh copy would be except for
-        // `activated` (the only GObj member a step writes: buttons.hpp ringJump; writeBack has put it into the world) and the extras appended after
+        // `activated` (written by ringJump and destroyBreakable; writeBack has put it into the world) and the extras appended after
         // them (the rings below, the pass's slot uids): cut back to the cells' part (the extras' stamps taken off, the cells' part keeps this buffer's
         // stamps), and `activated` read again from the world when it may have changed there since (needResync: the other buffer's writeBack wrote a
         // ring, or the caller said activatedChanged).
@@ -799,13 +825,15 @@ private:
                 ordered.push_back(W[it->second]); idx.push_back((uint32_t)it->second); stamp[it->second] = gen;
             }
         }
-        if (p2Phase) for (GObj& o : ordered) o.activated = act2.count(o.uid) != 0;   // --shadowringp2: player 2 sees its own fired set
+        if (p2Phase) for (GObj& o : ordered) if (o.type != 0x15) o.activated = act2.count(o.uid) != 0;   // --shadowringp2: player 2 sees its own fired set, but shared breakables
         if (nbCheck() && !p2Phase) {   // ST_NBRCHECK=1: the old scan beside the index, every call
             const std::vector<GObj> ref = neighbourhoodScan(px, py, forButtons);
             bool same = ref.size() == ordered.size();
             for (size_t k = 0; same && k < ref.size(); ++k) {
                 const GObj &r = ref[k], &o = ordered[k];
-                same = r.uid == o.uid && std::memcmp(&r.rx, &o.rx, sizeof(float) * 10) == 0 && r.activated == o.activated && r.inactive == o.inactive && r.type == o.type;   // rx ry rw rh cx cy prevCx prevCy radius scaleX
+                same = r.uid == o.uid && std::memcmp(&r.rx, &o.rx, sizeof(float) * 6) == 0   // rx ry rw rh cx cy
+                    && std::memcmp(&r.prevCx, &o.prevCx, sizeof(float) * 5) == 0   // prevCx prevCy radius scaleX scaleY
+                    && r.activated == o.activated && r.inactive == o.inactive && r.farHold == o.farHold && r.type == o.type;
             }
             if (!same) { std::fprintf(stderr, "ST_NBRCHECK: the index's neighbourhood differs from the scan at (%f, %f) forButtons %d: %zu vs %zu objects\n", px, py, (int)forButtons, ordered.size(), ref.size()); std::abort(); }
         }
@@ -844,13 +872,13 @@ private:
         std::vector<const GObj*> nearby;
         for (const GObj& o : *world) {
             if (o.extCol) continue;
-            const int cx = cellOf((double)o.cx + (double)o.secDx, sxs), cy = cellOf((double)o.cy + (double)o.secDy, sys);
+            const int cx = cellOf(o.realX(), sxs), cy = cellOf(o.realY(), sys);
             if (cx >= pcx - 1 && cx <= pcx + 1 && cy >= pcy - 1 && cy <= pcy + 1) nearby.push_back(&o);
         }
         for (int ix = std::max(0, pcx - 1); ix <= pcx + 1; ++ix)
             for (int iy = std::max(0, pcy - 1); iy <= pcy + 1; ++iy) {
                 std::vector<const GObj*> cell;
-                for (const GObj* o : nearby) if (cellOf((double)o->cx + (double)o->secDx, sxs) == ix && cellOf((double)o->cy + (double)o->secDy, sys) == iy) cell.push_back(o);
+                for (const GObj* o : nearby) if (cellOf(o->realX(), sxs) == ix && cellOf(o->realY(), sys) == iy) cell.push_back(o);
                 std::sort(cell.begin(), cell.end(), [](const GObj* a, const GObj* b) { return a->uid < b->uid; });
                 for (const GObj* o : cell) ordered.push_back(*o);
             }

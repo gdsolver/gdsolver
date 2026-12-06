@@ -23,6 +23,7 @@
 // give-up, because a run that did NOT clear is the one whose map is worth reading. It is also
 // producible after the fact from a run's log (py/itermap_from_log.py), so the maps of every run
 // already on disk exist without re-solving anything.
+#include "mod/tickrate.hpp"
 #include <algorithm>
 #include <chrono>
 #include <map>
@@ -365,8 +366,8 @@ inline long long barTicks() {
     long long t = g_barTicksSeen;
     if (!g_cfg.inputs.empty() && (long long)g_cfg.inputs.back().step > t)
         t = (long long)g_cfg.inputs.back().step;
-    if (t < 240) t = 240;
-    return t + 480;
+    if (t < tickrate::kTicksPerSecondI) t = tickrate::kTicksPerSecondI;
+    return t + 2 * tickrate::kTicksPerSecondI;
 }
 
 // The x the run was at on that tick, or -1 if it has not been there.
@@ -1629,7 +1630,7 @@ inline void endSeek(const char* why) {
 // frame whatever the clock is doing.
 inline int seekLoops(float dt) {
     if (g_seekRestart || g_seekTick < 0) return 0;
-    float ticksPerLoop = dt * 240.f;
+    float ticksPerLoop = dt * tickrate::kTicksPerSecondF;
     if (!(ticksPerLoop > 0.5f)) ticksPerLoop = 1.f;    // also catches NaN
     const long long remT = g_seekTick - g_nowTick;
     if (remT <= 0) return 0;
@@ -1649,7 +1650,7 @@ inline int seekLoops(float dt) {
 inline bool seekArrived(bool dead, float dt) {
     if (g_seekRestart || g_seekTick < 0) return false;
     if (dead) return true;
-    const long long slack = (long long)std::max(1.f, dt * 240.f);
+    const long long slack = (long long)std::max(1.f, dt * tickrate::kTicksPerSecondF);
     return g_nowTick + slack > g_seekTick;
 }
 
@@ -1662,7 +1663,7 @@ inline bool seekArrived(bool dead, float dt) {
 // crossed the whole of lv22 and ran off the end of the level. Slower on both counts, so that a
 // second of holding is worth about twenty seconds of level and crossing a level takes a
 // deliberate hold.
-constexpr long long kSeekStepTicks = 5 * 240;
+constexpr long long kSeekStepTicks = 5 * tickrate::kDefaultTicksPerSecond;   // a window written in ticks: it does not follow the rate (tickrate.hpp)
 inline long long seekStep(int repeats) {
     long long mult = 1 + repeats / 6;
     if (mult > 6) mult = 6;

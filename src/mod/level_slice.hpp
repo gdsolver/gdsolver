@@ -109,6 +109,7 @@ inline int g_reflies = 0;
 // cfg stagecuts (STAGES, below): the cuts, ascending, each short of the level's last object; the piece
 // being played (size() = the level itself, -1 = off); the pieces handed on.
 inline std::vector<double> g_stageCuts;
+inline bool g_stageGateOpen = false;   // cfg stageautogate: the slice keeps enough objects for stageauto=4 to be in force (maybeSliceOnly)
 inline int g_stage = -1;
 inline int g_stageHandOffs = 0;
 inline std::string g_stageBase;   // what the pieces are cut from: the level's string, or the slice's copy of it
@@ -134,9 +135,37 @@ inline void holdOrig(GJGameLevel* l) {
     g_orig = l;
 }
 
+// The 2.2 changes bytes of the level's own layer and players, which every copy's layer takes. GJBaseGameLayer::resetLevelVariables derives them from
+// the level's kA40 and, for official level 22, also from the level's type and id, which a copy does not have: on level 22 the players read 1 on the copy
+// and 0 on the level, so the copy flew (and was solved) with another physics than the level its plan is verified on. Taken from the level's layer when
+// the first copy is about to replace it (by then it has been reset), and put on a copy's layer after each of its resetLevelVariables (hooks_gamelayer).
+struct Flags22 { bool have = false, said = false, layer = false, p1 = false, p2 = false; };
+inline Flags22 g_flags22;
+
+inline void takeFlags22(PlayLayer* pl) {
+    if (!pl || !g_orig || pl->m_level != g_orig || !pl->m_player1 || !pl->m_player2) return;
+    g_flags22 = {true, false, pl->m_enable22Changes, pl->m_player1->m_enable22Changes, pl->m_player2->m_enable22Changes};
+}
+
+inline void giveFlags22(GJBaseGameLayer* l) {
+    if (g_phase == Off || !g_flags22.have || !l->m_level || l->m_level == g_orig || !l->m_player1 || !l->m_player2) return;
+    if (!g_flags22.said) {   // once per run: what the copy's own reset had put in, and what it gets
+        g_flags22.said = true;
+        char b[160];
+        snprintf(b, sizeof(b), "slice: the copy takes the level's 2.2 bytes: layer %d players %d %d (its own reset: %d, %d %d)",
+                 (int)g_flags22.layer, (int)g_flags22.p1, (int)g_flags22.p2, (int)l->m_enable22Changes,
+                 (int)l->m_player1->m_enable22Changes, (int)l->m_player2->m_enable22Changes);
+        writeResult(b);
+    }
+    l->m_enable22Changes = g_flags22.layer;
+    l->m_player1->m_enable22Changes = g_flags22.p1;
+    l->m_player2->m_enable22Changes = g_flags22.p2;
+}
+
 inline void reset() {
     g_phase = Off;
     holdOrig(nullptr);
+    g_flags22 = {};
     g_cut = slice::Cut{};   // before the string its views point into
     g_raw.clear();
     g_keepX.clear();
@@ -175,6 +204,7 @@ inline void reset() {
     g_heldType = -1;
     g_origCoins = 0;
     g_stageCuts.clear();
+    g_stageGateOpen = false;
     g_stageRows.clear();
     g_stageClearT = -1;
     g_stageCutX = 0.0;
@@ -434,6 +464,7 @@ inline void swapWhenClear(geode::Ref<GJGameLevel> keep, int frames, std::string 
                          : "slice: swapping the level in (waited " + std::to_string(frames)
                                + " frame(s) for the scene to settle"
                                + (seen.empty() ? "" : ": " + seen) + ")");
+        takeFlags22(PlayLayer::get());   // the outgoing layer, when it is the level's own
         g_forceCleanStart = true;
         g_swapInit = true;
         phase::begin("cutting / swapping the level in (slice)");
@@ -482,8 +513,9 @@ inline std::string whyLine(const slice::Cut& c) {
 // Why: the cost of a round that follows the level's length (the model's table, the recordings,
 // the recorder's pass) is paid at the length of the piece, and a hand-off in one game saves the
 // restart a hand-off between two games costs. A DEVELOPMENT AID, off by default: the plan one
-// piece hands the next is a seed from the same run, so the result is not reported as a cold solve
-// (CLAUDE.md rule 1) -- every piece is solved cold, the level's last one from the plan in hand.
+// piece hands the next is a seed from the same run: with the cuts given by hand (cfg stagecuts) the result is
+// not reported as a cold solve (CLAUDE.md rule 1); with the cuts chosen from the level's own data (cfg
+// stageauto) it is counted as one -- every piece is solved cold, the level's last one from the plan in hand.
 // A cut inside a cluster of portals can hand on a lane that dead-ends past it (measured on
 // a long custom level at x=45,400); the loop then walks back on the longer level as after any wall.
 // The x of an object string ("1,id,2,x,3,y,..."): false when it has none.
@@ -718,10 +750,86 @@ inline GJGameLevel* makeStageCopy(int idx, size_t* keptOut) {
     return makeCopy(s);
 }
 
-// The pieces' cuts for a level whose objects reach `maxX`: false (and a line) when none is short of it.
-inline bool setStageCuts(double maxX) {
+// ---- automatic cuts (cfg `stageauto=<n>` / `stageautoobjs=<m>` / `stageautometric=<k>`) ----
+// The cuts come from the level string alone -- no wall, no death, no x of the user's. THE WEIGHT of an object is
+// this one function, so the yardstick is one place to change: metric 0 counts the objects the slice kept (a
+// placeholder, slice::kPlaceholderId, is not one), metric 1 weighs nothing per object and cuts at equal x. The n-1
+// cuts are at the x where the running weight first reaches j/n of the total; stagecutcheck then moves each to a safe x.
+inline bool objectNumber(std::string_view o, const char* key, double* v) {
+    const std::string k(key);
+    size_t pos = 0;
+    while (pos < o.size()) {
+        const size_t c1 = o.find(',', pos);
+        if (c1 == std::string_view::npos) return false;
+        const size_t c2 = o.find(',', c1 + 1);
+        if (o.substr(pos, c1 - pos) == k) {
+            const std::string t(o.substr(c1 + 1, (c2 == std::string_view::npos ? o.size() : c2) - c1 - 1));
+            char* end = nullptr;
+            *v = std::strtod(t.c_str(), &end);
+            return end != t.c_str();
+        }
+        if (c2 == std::string_view::npos) return false;
+        pos = c2 + 1;
+    }
+    return false;
+}
+
+inline double stageObjectWeight(int metric, int id) {
+    if (metric == 0) return id == slice::kPlaceholderId ? 0.0 : 1.0;
+    return 0.0;
+}
+
+inline bool stageCutsWanted() { return !g_cfg.stageCuts.empty() || g_cfg.stageAuto >= 2 || g_cfg.stageAutoObjs > 0 || g_stageGateOpen; }
+
+inline std::vector<double> autoStageCuts(const std::string& base, double maxX) {
     std::vector<double> cuts;
-    for (const double c : parseStageCuts(g_cfg.stageCuts))
+    const int metric = g_cfg.stageAutoMetric;
+    std::vector<std::pair<double, double>> pts;   // (x, weight), ascending x
+    double total = 0.0;
+    const size_t h = base.find(';');
+    if (h == std::string::npos) return cuts;
+    for (size_t pos = h + 1; pos < base.size();) {
+        size_t e = base.find(';', pos);
+        if (e == std::string::npos) e = base.size();
+        const std::string_view o(base.data() + pos, e - pos);
+        pos = e + 1;
+        double x = 0.0, id = 0.0;
+        if (o.empty() || !objectX(o, &x)) continue;
+        objectNumber(o, "1", &id);
+        const double w = stageObjectWeight(metric, (int)id);
+        if (w > 0.0) { pts.push_back({x, w}); total += w; }
+    }
+    std::sort(pts.begin(), pts.end());
+    int n = g_cfg.stageAuto;
+    if (n < 2 && g_stageGateOpen) n = 4;   // the gate stands in for stageauto=4
+    if (g_cfg.stageAutoObjs > 0 && metric == 0 && total > 0.0) n = (int)std::ceil(total / (double)g_cfg.stageAutoObjs);
+    if (n < 2) return cuts;
+    char b[300];
+    snprintf(b, sizeof(b), "stage: auto cuts from the level's own data (cfg stageauto=%d stageautoobjs=%d stageautometric=%d): "
+             "%d pieces, weight %.0f over x up to %.0f - no x or wall given", g_cfg.stageAuto, g_cfg.stageAutoObjs, metric, n, total, maxX);
+    writeResult(b);
+    for (int j = 1; j < n; ++j) {
+        double x = 0.0, run = 0.0;
+        if (metric == 1) x = maxX * (double)j / (double)n;
+        else {
+            const double want = total * (double)j / (double)n;
+            for (const auto& p : pts) { run += p.second; x = p.first; if (run >= want) break; }
+        }
+        if (!cuts.empty() && x <= cuts.back()) continue;
+        cuts.push_back(x);
+        snprintf(b, sizeof(b), "stage: auto cut %d of %d at x=%.0f (weight up to it %.0f of %.0f, %.1f%%)", j, n - 1, x,
+                 run, total, total > 0.0 ? 100.0 * run / total : 0.0);
+        writeResult(b);
+    }
+    return cuts;
+}
+
+// The pieces' cuts for a level whose objects reach `maxX`: false (and a line) when none is short of it. `base` is
+// the string the pieces are cut from (the automatic cuts read it).
+inline bool setStageCuts(double maxX, const std::string& base) {
+    std::vector<double> cuts;
+    const std::vector<double> wanted = g_cfg.stageCuts.empty() ? autoStageCuts(base, maxX) : parseStageCuts(g_cfg.stageCuts);
+    for (const double c : wanted)
         if (c < maxX) cuts.push_back(c);
     if (cuts.empty()) {
         writeResult("stage: not used - cfg stagecuts=" + g_cfg.stageCuts + " has no cut short of the "
@@ -766,7 +874,7 @@ inline bool beginStagesRaw(GJBaseGameLayer* l) {
         return false;
     }
     g_raw = std::move(raw);
-    if (!setStageCuts(stringMaxX(g_raw))) {
+    if (!setStageCuts(stringMaxX(g_raw), g_raw)) {
         g_raw.clear();
         return false;
     }
@@ -896,7 +1004,7 @@ inline bool maybeSliceOnly(GJBaseGameLayer* l) {
     // trigger table and it cleared with all three coins.
     const bool dropTriggers = g_cfg.sliceTriggers && !g_cfg.coinRoute;
     g_cut = slice::cut(g_raw, live, slice::Options{!g_cfg.sliceNoPosition, g_cfg.sliceNoTouch,
-                                                   dropTriggers});
+                                                   dropTriggers, g_cfg.sliceAliasGroups});
     if (g_cfg.sliceNoPosition)
         writeResult("slice: cfg slicenoposition - decorations read as positions are dropped too "
                     "(a cut that is wrong on purpose)");
@@ -911,6 +1019,13 @@ inline bool maybeSliceOnly(GJBaseGameLayer* l) {
              "%zu positional / %zu relevant groups;", g_cut.objects, g_cut.dropped, sliceMin(),
              g_cut.positionalGroups, g_cut.relevantGroups);
     writeResult(b + whyLine(g_cut));
+    // cfg stageautogate: the slice's keep count (objects less the ones the run cannot depend on) against N. Only when nothing was asked for by hand.
+    if (g_cfg.dpSolve && !g_cfg.sliceCount && g_cfg.stageAutoGate > 0 && g_cfg.stageCuts.empty() && g_cfg.stageAuto < 2 && g_cfg.stageAutoObjs <= 0) {
+        const long long keep = (long long)g_cut.objects - (long long)g_cut.dropped;
+        g_stageGateOpen = keep >= (long long)g_cfg.stageAutoGate;
+        writeResult(std::string("stage: gate ") + (g_stageGateOpen ? "open" : "closed") + " - the slice keeps " + std::to_string(keep) + " objects, cfg stageautogate="
+                    + std::to_string(g_cfg.stageAutoGate) + (g_stageGateOpen ? ": stageauto=4 is in force (the cuts come from the level's own data)" : ": solved as before, no stages"));
+    }
     // cfg `slicecount=1`: the census of what the rule would remove, one line per level, and no
     // solve (a suite steps straight on to its next level).
     if (g_cfg.sliceCount) {
@@ -956,7 +1071,7 @@ inline bool maybeSliceOnly(GJBaseGameLayer* l) {
                     : std::string("slice: cfg sliceuids=0 - the objects left out are removed, which "
                                   "renumbers every object after them (not for fidelity)"));
     // cfg stagecuts: the pieces are cut from this copy (STAGES, above); the last is the copy itself.
-    if (!g_cfg.stageCuts.empty() && setStageCuts(stringMaxX(g_raw)) && startStages(cutStr, true)) return true;
+    if (stageCutsWanted() && setStageCuts(stringMaxX(g_raw), cutStr) && startStages(cutStr, true)) return true;
     g_phase = Sliced;
     swapTo(makeCopy(cutStr), kept + g_placeholders);
     return true;
@@ -968,7 +1083,7 @@ inline bool maybeSlice(GJBaseGameLayer* l) {
     const bool first = g_phase == Off;
     if (maybeSliceOnly(l)) return true;
     // cfg stagecuts without a slice to cut from: the pieces are cut from the level itself.
-    if (first && g_phase == Off && !g_cfg.stageCuts.empty() && g_cfg.dpSolve) return beginStagesRaw(l);
+    if (first && g_phase == Off && stageCutsWanted() && g_cfg.dpSolve) return beginStagesRaw(l);
     return false;
 }
 

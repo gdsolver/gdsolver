@@ -1,0 +1,12 @@
+input=509,1
+input=512,0
+input=694,1
+input=697,0
+input=1202,1
+input=1205,0
+input=1387,1
+input=1390,0
+input=1895,1
+input=1898,0
+input=2080,1
+input=2083,0

@@ -1,4 +1,5 @@
 #pragma once
+#include "mod/tickrate.hpp"
 // ============================================================================
 // Section-limited GD solver (cfg `secsolve=1`)
 //
@@ -189,7 +190,7 @@ inline bool g_log = false;
 // advances 4 ticks. If the ticks per call differ, the phase of any processing
 // tied to the call (if there is any) rather than to the substep shifts.
 // Kept as a knob so this is the first suspect when restore fidelity breaks.
-inline double g_dt = 1.0 / 240.0;
+inline double g_dt = 1.0 / tickrate::kDefaultTicksPerSecond;   // (the session start sets it to the game's rate while it is still this: repair.hpp)
 // cfg `secoff`: how many ticks to shift the input sequence by in secverify. The
 // mapping is decided by MEASUREMENT, not derivation — where within the tick the
 // button takes effect (before or after update) enters into it, so it is not

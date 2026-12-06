@@ -20,10 +20,10 @@ It is off unless a session asks for it, and with it off nothing changes.
 ## Running one
 
 ```bash
-python py/takeover.py play --level 16 --plan data/solution_lv16_dp.txt --at 5200 --worker-id 101
+python py/takeover.py play --level 16 --plan data/solution_lv16_dp.txt --at 5200 --worker-id <N>
 ```
 
-The worker is always named (`--worker-id`): which workers are free is the operator's arrangement.
+The worker is always named (`--worker-id <N>`, a worker you provisioned with `python -m gdtas.provision --worker-id N`): which workers are free is the operator's arrangement.
 
 - `--at <tick>` or `--at-x <x>` is the point. The plan is flown there quickly with the picture on,
   the last two seconds at normal speed so you see what is coming, and then the game stops for a
@@ -70,7 +70,7 @@ A custom level is played from its level file: `--level 9001 --levelfile <file>`.
 ### Taking over wherever the replay stands
 
 ```bash
-python py/takeover.py play --level 16 --plan data/solution_lv16_dp.txt --worker-id 101
+python py/takeover.py play --level 16 --plan data/solution_lv16_dp.txt --worker-id <N>
 ```
 
 With neither `--at` nor `--at-x` (the session's `takeoverkey=1`, off by default) there is no point
@@ -103,7 +103,7 @@ same plan is fed at. That is the claim `check` tests rather than assumes.
 ## Checking a run
 
 ```bash
-python py/takeover.py check <run directory> --worker-id 101
+python py/takeover.py check <run directory> --worker-id <N>
 ```
 
 For every attempt, with nobody at the keyboard:

@@ -2,7 +2,9 @@
 // The trigger shadow's loader: everything static about a level (objects, groups, triggers and their extra columns, Areas and their tables, Stops, channels) read from the level's dump files into a
 // TrigShadow, and nothing from a flight: no player x, no trigfire.csv, no wtrace.csv. Moved out of tools/trig_replay.cpp unchanged so that the tool and the search run the same code.
 // The caller adds what a flight gives (a recording's touch / spawn events, the crossing reference) and calls S.finish().
+#include "dp/game_event.hpp"   // (--collevent) kCollSlots
 #include "dp/trigshadow.hpp"
+#include "dp/constants.hpp"   // g_spawnBySource (a tool that includes this header first has no other way to it)
 
 #include <algorithm>
 #include <cstdio>
@@ -82,6 +84,9 @@ struct TrigLoadOpts {
     bool camLock = false;        // run the Moves locked to the camera (lockcamx / lockcamy): TrigDef::camLockOk
     bool items = false;          // run the Count (1611) and Instant Count (1811) triggers: the item counters are fed from outside (TrigShadow::addItemEvent); the Count's multi-activate comes from the level string (key 104)
     bool areaEditWide = false;   // an Edit Area (3011..3015) may also change the Area's moveDist / scale x, y / offY / relFade and its tint / opacity / colour fields (the last are not read by the shadow)
+    bool follow = false;         // --shadowfollowtrig: run the Follow triggers (1347)
+    bool pickTok = false;        // --pickuptok (triggers.hpp): a touch Pickup's contacts are told to the shadow, so it is a writer of its item the shadow runs
+    bool areaXy0 = false;        // --shadowareaxy0: with XY mode off the XY values do not keep the distance shapes from running
     bool areaAngle = false;      // run an Area Move in the angle shape at any angle (areas.txt angle: 0 down, 180 up ...), not only 0
     bool areaRadial = false;     // run an Area (Move / Scale) of direction type 0 (the distance from the centre point) and the `relative` angle shape (areas.txt offY / relFade)
     bool areaScale = false;      // run an Area Scale (3008, areas.txt scaleX / scaleY) that is a constant shape: the objects' size factor per step (ObjState::asx / asy)
@@ -89,7 +94,7 @@ struct TrigLoadOpts {
     bool pickup = false;         // run a Pickup trigger (1594, touch) in the shadow: a touch of its object switches its target group on / off (the triggers.txt actgrp column)
     bool remapChain = false;     // run a Spawn with a group remap in the shadow's own chain (the keys handed down the call), instead of leaving its chain to the record
     bool areaEOut = false;       // run an Area Move that has a separate ease-out (areas.txt eOut = 1; eOutType / eOutRate / eOutBuf)
-    bool random = false;         // run the Random (1912) and Advanced Random (2068) triggers: the trigger LCG is drawn in the shadow (TrigShadow::rng_); needs the level string (scale=) and, for the Advanced Random, trigext.txt
+    bool random = false;         // model the trigger LCG (Random, Advanced Random and covered Spawn Delay Range); needs the level string (scale=)
     bool randomPin = false;      // the first step's draws use the in-reset seed 0x48c67641 and the stream restarts at 0 after it (the mod's rngearly / rngfix); false = the whole stream from 0
     bool collision = false;      // run the collision blocks and the Collision triggers (collblocks.txt in the dump directory: uid,blockid of each collision block, object id 1816)
     std::string levelString;     // the level's string (a .lvl): the Sequence triggers' lists (keys 435..439) are read from it, matched to the dump's uids by place; "" = Sequences are not run
@@ -135,6 +140,61 @@ inline std::unordered_map<int, SeqParams> parseSequences(const TsLevelObjs& lvl,
     std::unordered_map<int, SeqParams> best;
     for (double dy : {0.0, 90.0}) {
         std::unordered_map<int, SeqParams> cur; std::unordered_set<int> used;
+        for (const Str& s : strs) {
+            int bu = -1; double bd = 1e18;
+            for (const Row& r : rows) { if (used.count(r.uid)) continue; const double d = std::fabs(r.cx - s.x) + std::fabs(r.cy - (s.y + dy)); if (d < bd) { bd = d; bu = r.uid; } }
+            if (bu >= 0 && bd <= 6.0) { used.insert(bu); cur[bu] = s.p; }
+        }
+        if (cur.size() > best.size()) best = cur;
+    }
+    return best;
+}
+// The Timers (id 3614) of a level string by the uid objrects.txt gives them (matched by place, as parseSequences), and the items a Time Event (3615) or a Time Control (3617) of the string names (key 80).
+// The keys are TimerTriggerGameObject::customObjectSetup's (0x660700): 80 the item (+0x6a0), 467 the start time (+0x740; none = 0), 473 the stop time (+0x748), 474 stop time enabled (+0x750), 468 don't
+// override (+0x751), 469 ignore time warp (+0x752), 470 the time modifier (+0x754), 471 start paused (+0x758). `hasMod`: the string has key 470 (a Timer without it is not run: what the member holds then
+// was not read).
+struct TimerParams { int item = 0; double start = 0, stop = 0; bool stopOn = false, dontOverride = false, ignoreTW = false, startPaused = false, hasMod = false; float mod = 1.0f; };
+inline std::unordered_map<int, TimerParams> parseTimers(const TsLevelObjs& lvl, const TsLines& objrects, std::unordered_set<int>& steered) {
+    std::unordered_map<int, TimerParams> out;
+    if (!lvl.ok) return out;
+    struct Str { double x = 0, y = 0; TimerParams p; };
+    std::vector<Str> strs;
+    for (const std::string& o : lvl.objs) {
+        const bool timer = o.compare(0, 7, "1,3614,") == 0;
+        if (!timer && o.compare(0, 7, "1,3615,") != 0 && o.compare(0, 7, "1,3617,") != 0) continue;
+        const auto f = tsSplit(o, ',');
+        Str s; bool ok = false;
+        for (size_t i = 0; i + 1 < f.size(); i += 2) {
+            const std::string& k = f[i]; const std::string& v = f[i + 1];
+            if (k == "2") s.x = std::atof(v.c_str());
+            else if (k == "3") { s.y = std::atof(v.c_str()); ok = true; }
+            else if (k == "80") s.p.item = std::atoi(v.c_str());
+            else if (k == "467") s.p.start = std::atof(v.c_str());
+            else if (k == "473") s.p.stop = std::atof(v.c_str());
+            else if (k == "474") s.p.stopOn = std::atoi(v.c_str()) != 0;
+            else if (k == "468") s.p.dontOverride = std::atoi(v.c_str()) != 0;
+            else if (k == "469") s.p.ignoreTW = std::atoi(v.c_str()) != 0;
+            else if (k == "470") { s.p.mod = (float)std::atof(v.c_str()); s.p.hasMod = true; }
+            else if (k == "471") s.p.startPaused = std::atoi(v.c_str()) != 0;
+        }
+        if (!timer) { steered.insert(s.p.item); continue; }
+        if (ok) strs.push_back(s);
+    }
+    struct Row { int uid; double cx, cy; };
+    std::vector<Row> rows;
+    {
+        const auto head = tsSplit(tsTrim(objrects.at(0)), ',');
+        int cId = -1, cUid = -1, cCx = -1, cCy = -1;
+        for (size_t i = 0; i < head.size(); ++i) { if (head[i] == "id") cId = (int)i; if (head[i] == "uid") cUid = (int)i; if (head[i] == "cx") cCx = (int)i; if (head[i] == "cy") cCy = (int)i; }
+        for (size_t li = 1; cId >= 0 && cUid >= 0 && li < objrects.lines.size(); ++li) {
+            const auto c = tsSplit(tsTrim(objrects.lines[li]), ',');
+            if ((int)c.size() <= std::max(std::max(cId, cUid), std::max(cCx, cCy)) || c[(size_t)cId] != "3614") continue;
+            rows.push_back({std::atoi(c[(size_t)cUid].c_str()), std::atof(c[(size_t)cCx].c_str()), std::atof(c[(size_t)cCy].c_str())});
+        }
+    }
+    std::unordered_map<int, TimerParams> best;
+    for (double dy : {0.0, 90.0}) {
+        std::unordered_map<int, TimerParams> cur; std::unordered_set<int> used;
         for (const Str& s : strs) {
             int bu = -1; double bd = 1e18;
             for (const Row& r : rows) { if (used.count(r.uid)) continue; const double d = std::fabs(r.cx - s.x) + std::fabs(r.cy - (s.y + dy)); if (d < bd) { bd = d; bu = r.uid; } }
@@ -192,16 +252,19 @@ inline std::unordered_map<int, RandParams> parseRandoms(const TsLevelObjs& lvl, 
     }
     return best;
 }
-// The objects of a level string that draw from the trigger LCG without the shadow running them: a Spawn Particle (3608, EffectGameObject::triggerObject case 0xe18) and a Spawn with a delay variation (1268, key 556: +0x784,
-// SpawnTriggerGameObject::triggerObject 0x4b91f0 draws one number when it is not 0). While there is one, the shadow's stream would drift from the game's: Random / Advanced Random are not run.
-inline size_t countOtherDraws(const TsLevelObjs& lvl) {
-    if (!lvl.ok) return 0;
-    size_t n = 0;
+// Check that the dump accounts for the level string's trigger-LCG consumers before starting the stream.
+struct TriggerDrawInventory { size_t particles = 0, rangedSpawns = 0, follows = 0, randoms = 0, advancedRandoms = 0; };
+inline TriggerDrawInventory triggerDrawInventory(const TsLevelObjs& lvl) {
+    TriggerDrawInventory n;
+    if (!lvl.ok) return n;
     for (const std::string& o : lvl.objs) {
-        if (o.compare(0, 7, "1,3608,") == 0) { ++n; continue; }
+        if (o.compare(0, 7, "1,3608,") == 0) { ++n.particles; continue; }
+        if (o.compare(0, 7, "1,3016,") == 0) { ++n.follows; continue; }
+        if (o.compare(0, 7, "1,1912,") == 0) { ++n.randoms; continue; }
+        if (o.compare(0, 7, "1,2068,") == 0) { ++n.advancedRandoms; continue; }
         if (o.compare(0, 7, "1,1268,") != 0) continue;
         const auto f = tsSplit(o, ',');
-        for (size_t i = 0; i + 1 < f.size(); i += 2) if (f[i] == "556" && std::atof(f[i + 1].c_str()) != 0.0) { ++n; break; }
+        for (size_t i = 0; i + 1 < f.size(); i += 2) if (f[i] == "556" && std::strtof(f[i + 1].c_str(), nullptr) != 0.f) { ++n.rangedSpawns; break; }
     }
     return n;
 }
@@ -295,7 +358,7 @@ inline std::unordered_set<int> parseCountMulti(const TsLevelObjs& lvl, const TsL
         if (cur.size() >= best.size()) best = cur;
     }
     return best;
-}struct TrigLoadResult { std::set<int> untracked; bool haveBits = false; std::unordered_map<int, std::vector<int>> groupsOf; };
+}struct TrigLoadResult { std::set<int> untracked; bool haveBits = false; std::unordered_map<int, std::vector<int>> groupsOf; std::set<int> pickRun; };
 
 // `tracked`: the objects a recording follows (empty = none: every grouped object of objrects.txt joins from the static dump)
 inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const std::vector<TrigTracked>& tracked) {
@@ -312,6 +375,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
     const bool noNestedRemap = o.noNestedRemap, noRemapMainObj = o.noRemapMainObj, noSpawnDelayRemap = o.noSpawnDelayRemap, noBlockers = o.noBlockers;
     std::unordered_map<int, std::vector<int>>& groupsOf = R.groupsOf;
     std::unordered_map<int, SeqParams> seqP;   // the Sequence triggers of the level string (o.levelString), by uid
+    std::unordered_map<int, TimerParams> timerP; std::unordered_set<int> timerSteered;   // the Timers (3614) of the level string, and the items a Time Event / Time Control names
     std::unordered_map<int, RandParams> randP;   // the Advanced Random triggers of the level string, by uid
     size_t nSeq = 0, nRand = 0, nNamed = 0;
     bool randRun = false;   // Random / Advanced Random are run (--trigshadowopts random, and the level has no other draw from the trigger LCG)
@@ -319,12 +383,24 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
     const TsLines objrectsFile = tsReadLines(ref + "/objrects.txt");   // read once: every pass below (and the parsers of the level string) reads these lines
     TsLevelObjs levelObjs; bool levelObjsRead = false;
     auto lvlObjs = [&]() -> const TsLevelObjs& { if (!levelObjsRead) { levelObjs = tsReadLevelObjs(o.levelString); levelObjsRead = true; } return levelObjs; };
+    const TriggerDrawInventory drawInventory = o.levelString.empty() ? TriggerDrawInventory{} : triggerDrawInventory(lvlObjs());
+    size_t dumpedRanges = 0;
     std::unordered_map<int, long long> rankOf;   // a line of objgroups.txt = the level's own object order
     {
         std::ifstream f(ref + "/objgroups.txt");
         std::string line;
         while (std::getline(f, line)) {
             std::istringstream is(line);
+            if (line.starts_with("#spawnorder ")) {
+                std::string tag;
+                int group;
+                if (!(is >> tag >> group)) continue;
+                std::vector<OrderedSpawnMember> list;
+                OrderedSpawnMember member{};
+                while (is >> member.uid >> member.x) list.push_back(member);
+                S.setOrderedSpawnMembers(group, std::move(list));
+                continue;
+            }
             int uid;
             if (!(is >> uid)) continue;
             rankOf[uid] = (long long)rankOf.size();
@@ -388,6 +464,16 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
             untracked.insert(uid);
         }
     }
+    {   // the box offsets (objrects.txt `boxdx` / `boxdy`, GameObject::getBoxOffset): the shadow holds box centres, and a Rotate / Scale turns positions. A dump without the columns: 0
+        const auto head = tsSplit(tsTrim(objrectsFile.at(0)), ',');
+        int cUid = -1, cDx = -1, cDy = -1;
+        for (size_t i = 0; i < head.size(); ++i) { if (head[i] == "uid") cUid = (int)i; if (head[i] == "boxdx") cDx = (int)i; if (head[i] == "boxdy") cDy = (int)i; }
+        for (size_t li = 1; cUid >= 0 && cDx >= 0 && cDy >= 0 && li < objrectsFile.lines.size(); ++li) {
+            const auto c = tsSplit(tsTrim(objrectsFile.lines[li]), ',');
+            if ((int)c.size() <= std::max(cUid, std::max(cDx, cDy))) continue;
+            S.setBoxOffset(std::atoi(c[(size_t)cUid].c_str()), std::atof(c[(size_t)cDx].c_str()), std::atof(c[(size_t)cDy].c_str()));
+        }
+    }
     {   // the object types (objrects.txt `type`): a solid / type 21 / type 25 object keeps its own rotation when a Rotate turns its group
         const auto head = tsSplit(tsTrim(objrectsFile.at(0)), ',');
         int cUid = -1, cType = -1;
@@ -413,6 +499,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
     }
     S.areaPhase = areaPhase;
     S.spawnModel = !noSpawn;
+    S.spawnGroupBySource = g_spawnBySource == 1;   // (--levelflags, not a levelflags.txt in ref: that one may be an earlier layer's)
     S.floatRotate = !doubleRotate;
     S.spawnPhase = spawnPhase;
     S.sectionWindow = !noWindow;
@@ -545,8 +632,8 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
             if (has("angleV")) a.angleV = D("angleV");
             const bool varFine = !a.anyVar() || S.varKnown();   // a variation term needs the table and the indices (areavar.txt); without them the Area is left to the record as before
             // the distance-at-an-angle shape; `relative` (direction type 0) moves along the centre -> object line, whatever the angle
-            const bool relShape = !noAngleArea && hasRel && a.dirType == 0 && I("relative") != 0 && I("xy") == 0 && (D("moveDist") != 0 || a.moveDistV != 0) && varFine && D("moveX") == 0 && D("moveY") == 0;
-            const bool angleShape = relShape || (!noAngleArea && I("xy") == 0 && (D("angle") == 0 || o.areaAngle) && varFine && (D("moveDist") != 0 || a.moveDistV != 0) && D("moveX") == 0 && D("moveY") == 0);
+            const bool relShape = !noAngleArea && hasRel && a.dirType == 0 && I("relative") != 0 && I("xy") == 0 && (D("moveDist") != 0 || a.moveDistV != 0) && varFine && (o.areaXy0 || (D("moveX") == 0 && D("moveY") == 0));
+            const bool angleShape = relShape || (!noAngleArea && I("xy") == 0 && (D("angle") == 0 || o.areaAngle) && varFine && (D("moveDist") != 0 || a.moveDistV != 0) && (o.areaXy0 || (D("moveX") == 0 && D("moveY") == 0)));
             if (angleShape) { a.angleMode = true; a.moveDist = D("moveDist"); a.angle = relShape ? 0.0 : D("angle"); }
             const bool dirOk = a.dirType == 1 || a.dirType == 2 || (a.dirType == 0 && hasRel && o.areaRadial && (D("offYV") == 0 || S.varKnown()));
             const bool shape = dirOk && (I("xy") == 1 || angleShape) && varFine && (I("relative") == 0 || relShape) && (I("eOut") == 0 || a.eOutOn) && a.eOutBuf != -3
@@ -567,6 +654,8 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
             // reaches no object in a way that counts: it is not left as an uncovered Area (the objects it names keep their coverage) -- the length / offset / angle variation only changes where it reaches, not what it does
             if (!shape && has("moveDist") && has("moveDistV") && D("moveDist") == 0 && D("moveDistV") == 0 && D("moveX") == 0 && D("moveXV") == 0 && D("moveY") == 0 && D("moveYV") == 0) {
                 S.addNoopTrigger(a.uid);
+                { if (areaIndex.empty()) for (const auto& tk : trigKey) { const auto mi = mapIndex.find(tk.second); if (mi != mapIndex.end()) areaIndex[tk.first] = mi->second; }
+                  const auto xi = areaIndex.find(a.uid); if (!areaTargetsFile.empty() && xi != areaIndex.end()) S.noteNoopIndex(a.uid, xi->second); }
                 g_areaWhy[a.uid] = "+nodisplacement";
                 continue;
             }
@@ -591,7 +680,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
         }
     }
     // trigext.txt (cfg trigext=1): one row per trigger object, those triggers.txt leaves out too
-    struct ExtRow { int actgrp = 0; int id = 0, ord = 0, chan = 0, spawn = 0, touch = 0, tp1 = 0, tp2 = 0, mva = 0, target = 0, center = 0, item1 = 0, item2 = 0, i1mode = 0, i2mode = 0, tmode = 0, res1 = 0, res2 = 0, res3 = 0, rnd1 = 0, rnd2 = 0, sgn1 = 0, sgn2 = 0; double cx = 0, cy = 0, mod1 = 0, mod2 = 0, tol = 0; std::vector<unsigned> raw; };   // raw: itemraw's words from +0x740 (hex), of an Item trigger / a Pickup trigger / a Teleport
+    struct ExtRow { int actgrp = 0, cpp = 0, onexit = 0; int id = 0, ord = 0, chan = 0, spawn = 0, touch = 0, tp1 = 0, tp2 = 0, mva = 0, target = 0, center = 0, item1 = 0, item2 = 0, i1mode = 0, i2mode = 0, tmode = 0, res1 = 0, res2 = 0, res3 = 0, rnd1 = 0, rnd2 = 0, sgn1 = 0, sgn2 = 0; double cx = 0, cy = 0, mod1 = 0, mod2 = 0, tol = 0; bool followCol = false; double flx = 0, fly = 0; std::vector<unsigned> raw; };   // flx / fly: a Follow's X / Y Mod (flxmod / flymod, followCol when the row has both); raw: itemraw's words from +0x740 (hex), of an Item trigger / a Pickup trigger / a Teleport
     std::unordered_map<int, ExtRow> extRows;
     if (!extDir.empty()) {
         std::ifstream ef(extDir + "/trigext.txt");
@@ -617,7 +706,10 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
                 }
                 if (ec.count("tgtmode")) r.tmode = std::atoi(c[(size_t)ec["tgtmode"]].c_str());
                 if (ec.count("itemraw") && c[(size_t)ec["itemraw"]] != "-") for (const std::string& h : tsSplit(c[(size_t)ec["itemraw"]], ':')) r.raw.push_back((unsigned)std::strtoul(h.c_str(), nullptr, 16));
+                if (ec.count("flxmod") && ec.count("flymod") && c[(size_t)ec["flxmod"]] != "-" && c[(size_t)ec["flymod"]] != "-") { r.followCol = true; r.flx = std::atof(c[(size_t)ec["flxmod"]].c_str()); r.fly = std::atof(c[(size_t)ec["flymod"]].c_str()); }
                 if (ec.count("actgrp")) r.actgrp = std::atoi(c[(size_t)ec["actgrp"]].c_str());
+                if (ec.count("cpp")) r.cpp = std::atoi(c[(size_t)ec["cpp"]].c_str());
+                if (ec.count("onexit")) r.onexit = std::atoi(c[(size_t)ec["onexit"]].c_str());
                 if (ec.count("item1") && ec.count("item2")) { r.item1 = std::atoi(c[(size_t)ec["item1"]].c_str()); r.item2 = std::atoi(c[(size_t)ec["item2"]].c_str()); }
                 r.tp1 = std::atoi(c[(size_t)ec["tp1"]].c_str()); r.tp2 = std::atoi(c[(size_t)ec["tp2"]].c_str()); r.mva = std::atoi(c[(size_t)ec["mva"]].c_str());
                 extRows[std::atoi(c[(size_t)ec["uid"]].c_str())] = r;
@@ -641,6 +733,11 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
         // an Item trigger's two inputs, as activateItemEditTrigger / activateItemCompareTrigger decide which of them is read
         auto usedItem = [](int mode, int item) { return !(mode == 0 || (item < 1 && (unsigned)(mode - 3) > 1u)); };
         std::set<int> bad;   // writers the shadow does not run
+        // --pickuptok: the shadow's pass meets a touch Pickup where the level has it, so only one that no mover or Toggle of the level aims at is told: its groups against the targets of Move, Rotate, Follow,
+        // Follow Player Y, Scale, the Areas, Advanced Follow, Keyframe, and the ones that toggle a group (Toggle, Toggle Orb, Count, Instant Count, Collision)
+        std::set<int> restless;
+        if (o.pickTok) for (const auto& kv : extRows) switch (kv.second.id) { case 901: case 1049: case 1594: case 1611: case 1811: case 1815: case 1346: case 1347: case 1814: case 2067: case 3006: case 3007: case 3008: case 3009: case 3010: case 3016: case 3033: restless.insert(kv.second.target); break; default: break; }
+        auto stays = [&](int uid) { const auto g = groupsOf.find(uid); if (g != groupsOf.end()) for (int h : g->second) if (restless.count(h)) return false; return true; };
         if (attemptNo != 1)   // a persistent item carries its value from the attempt before: not known
             for (const auto& kv : extRows) if (kv.second.id == 3641 && flagByte(kv.second, 13, 0) != 0) itemUnknown.insert(kv.second.item1);
         for (bool changed = true; changed;) {
@@ -649,7 +746,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
                 const ExtRow& r = kv.second;
                 if (r.id != 1817 && r.id != 3619 && r.id != 3641) continue;
                 if (bad.count(kv.first)) continue;
-                bool ok = r.touch == 0;
+                bool ok = r.touch == 0 || (o.pickTok && r.id == 1817 && r.spawn == 0 && stays(kv.first));   // (--pickuptok: a touch Pickup's contacts are told to the shadow)
                 if (r.id == 1817) {   // count +0x740, mode +0x744, override byte +0x749, factor +0x74c
                     const int mode = (int)raw(r, 1);
                     ok = ok && r.raw.size() >= 4 && mode >= 0 && mode <= 2;
@@ -678,6 +775,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
             const ExtRow& r = kv.second;
             if (bad.count(kv.first)) continue;
             if (r.id == 1817) runPk.insert(kv.first); else if (r.id == 3619) runEd.insert(kv.first); else if (r.id == 3641) runPs.insert(kv.first);
+            if (o.pickTok && r.id == 1817 && r.touch != 0 && r.spawn == 0) R.pickRun.insert(kv.first);
         }
         for (const auto& kv : extRows) {
             const ExtRow& r = kv.second;
@@ -699,6 +797,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
         }
     }
     bool collisionBlocksLoaded = false;
+    std::vector<int> contactIds;   // (--collevent) the block IDs the run P1 Collision triggers name
     if (o.collision) {   // collblocks.txt (uid,blockid): the collision blocks (object id 1816, level string key 80); their rect size is objrects.txt's w, h
         std::ifstream cf(ref + "/collblocks.txt");
         std::unordered_map<int, int> bid;
@@ -810,7 +909,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
         const int cUid = need("uid"), cId = need("id"), cCx = need("cx"), cTarget = need("target"), cCenter = need("center"), cTouch = need("touch"), cSpawn = need("spawn"), cDur = need("dur"),
                   cOx = need("ox"), cOy = need("oy"), cEase = need("ease"), cRate = need("erate"), cDeg = need("deg"), cT360 = need("t360"), cChan = need("chan"), cTogon = need("togon"), cActgrp = need("actgrp"),
                   cItem = need("item"), cCount = need("count"), cCmode = need("cmode"), cActg = need("actgrp"), cLx = need("lockx"), cLy = need("locky"), cLcx = need("lockcamx"), cLcy = need("lockcamy"), cLrot = need("lockrot"), cMmx = need("movemodx"), cMmy = need("movemody"),
-                  cCy2 = need("cy"), cSdelay = need("sdelay"), cSord = need("sord"), cSordd = need("sordd"), cOrd = need("ord"), cRemap = need("remap"), cSilent = need("silent"),
+                  cCy2 = need("cy"), cSdelay = need("sdelay"), cSrange = need("srange"), cSord = need("sord"), cSordd = need("sordd"), cOrd = need("ord"), cRemap = need("remap"), cResetRemap = need("resetremap"), cSilent = need("silent"),
                   cCtrobj = need("ctrobj"), cMvtgt = need("mvtgt"), cMvaxis = need("mvaxis"), cTmodctr = need("tmodctr"), cDynmode = need("dynmode"), cDirdist = need("dirdist"), cEvents = need("events"), cEvx = need("evextra");
         while (std::getline(f, line)) {
             const auto c = tsSplit(tsTrim(line), ',');
@@ -831,10 +930,29 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
             t.lockPlayer = I(cLx) != 0 || I(cLy) != 0;
             t.lockPX = I(cLx) != 0; t.lockPY = I(cLy) != 0;
             t.modX = D(cMmx) == 0.0 ? 1.0 : (double)(float)D(cMmx); t.modY = D(cMmy) == 0.0 ? 1.0 : (double)(float)D(cMmy);
+            if (o.follow && t.id == 1347 && t.center > 0 && t.target > 0) {   // a Follow's X / Y Mod (m_followXMod / m_followYMod, properties 72 / 73) are in trigext.txt only (triggers.txt's movemodx / movemody are a locked Move's, 1 on a Follow); without them it is not run
+                const auto xi = extRows.find(t.uid);
+                if (xi != extRows.end() && xi->second.followCol) { t.fMx = (double)(float)xi->second.flx; t.fMy = (double)(float)xi->second.fly; t.followOk = true; }
+            }
             t.lockCam = I(cLcx) != 0 || I(cLcy) != 0;
         t.lockCX = I(cLcx) != 0; t.lockCY = I(cLcy) != 0; t.camLockOk = o.camLock;
             t.lockrot = I(cLrot) != 0;
             t.sdelay = D(cSdelay); t.sord = I(cSord) != 0; t.sordd = I(cSordd) != 0; t.ord = I(cOrd); t.silent = I(cSilent) != 0; t.remap = cRemap >= 0 && c[(size_t)cRemap] != "-" && !c[(size_t)cRemap].empty();
+            if (t.id == 1268) {
+                if (cSrange >= 0 && cSrange < (int)c.size() && !c[(size_t)cSrange].empty()) {
+                    const char* range = c[(size_t)cSrange].c_str();
+                    char* end = nullptr;
+                    const float parsed = std::strtof(range, &end);
+                    t.srangeUnknown = end == range || *end || !std::isfinite(parsed);
+                    if (!t.srangeUnknown) { t.srange = parsed; if (parsed != 0.f) ++dumpedRanges; }
+                } else {
+                    t.srangeUnknown = drawInventory.rangedSpawns != 0;
+                }
+            }
+            if (t.id == 1268 && cResetRemap >= 0 && cResetRemap < (int)c.size()) {
+                const std::string& reset = c[(size_t)cResetRemap];
+                if (reset == "0" || reset == "1") t.resetRemap = I(cResetRemap);
+            }
             t.ctrCol = cCtrobj >= 0; t.ctrObj = I(cCtrobj);
             if (t.id == 3604 && cEvents >= 0 && cEvx >= 0 && (int)c.size() > std::max(cEvents, cEvx)) {   // an Event trigger: its events (';'-separated, '-' none) and the extra IDs (a:b); run when it listens for something with the extra IDs 0 / 0 (EffectGameObject +0x754 * 10000 + +0x758 is the key)
                 const std::string& es = c[(size_t)cEvents];
@@ -857,6 +975,17 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
             if (t.id == 1815 && haveExt && collisionBlocksLoaded) {   // blocks A / B and "activate group" from trigext.txt (item1, item2, actgrp)
                 const auto xi = extRows.find(t.uid);
                 if (xi != extRows.end()) { t.collA = xi->second.item1; t.collB = xi->second.item2; t.collActivate = xi->second.actgrp != 0; t.collOk = true; }
+                if (g_collEvent && xi != extRows.end() && (xi->second.tp1 || xi->second.tp2 || xi->second.cpp)) {   // trigshadow.hpp g_collEvent: P1 (block B is item2) is run; P2 and player-to-player are not
+                    t.collPlayer = xi->second.tp1 && !xi->second.cpp;
+                    t.collOk = t.collPlayer;
+                    if (t.collPlayer) {
+                        t.collA = 10000; t.collOnExit = xi->second.onexit != 0;
+                        if (std::find(contactIds.begin(), contactIds.end(), t.collB) == contactIds.end()) {
+                            if ((int)contactIds.size() < dp::gdev::kCollSlots) contactIds.push_back(t.collB);
+                            else { t.collOk = false; t.collPlayer = false; std::printf("collision: --collevent: more than %d block IDs, trigger %d is not run\n", dp::gdev::kCollSlots, t.uid); }
+                        }
+                    }
+                }
             }
             t.mvtgt = I(cMvtgt) > 0; t.mvaxis = I(cMvaxis); t.tmodctr = I(cTmodctr); t.dynmode = I(cDynmode) > 0; t.dirDist = D(cDirdist);
             if (t.remap) {   // "a:a:b:flag;..." : the group a is b in what this Spawn spawns
@@ -898,15 +1027,21 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
         }
         std::unordered_set<int> listedUids; for (const TrigDef& tt : S.triggers()) listedUids.insert(tt.uid);
         if (!o.levelString.empty() && haveExt) seqP = parseSequences(lvlObjs(), objrectsFile);
+        if (!o.levelString.empty() && haveExt) timerP = parseTimers(lvlObjs(), objrectsFile, timerSteered);
         if (!o.levelString.empty() && haveExt) randP = parseRandoms(lvlObjs(), objrectsFile, "2068");
-        if (o.random && !o.levelString.empty()) {   // Random (1912): its chance from the level string; Advanced Random (2068): run below. Not while the level has draws the shadow does not make
-            const size_t od = countOtherDraws(lvlObjs());
-            if (od) std::printf("random: %zu objects draw from the trigger LCG without being run (Spawn Particle / Spawn delay variation): Random and Advanced Random are not run\n", od);
+        if (o.random && !o.levelString.empty() && lvlObjs().ok) {
+            // Mixed Advanced Follow/Delay Range draw order has not been matched to a flight.
+            const bool rangesKnown = drawInventory.rangedSpawns == dumpedRanges;
+            if (drawInventory.particles || !rangesKnown || (dumpedRanges && drawInventory.follows))
+                std::printf("random: trigger draw order is not covered (Spawn Particle, missing srange, or mixed Advanced Follow/Delay Range); using no predicted RNG draws\n");
             else {
                 randRun = true; S.rngPinFirst_ = o.randomPin; S.drawOnFollow = true;
                 for (const auto& kv : parseRandoms(lvlObjs(), objrectsFile, "1912")) S.markRandom(kv.first, kv.second.chance);
             }
         }   // the Advanced Randoms' group lists: the groups they may start (they are not run)
+        if (!randRun && !o.levelString.empty()) {   // ...and where the stream is not run, a Random whose chance decides every draw still is (markRandom fixedOnly)
+            for (const auto& kv : parseRandoms(lvlObjs(), objrectsFile, "1912")) S.markRandom(kv.first, kv.second.chance, true);
+        }
         size_t nBlockers = 0;
         for (const char* n : {"id", "uid", "cx", "touch", "spawn", "chan", "tw"}) if (!col.count(n)) ok = false;   // 1935 Time Warp (the factor in `tw`) and 1612 / 1613 hide / show the player
         for (size_t li = 1; ok && li < objrectsFile.lines.size(); ++li) {
@@ -914,7 +1049,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
             if ((int)c.size() <= col["tw"]) continue;
             const int oid = std::atoi(c[(size_t)col["id"]].c_str());
             // (3608 Spawn Particle is not an activator: EffectGameObject::triggerObject case 0xe18 moves a particle group and draws random numbers, it spawns no group)
-            if (oid == 1912 || oid == 2068 || oid == 3607 || oid == 3609 || oid == 3614 || oid == 3615 || oid == 3620) {   // (3620, an Item Compare, spawns the group of its true or false side: c113256289's loop 28109 -> 28110 -> 28113 runs on it) activators the trigger dump leaves out (they name groups in properties it does not export)
+            if (oid == 1912 || oid == 2068 || oid == 3607 || oid == 3609 || oid == 3614 || oid == 3615 || oid == 3620) {   // (3620, an Item Compare, spawns the group of its true or false side: c<custom>'s loop 28109 -> 28110 -> 28113 runs on it) activators the trigger dump leaves out (they name groups in properties it does not export)
                 bool listed = false;
                 for (const TrigDef& tt : S.triggers()) if (tt.uid == std::atoi(c[(size_t)col["uid"]].c_str())) { listed = true; break; }
                 if (oid == 3620 && compareOk.count(std::atoi(c[(size_t)col["uid"]].c_str()))) listed = true;   // an Item Compare the shadow runs is not an activator it is missing
@@ -942,6 +1077,11 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
                 if (sw != rgSw.end()) { t.rgSwarm = std::get<0>(sw->second); t.rgSwch = std::get<1>(sw->second); t.rgChanOnly = std::get<2>(sw->second) != 0; }
                 const int gd = col.count("gnddir") && (int)c.size() > col["gnddir"] ? std::atoi(c[(size_t)col["gnddir"]].c_str()) : 0;
                 t.rgDir = gd;
+                if (col.count("rot") && (int)c.size() > col["rot"]) {   // LevelTools::sortChannelOrderObjects reads the direction off the object (FUN_140299560: its rotation cut to an int, and flip x), as dp/src/dp/frames.hpp rotQDirection does
+                    const int r = ((int)std::atof(c[(size_t)col["rot"]].c_str())) % 360;
+                    const bool fx = col.count("flipx") && (int)c.size() > col["flipx"] && std::atoi(c[(size_t)col["flipx"]].c_str()) != 0;
+                    t.rgSortDir = r == 0 ? (fx ? 3 : 4) : (r == 180 || r == -180) ? (fx ? 4 : 3) : (r == 90 || r == -270) ? (fx ? 1 : 2) : (r == 270 || r == -90) ? (fx ? 2 : 1) : 4;
+                }
             }
             if (oid == 3022) for (const char* n : {"tpy", "tpg", "tpix", "tpiy", "tpex", "tpey", "tpfm", "tpf", "tpang", "tprmod", "tprmin", "tprmax", "tpsave", "tprx", "tpry", "tpfm", "touch", "spawn"}) if (col.count(n) && (int)c.size() > col[n]) t.raw += std::string(n) + "=" + c[(size_t)col[n]] + " ";
             if (oid == 2066 && col.count("gmod")) { t.gmod = std::atof(c[(size_t)col["gmod"]].c_str()); t.gpl = col.count("gpl") ? std::atoi(c[(size_t)col["gpl"]].c_str()) : 0; }
@@ -959,10 +1099,21 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
     if (haveExt && !noBlockers) {   // every trigger object of the level that the shadow has no row for goes into the array as an entry that does nothing (id 0): a crossing one not reached yet holds the rest back, a spawn-triggered one counts in an ordered spawn's leftmost x
         std::unordered_set<int> have; for (const TrigDef& tt : S.triggers()) have.insert(tt.uid);
         size_t nb = 0, nCmp = 0;
+        // A Timer is run only when nothing the shadow does not run reads, writes or steers its timer: no Time Event (3615) or Time Control (3617) on its item, and no item trigger (an Item Compare 3620 or an
+        // Item Edit 3619) with a timer operand (item type 2) of that item or writing it. Half a timer would vouch for the chain behind it.
+        std::unordered_set<int> timerRead;
+        for (const auto& kv : extRows) {
+            const ExtRow& r = kv.second;
+            if (r.id != 3620 && r.id != 3619) continue;
+            if (r.i1mode == 2) timerRead.insert(r.item1);
+            if (r.i2mode == 2) timerRead.insert(r.item2);
+            if (r.id == 3619 && r.tmode == 2) timerRead.insert(r.target);
+        }
+        size_t nTm = 0, nTmRun = 0, nTmNoRow = 0, nTmNoMod = 0, nTmSteered = 0, nTmRead = 0, nTmCtl = 0;
         for (const auto& kv : extRows) {
             const ExtRow& r = kv.second;
             const bool namedOnly = r.id == 2068 || r.id == 3609 || r.id == 3614 || r.id == 3615;   // an activator the shadow does not run: only the groups it may start are kept (a touch-triggered one too)
-            if (have.count(kv.first) || (r.touch != 0 && !namedOnly)) continue;
+            if (have.count(kv.first) || (r.touch != 0 && !namedOnly && !(o.pickTok && r.id == 1817 && runPk.count(kv.first)))) continue;
             if (r.id == 1935 || r.id == 1612 || r.id == 1613 || r.id == 2899 || r.id == 2900 || r.id == 2066 || r.id == 3022) continue;   // those are read from objrects.txt above
             TrigDef b; b.id = 0; b.uid = kv.first; b.cx = r.cx; b.cy = r.cy; b.chan = r.chan; b.spawn = r.spawn; b.ord = r.ord;
             if (r.id == 3620) {   // an Item Compare: the shadow runs it when everything it reads is had
@@ -999,12 +1150,48 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
         }
         if (nRand || nNamed) std::printf("named activators: %zu Advanced Random (group lists from the level string), %zu Instant Collision / Timer / Time Event (target / center from trigext); none is run\n", nRand, nNamed);
         if (nSeq) std::printf("sequences: %zu Sequence triggers run (their lists from the level string)\n", nSeq);
+        // ...and a Timer is run when its keys are had and its timer is its own (above): every 3614 the timeline holds, whichever table gave it its row
+        // ...and no Stop trigger (1616) the shadow does not run as the game does names a group the Timer stands in: one by control ID (not run), or one whose mode the call does not have (no row in stopdump.txt: read as
+        // a plain stop). controlTriggersInGroup (0x325a90) hands a Timer to FUN_140368bc0, which erases the timers its uid started (stop) or sets / clears their paused byte; TrigShadow's Stop does the same.
+        std::unordered_set<int> timerCtl;
+        std::unordered_set<int> areaTrigUids;
+        for (const TrigDef& c : S.triggers()) if (c.id >= 3006 && c.id <= 3010) areaTrigUids.insert(c.uid);
+        // (TrigShadow::finish leaves two Stops out: one by control ID, and a pause / resume of a group that holds an Area trigger.)
+        for (const TrigDef& c : S.triggers()) if (c.id == 1616) {
+            bool notRun = c.stopCtrl || !stopModes.count(c.uid);
+            if (!notRun && c.stopMode != 0) { const auto m = S.members.find(c.target); if (m != S.members.end()) for (size_t j : m->second) if (areaTrigUids.count(S.objs[j].uid)) { notRun = true; break; } }
+            if (!notRun) continue; const auto m = S.members.find(c.target); if (m != S.members.end()) for (size_t j : m->second) timerCtl.insert(S.objs[j].uid); }
+        for (const TrigDef& tt : std::vector<TrigDef>(S.triggers().begin(), S.triggers().end())) {
+            if (tt.id != 3614) continue;
+            ++nTm;
+            const auto tp = timerP.find(tt.uid);
+            if (tp == timerP.end()) ++nTmNoRow;
+            else if (!tp->second.hasMod) ++nTmNoMod;
+            else if (timerSteered.count(tp->second.item)) ++nTmSteered;
+            else if (timerRead.count(tp->second.item)) ++nTmRead;
+            else if (timerCtl.count(tt.uid)) ++nTmCtl;
+            else { S.setTimer(tt.uid, tp->second.item, tp->second.start, tp->second.stop, tp->second.stopOn, tp->second.dontOverride, tp->second.ignoreTW, tp->second.startPaused, tp->second.mod); ++nTmRun; }
+        }
+        if (nTm) std::printf("timers: %zu Timer trigger(s) (3614), %zu run (their keys from the level string); not run: %zu with no row in the level string, %zu without a time modifier key, %zu whose item a Time Event / Time Control names, %zu whose timer an item trigger reads or writes, %zu in a group named by a Stop trigger the shadow does not run as the game does (by control ID, or its mode not in the call)\n", nTm, nTmRun, nTmNoRow, nTmNoMod, nTmSteered, nTmRead, nTmCtl);
         std::printf("trigext: %zu trigger objects, %zu without a row in triggers.txt go in as entries that do nothing (%zu Item Compares, %zu of them run)\n", extRows.size(), nb, nCmp, compareOk.size());
         if (!runPk.empty() || !runEd.empty() || !runPs.empty() || !itemUnknown.empty())
             std::printf("items: %zu Pickup, %zu Item Edit, %zu Item Persist run; %zu items are not had (a writer the shadow does not run)\n", runPk.size(), runEd.size(), runPs.size(), itemUnknown.size());
         S.setAttempt(attemptNo);
     }
 
+    if (randRun && dumpedRanges) {
+        size_t randoms = 0, advancedRandoms = 0;
+        for (const TrigDef& t : S.triggers()) {
+            if (t.id == 1912 && t.randOk) ++randoms;
+            if (t.id == 2068 && t.randOk) ++advancedRandoms;
+        }
+        if (randoms == drawInventory.randoms && advancedRandoms == drawInventory.advancedRandoms)
+            S.enableSpawnDelayRng();
+        else {
+            std::printf("random: a Random trigger is missing from the dump; using no predicted RNG draws\n");
+            S.disableTriggerRng();
+        }
+    }
     return R;
 }
 

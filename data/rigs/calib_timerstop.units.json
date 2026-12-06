@@ -1,0 +1,29 @@
+[
+ {
+  "unit": 0,
+  "item": 7,
+  "timer_group": 301,
+  "marker_group": 100
+ },
+ {
+  "unit": 1,
+  "item": 8,
+  "timer_group": 302,
+  "marker_group": 101
+ },
+ {
+  "unit": 2,
+  "item": 9,
+  "timer_group": 303,
+  "marker_group": 102
+ },
+ {
+  "unit": 3,
+  "item": 10,
+  "timer_group": 304,
+  "marker_group": 103
+ },
+ {
+  "what": "timerstop"
+ }
+]

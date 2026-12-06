@@ -1,0 +1,33 @@
+[
+ {
+  "unit": 0,
+  "pair": 0,
+  "item": 7,
+  "started": 0,
+  "marker_group": 100
+ },
+ {
+  "unit": 1,
+  "pair": 0,
+  "item": 8,
+  "started": 1,
+  "marker_group": 101
+ },
+ {
+  "unit": 2,
+  "pair": 1,
+  "item": 12,
+  "started": 0,
+  "marker_group": 102
+ },
+ {
+  "unit": 3,
+  "pair": 1,
+  "item": 11,
+  "started": 1,
+  "marker_group": 103
+ },
+ {
+  "what": "timerpair"
+ }
+]

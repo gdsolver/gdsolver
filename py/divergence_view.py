@@ -39,6 +39,7 @@ from bisect import bisect_right
 from html import escape
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from gdtas.tickrate import TICKS_PER_SECOND
 
 HERE = Path(__file__).resolve().parent
 TEMPLATE = HERE / "gdtas" / "divview_template.html"
@@ -557,6 +558,7 @@ def build(args) -> dict:
 def render(payload: dict) -> str:
     html = TEMPLATE.read_text(encoding="utf-8")
     data = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    html = html.replace("__TICKS_PER_SECOND__", str(TICKS_PER_SECOND))
     return html.replace("__TITLE__", escape(payload["meta"]["title"])).replace("__DATA_JSON__", data)
 
 

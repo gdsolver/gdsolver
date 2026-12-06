@@ -150,7 +150,11 @@ struct Hash2 {
 template <class T, unsigned Shift = 5>
 class CowPages {
     static constexpr size_t kN = (size_t)1 << Shift, kMask = kN - 1;
-    struct Page { T v[kN]; mutable uint64_t ha = 0, hb = 0; mutable bool hok = false; };   // ha / hb: the page's content hash while hok (pagesHash; own() clears it before a write)
+    // (hok is set with release after ha / hb: two threads may hash objects that share a page, each writing the same two values -- --grouppar)
+    struct Page { T v[kN]; mutable std::atomic<uint64_t> ha{0}, hb{0}; mutable std::atomic<bool> hok{false};   // ha / hb: the page's content hash while hok (pagesHash; own() clears it before a write)
+        Page() : v{} {}
+        Page(const Page& o) { for (size_t i = 0; i < kN; ++i) v[i] = o.v[i]; const bool ok = o.hok.load(std::memory_order_acquire); if (ok) { ha.store(o.ha.load(std::memory_order_relaxed), std::memory_order_relaxed); hb.store(o.hb.load(std::memory_order_relaxed), std::memory_order_relaxed); hok.store(true, std::memory_order_relaxed); } }
+        Page& operator=(const Page& o) { for (size_t i = 0; i < kN; ++i) v[i] = o.v[i]; ha.store(o.ha.load(std::memory_order_relaxed), std::memory_order_relaxed); hb.store(o.hb.load(std::memory_order_relaxed), std::memory_order_relaxed); hok.store(o.hok.load(std::memory_order_acquire), std::memory_order_relaxed); return *this; } };
 public:
     CowPages() = default;
     CowPages(const CowPages& o) : pages_(o.pages_), n_(o.n_) { copied(); }
@@ -210,8 +214,8 @@ public:
         Hash2 r;
         for (size_t pi = 0; pi < pages_.size(); ++pi) {
             const Page& p = *pages_[pi];
-            if (!p.hok) { Hash2 h; f(p.v, std::min(kN, n_ - (pi << Shift)), h); p.ha = h.a; p.hb = h.b; p.hok = true; ++hashedPages_; }
-            r.a += Hash2::mixA(p.ha, (uint64_t)pi); r.b += Hash2::mixB(p.hb, (uint64_t)pi);
+            if (!p.hok.load(std::memory_order_acquire)) { Hash2 h; f(p.v, std::min(kN, n_ - (pi << Shift)), h); p.ha.store(h.a, std::memory_order_relaxed); p.hb.store(h.b, std::memory_order_relaxed); p.hok.store(true, std::memory_order_release); ++hashedPages_; }
+            r.a += Hash2::mixA(p.ha.load(std::memory_order_relaxed), (uint64_t)pi); r.b += Hash2::mixB(p.hb.load(std::memory_order_relaxed), (uint64_t)pi);
         }
         r.add((uint64_t)n_);
         return r;
@@ -253,7 +257,7 @@ private:
     Page& own(size_t pi) {
         std::shared_ptr<Page>& p = pages_[pi];
         if (p.use_count() > 1) { p = std::make_shared<Page>(*p); g_cowPageClones.fetch_add(1, std::memory_order_relaxed); }
-        p->hok = false;   // about to be written
+        p->hok.store(false, std::memory_order_relaxed);   // about to be written
         return *p;
     }
     void copied() {

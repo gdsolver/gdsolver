@@ -133,6 +133,7 @@ struct SolveOutcome {
     // attempts, how many never bound their cap, the plain search's plan hash and the chosen
     // plan's. Empty for a call that was not a ladder.
     std::string ladder;
+    std::string mixed;   // --touchretimemixed: what it read in this call (dp/dynamics.hpp mixedSummary)
     std::string camy;   // --camy: the call's camera counters (dp/cam_y_obs.hpp camySummary)
     std::string shstep;   // --shadowstep: the call's tick counts, one line (dp/shadow_step.hpp shadowStepSummary)
     // --dumpstate / --start-state (dp statefile.hpp, progress.hpp has the fields' meaning).

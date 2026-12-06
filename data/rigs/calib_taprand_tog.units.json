@@ -1,0 +1,14 @@
+[
+ {
+  "what": "taprand",
+  "random_chain": 0,
+  "tap_group": 70,
+  "random_group": null,
+  "touch_x": 1500.0,
+  "saw_x": 2000.0,
+  "press_tick": 100,
+  "px_per_tick": 1.2983,
+  "expect_gd": "passes (saw off behind the Random / the Toggle)",
+  "plain_toggle": 1
+ }
+]

@@ -58,7 +58,7 @@ inline bool slCarried(size_t off) {
 inline constexpr int kSlGate = 12, kSlUsed = 4, kSlArr = 4, kSlNow = 4, kSlEver = 24, kSlAct = 8;   // (the closed loop's maxima over 130 windows: 8, 2, 3, 3, 14, 4)
 inline constexpr int kSlEverMax = 64;   // the array's size; --shadowevercap (constants.hpp) lets `ever` use all of it, else the first kSlEver
 inline constexpr float kSlPruneMargin = 60.0f;
-// P9 stage 1 (restructure draft 7.18): the activated list ran out of room in 19,013 blocks of c139771614 and 550 of c133224341 (cap 8; gate / used / arr / now / ever never did), and the prune margin made 2,478 blocks of lv22
+// P9 stage 1 (restructure draft 7.18): the activated list ran out of room in 19,013 blocks of c<custom> and 550 of c<custom> (cap 8; gate / used / arr / now / ever never did), and the prune margin made 2,478 blocks of lv22
 // ambiguous. The array holds kSlActMax; the cap in force is g_slActCap (--shadowactcap N, default kSlAct = 8: a block packs as before) and the margin g_slPruneMargin (--shadowprunemargin X, default 60).
 inline constexpr int kSlActMax = 48;
 inline int g_slActCap = kSlAct;
@@ -84,7 +84,7 @@ struct ShadowLite {
     // E9 (11-18): the other direction of ever's rule. everW says "every static seedable object whose right edge is left of it was seen" (a body travelling right); with kSl3EverRev set the block was seeded
     // by a body travelling LEFT and everWr says "every one whose left edge is right of it was seen". The rule used to assume forward travel at every seed, so a reverse anchor (lv22 t=13400, rev 1) took
     // the objects AHEAD of it for passed ones and the first of them it met (the mini portal uid 6445) did not fire.
-    float everWr = 0.f, everWsp_ = 0.f;
+    float everWr = 0.f, dashSpinRate = 0.f;
     float dashRot = 0.f, dashElapsed = 0.f, pendingSpeed = 0.f;
     uint32_t rng = 0;
     float lyCentre = 0.f, lyHeight = 0.f, lyLastPortalY = 0.f, lyW764 = 0.f, lyFlipAmt = 0.f, lyFlipFrom = 0.f, lyFlipTo = 0.f, lyFlipEl = 0.f;

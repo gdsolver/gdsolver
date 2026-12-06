@@ -1,7 +1,7 @@
 # Two-player levels
 
 A level with Two-Player Mode on (header key `kA10`) gives the second player a button of its own. This page is what the project has measured about
-it, what the solver does with it today, and what it does not do yet. Everything here was measured on GD 2.209 (the 22091 executable) by replaying
+it, what the solver does with it today, and what it does not do yet. Everything here was measured on GD 2.2091 by replaying
 plans in the game and reading the per-tick dump; the calibration rigs in `data/rigs/calib_p2*.lvl` are the small levels behind the table.
 
 ## What the solver does with one
@@ -16,12 +16,15 @@ plans in the game and reading the per-tick dump; the calibration rigs in `data/r
   mask. A level that starts as a dual (`kA8=1`) has both bodies from tick 1, on a band the level's header sets, which the model cannot know: the loop
   takes one tick of the game before the first solve (a two-player level does so even when nothing in it moves) and starts the solve from that row, as a ladder
   anchor starts a tail from the game's row.
-* **The model's rules for the second body (on by default, each with a `--no-<name>` off arm).** A dual portal of a two-player level gives the new body
-  the first body's inverse gravity and negated vy (`--dualbornlinked`); a body born by a dual portal holds nothing until the plan releases and presses
-  its button (`--p2born`), and an anchor's dead hold reaches it (`--holdseed2`); its wave reads its own previous button (`--p2held`); a search with no
-  second body at its anchor writes the first body's levels for both buttons (`--p2shared`); the pass in which its solo portal ends the dual reaches no
-  pad or ring after that portal (`--p2soloafter`); both bodies of a dual press their gravity rings on the tick the press begins, in the one case measured (two turned blue rings; `--dualorblate`); and a cube on the
-  dual band's ceiling takes a gravity portal as the game does (`--dualbandportal`, below).
+* **The model's rules for the second body.** Eight switches once turned these rules on or off, each with a `--no-<name>` arm. All eight are removed
+  and leveldp refuses both spellings by name (`dp/removed_flags.txt`). Four of the rules are simply always so now: a body born by a dual portal holds nothing
+  until the plan releases and presses its button (`--p2born`), and an anchor's dead hold reaches it (`--holdseed2`); a search with no second body at its
+  anchor writes the first body's levels for both buttons (`--p2shared`); and both bodies of a dual press their gravity rings on the tick the press begins, in
+  the one case measured (two turned blue rings; `--dualorblate`). The other four were switches of the old hand-written step and went with it: a dual portal of a
+  two-player level gives the new body the first body's inverse gravity and negated vy (`--dualbornlinked`; a two-player level is unlinked throughout now); the
+  wave reads its own previous button (`--p2held`); the pass in which its solo portal ends the dual reaches no pad or ring after that portal (`--p2soloafter`);
+  and a cube on the dual band's ceiling takes a gravity portal as the game does (`--dualbandportal`, below). The trigger-engine tick steps a two-player level
+  on its own rules, and the table below says what was measured.
 * **The search plans each body against the other's plan, one after the other.** A search call on such a level searches the first body against a ghost that
   holds nothing (a second body stepped with its plan, whose death ends nothing), then the second body, swapped into the first slot, against the first's plan
   (the first body's per-tick buttons are the ghost's levels), and merges the two into one mask plan; the outcome is the worse of the two. This is not a
@@ -39,7 +42,7 @@ plans in the game and reading the per-tick dump; the calibration rigs in `data/r
   trigger (3022) that a Spawn loop fires again on 5 of every 6 ticks, onto a target a Move trigger carries, until a Stop halts the loop: player 1 stands at
   x 644.5 for 165 ticks (y 2085 -> 2055, vy reading 0) while player 2 runs on, 550 px behind. The model fires a teleport trigger once, at its crossing.
   `--pinrows <file>` (lines `tick,x,y`) puts player 1 at the recorded spot at the end of those ticks (the loop writes them from its own recording: a tick
-  whose x equals the previous or the next tick's, in a run of three or more); in a swapped pass that is the second slot. The old tick's `--p2secx` (removed with it) read the second body's
+  whose x equals the previous or the next tick's, in a run of three or more); in a swapped pass that is the second slot. The removed `--p2secx` (a switch of the old hand-written step) read the second body's
   section cell (the follow-copies pass, a level with dynamicLevelHeight) at its own x, `K.x + dx2`, not the group's: player 2's gravity portal 550 px away was
   "far" and sent off. With both, and `--startp2dx`, the model follows both bodies to 0.0000 for the 376 ticks until player 1 meets a wall, where the game kills it.
   `--p2taps`: a Tap trigger (1595) of a two-player level is fired by the second player's press edge and armed by the first player's x (a mask-1 press at the same
@@ -87,7 +90,7 @@ Two-player levels are supported, as an experimental feature, where each player d
 | `p2mask` | which body jumps on which mask | mask 1 moves only player 1, mask 2 only player 2 (the flipped body jumps toward the floor), mask 3 both |
 | `p2mask_solo` | `kA10` without a dual start: is the second player there | no: one player object, the second player's columns stay empty |
 | `p2grav` | does a gravity portal flip only the body that touched it | yes, in a two-player level: the model with `twoPlayer=1` (no link) follows the game to 0.0000 on both bodies for 4,931 ticks of this rig |
-| `p2bandgrav`, `p2bandgrav_dual` | a body seated on the dual band's own (invisible) ceiling takes a gravity portal | on that tick it takes no gravity step: y and vy stay (345.000 / 0.000) and it falls from the next tick, whichever body it is, in a two-player level and in a plain dual (`kA10=0`, where the portal also flips the other body, the link a dual has). A cube seated on an object takes the old gravity's step, halved (levels 5, 6, 7). Modelled by `--dualbandportal` (on by default) |
+| `p2bandgrav`, `p2bandgrav_dual` | a body seated on the dual band's own (invisible) ceiling takes a gravity portal | on that tick it takes no gravity step: y and vy stay (345.000 / 0.000) and it falls from the next tick, whichever body it is, in a two-player level and in a plain dual (`kA10=0`, where the portal also flips the other body, the link a dual has). A cube seated on an object takes the old gravity's step, halved (levels 5, 6, 7). The rule was the switch `--dualbandportal` of the old hand-written step (removed with it) |
 
 On a two-player level of the fetched set (not named here) the model, started from the game's own tick-3 row, follows both bodies to 0.0000 over the
 first 478 ticks, with no input and with a plan pressing player 1, player 2 and both; the game ends the attempt there on the second body's death.
@@ -96,7 +99,7 @@ first 478 ticks, with no input and with a plan pressing player 1, player 2 and b
 
 `p2hold` (does the second body's cube jump repeat while its button is held), `p2orb` (whose press fires which orb, and whether the other body's ring
 is spent) and `p2death` (whether one body's death always ends the attempt) are built but have not been read. The band's floor above the ground layer
-with a gravity portal is not covered by `--dualbandportal`.
+with a gravity portal is not covered by that rule.
 
 ## Reproducing a row
 

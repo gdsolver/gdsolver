@@ -42,7 +42,7 @@ inline TogTable buildTogTable(const std::unordered_map<int, TrigRow>& rows, cons
     for (const auto& kv : rows) {
         const TrigRow& R = kv.second;
         if (!(R.id == 1595 && !R.touch && !R.spawn) || !idxOf.count(R.target)) continue;
-        TogTap t; t.uid = R.uid; t.idx = idxOf[R.target]; t.target = R.target; t.thold = R.thold; t.ttog = R.ttog; t.cx = R.cx;
+        TogTap t; t.uid = R.uid; t.idx = idxOf[R.target]; t.target = R.target; t.thold = R.thold; t.ttog = R.ttog; t.cx = R.cx; t.by = tapByOf(R);
         for (const auto& sk : rows) {
             const TrigRow& S = sk.second;
             if (S.id != 1616) continue;
@@ -101,6 +101,12 @@ inline TogTable buildTogTable(const std::unordered_map<int, TrigRow>& rows, cons
             std::set<int> tm;
             for (int g : tapG) { const auto gm = mem.find(g); if (gm == mem.end()) continue; for (int u : gm->second) if (!trigUid.count(u)) tm.insert(u); }
             T.tapMembers.assign(tm.begin(), tm.end());
+            // ...of which the ones no other trigger switches in ANY group of theirs (a Toggle off in a second group that the object also sits in switches it off for good)
+            std::set<int> switched;
+            for (const auto& kv : rows) { const TrigRow& R = kv.second; if (R.id == 1049 || R.id == 1594 || R.id == 1611 || R.id == 1811 || R.id == 1815) switched.insert(R.target); }
+            std::set<int> dirty;
+            for (const auto& gm : mem) if (switched.count(gm.first)) for (int u : gm.second) dirty.insert(u);
+            for (int u : tm) if (!dirty.count(u)) T.tapClean.push_back(u);
         }
         r.gatedObjs = (int)T.objs.size();
     }

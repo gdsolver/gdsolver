@@ -1,4 +1,5 @@
 #pragma once
+#include "dp/tickrate.hpp"
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -421,10 +422,15 @@ inline double forceFieldAccAt(double x, double y, double pHalf);
 // carries tw=1.0 and restores it.
 struct TimeWarp { double cx, mod; int chan = 0; };   // chan: the spawn channel the trigger sits in (objrects `chan`)
 inline std::vector<TimeWarp> g_timeWarps;   // sorted by cx at load
-inline double timeWarpAt(double x) {
+// --warpoffchan (off): in a level with Rotate Gameplay, only the Time Warps of the body's channel (`ch`; -1: every warp, as without the flag) count. GD crosses an x trigger on the current channel alone: a
+// custom level holds a 0.1 warp on a channel its player is never on, which GD does not fire and the model took, a tenth of the speed from its x on. A warp in force when the body changes channel is
+// not carried over.
+inline bool g_warpOffChan = false;
+inline double timeWarpAt(double x, int ch = -1) {
     double m = 1.0;
     for (const auto& w : g_timeWarps) {
         if (w.cx > x) break;
+        if (ch >= 0 && w.chan != ch) continue;
         m = w.mod;
     }
     // (always on: the switch --warpcap is removed)
@@ -525,10 +531,11 @@ inline WorldTreeStat g_worldTree;inline int g_canonShuffle = 0;   // --canonshuf
 // The warp in force at x as the SCHEDULER has it, --warpcap (removed) not applied: applyTimeWarp (0x2361a0) writes the value to the
 // CCScheduler's time scale whatever its size, and the action manager (the dash art's spin, --balldashsprite) runs on that
 // scaled dt, a warp above 1 included.
-inline double rawTimeWarpAt(double x) {
+inline double rawTimeWarpAt(double x, int ch = -1) {
     double m = 1.0;
     for (const auto& w : g_timeWarps) {
         if (w.cx > x) break;
+        if (ch >= 0 && w.chan != ch) continue;
         m = w.mod;
     }
     return m;
@@ -544,7 +551,6 @@ inline double rawTimeWarpAt(double x) {
 struct TpForce {
     uint8_t fm = 0;
     float f = 0.f, ang = 0.f, rmod = 0.f, rmin = 0.f, rmax = 0.f;
-    int exitUid = 0;   // --tpexitrot: the exit object the direction was read off (0 = none found)
 };
 // --tpexitrot: the direction a teleport's force takes is read off its exit's rotation when the teleport happens
 // (teleportPlayer 0x210105..0x210173: (portal-like exit ? 180 : 90) - getRotation()), and the export reads it at
@@ -555,7 +561,7 @@ struct TpForce {
 // objects a Rotate turns; its Rotates (g_rotTailParts, not lockrot) give the turn by their fire ticks.
 inline bool g_tpExitRot = true;
 struct TpExitRot { int a; double total, durT, erate; int ease; };
-inline std::unordered_map<int, std::vector<TpExitRot>> g_tpExitRots;   // exit uid -> its Rotates (step.hpp tpExitTurn)
+inline std::unordered_map<int, std::vector<TpExitRot>> g_tpExitRots;   // portal uid -> its linked exit's Rotates
 // --tpexitmove: the target is the exit's real position when the teleport happens (teleportPlayer 0x20ff6a), and the
 // export reads it at load. An exit a Move carries since then is somewhere else: tpex / tpey + the Moves' offset so
 // far. A custom level: teleport portal uid 11494 exits at uid 11496 (groups 51 and 52), which a Move at x 6,465
@@ -699,6 +705,7 @@ struct GravTouchBox {
     int ringUid = -1;   // --gravorb (removed): the spawn ring whose firing sets this value (never by overlap alone)
     // --boxmoves: the touch boxes (g_touch indices) whose Toggle switches this trigger's group OFF; the trigger fires nothing once one of them has fired.
     std::vector<int> offBits;
+    int gpl = 0;   // the objrects gpl of the trigger: 0 = names no player (writes both bodies), 1 = player 1 only (m_targetPlayer1), 4 = the player that touches it; a player-2-only trigger is never a box. --dualgravtouch writes player 2 only for gpl 0.
 };
 inline std::vector<GravTouchBox> g_gravTouchBoxes;   // sorted by cx at load; a seed is appended after
 inline double g_startGmod = std::nan("");   // --startgmod; NaN = not said
@@ -800,6 +807,7 @@ inline double gravModOfCh(double x, uint8_t touch, int chan, bool rev, uint32_t 
 // early), and one that finds none is not loaded. The objects of a trigger whose slot has been
 // handed on stay where the recording puts them.
 constexpr int kFollowYSlots = 2;
+struct DynSample;   // dynamics.hpp
 struct FollowY {
     double cx;            // fires on the tick whose move crosses it
     int uid, group;
@@ -817,8 +825,21 @@ struct FollowY {
     // The group's objects the model collides with, recorded or static: (uid, load-time y). The
     // first is the reference.
     std::vector<std::pair<int, double>> objs;
+    // --followtouchbox: the touch boxes of the group (indices into g_touch), and the rows of the reference when it is a recorded object the model does not collide with (an anchor's seed)
+    std::vector<size_t> boxes;
+    const std::vector<DynSample>* refRec = nullptr;
+    // --followkey: each box's load-time y and half height, and the x past which the player has left every box behind (the farthest right edge and the player's reach)
+    std::vector<std::pair<double, double>> boxYh;
+    double boxPastX = -1e300;
 };
+// --followkey (off): the dedupe key has no State::followF, so states whose follow value differs -- a touch box of the group stands at another height for each -- share a cell and one of them
+// answers for all (a custom level: 147,169 values merged away in one head call, boxes up to 85.9 px apart in a cell; whether the box is touched decides whether a chain to a Teleport runs). With the
+// switch the key takes the follow value of a slot whose trigger moves touch boxes (--followtouchbox), in the bins of the state's own y, from the trigger's crossing until the player is past the boxes
+// (for as long as the slot is the trigger's, where the level can run back). Elsewhere, and on a level with no such trigger, every key is as it was. The same call with it: the values of a cell are
+// within one bin (3.99 px, the ship's) and the call takes as long (273 s against 270). (A second form -- per box, below / within / above the player's reach -- left the cells as they were, 95.6 px, and is gone.)
+inline bool g_followKey = false;
 inline std::vector<FollowY> g_followYs;   // sorted by cx
+inline std::vector<int> g_followCellStickyUids;   // sorted: Follow Player Y targets without a possible refiling trigger on their groups
 // The trigger that holds `slot` at x: the last one in that slot at or behind x, -1 for none.
 inline int followOwner(int slot, double x) {
     int o = -1;
@@ -895,7 +916,7 @@ inline std::vector<ZoomTrig> g_zoomTrigs;   // sorted by cx at load
 inline void buildZoomFrac(ZoomTrig& z) {
     z.frac.reset();
     if (z.durTicks <= 0.0 || z.durTicks > 1.0e6) return;
-    const float dur = (float)(z.durTicks / 240.0), sec = 1.0f / (60.0f * 4.0f);
+    const float dur = (float)(z.durTicks / kTicksPerSecond), sec = 1.0f / kTicksPerSecondF;
     auto v = std::make_shared<std::vector<float>>();
     v->push_back(0.0f);
     float el = 0.0f;
@@ -1148,6 +1169,8 @@ struct PressRing {
     std::vector<float> liveX, liveY;
     std::vector<uint8_t> liveOn;
     uint8_t sup = 0;            // a trigger moves it: with no rows the trigger shadow's supply places it in the shadow's world (shadow_step.hpp shadowPlaceMovers)
+    std::vector<float> liveHw, liveHh;   // --ringlivesize: each row's recorded half sizes
+    std::vector<float> liveRot;          // --shadowringobb: each row's recorded rotation (degrees, clockwise positive)
     bool shadowMover() const { return liveT.size() > 1 || sup; }   // (one row is the row that places it)
 };
 inline std::vector<PressRing> g_pressRings;
@@ -1195,7 +1218,7 @@ struct PcTouchBox { double cx, cy, hw, hh; int uid; };
 inline std::vector<PcTrig> g_pcTrigs;
 inline std::vector<PcTouchBox> g_pcTouchBoxes;
 // --reversetrig (speed.hpp): the Reverse triggers (1917) on the crossing queue, sorted by x.
-struct RevTrig { double cx; int uid; };
+struct RevTrig { double cx; int uid; int backIdx = -1; };   // backIdx: --tpback's farthest-x entry of its own x (cli.hpp), so the queue is not walked over it again
 inline std::vector<RevTrig> g_revTrigs;
 // --reversetrig, the touch-started Reverse triggers (id 1917, touch=1): GJBaseGameLayer::playerTouchedTrigger (0x217f50) stores the trigger's id in the effect manager's triggered set the first time a
 // player's rect overlaps it and calls its triggerObject (reverseDirection 0x218160: doReversePlayer toggles m_isGoingLeft on the spot), so a box fires ONCE per attempt; the x step of the NEXT tick runs

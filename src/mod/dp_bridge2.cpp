@@ -132,6 +132,8 @@ inline int fflush(::FILE* f) { return f == stdout ? 0 : ::std::fflush(f); }
 #undef std
 
 #include "mod/dp_bridge.hpp"
+#include "mod/tickrate.hpp"
+// (the mod hands the core the game's rate with --tickrate on every call; both start at 240)
 
 namespace dpbridge::second {
 

@@ -16,7 +16,7 @@ struct Rig {
     Mem img;
     Ctx c;
     RingTouches rt;
-    std::set<int> used;
+    dp::FlatSet<int> used;
     std::vector<GObj> objs;
     ButtonsBody b;
     ButtonsHooks hk;

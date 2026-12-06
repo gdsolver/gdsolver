@@ -28,7 +28,7 @@
 // On 2.2081 these are forwards to Geode's own members, so that build behaves exactly as before.
 #include <Geode/Geode.hpp>
 #include <Geode/ui/Layout.hpp>
-#if GEODE_COMP_GD_VERSION < 22090 || defined(GDSOLVER_GEODE6)
+#if GEODE_COMP_GD_VERSION < 22090
 #include <Geode/ui/ScrollLayer.hpp>
 #include <Geode/ui/Scrollbar.hpp>
 #endif
@@ -37,36 +37,7 @@
 
 namespace gdsolver::ui {
 
-#if GEODE_COMP_GD_VERSION >= 22090 && !defined(GDSOLVER_GEODE6)
-
-inline cocos2d::CCPoint anchorFraction(geode::Anchor a) {
-    using geode::Anchor;
-    switch (a) {
-        case Anchor::TopLeft: return {0.f, 1.f};
-        case Anchor::Top: return {.5f, 1.f};
-        case Anchor::TopRight: return {1.f, 1.f};
-        case Anchor::Right: return {1.f, .5f};
-        case Anchor::BottomRight: return {1.f, 0.f};
-        case Anchor::Bottom: return {.5f, 0.f};
-        case Anchor::BottomLeft: return {0.f, 0.f};
-        case Anchor::Left: return {0.f, .5f};
-        default: return {.5f, .5f};
-    }
-}
-
-inline void updateAnchoredPosition(cocos2d::CCNode* node, geode::Anchor a, cocos2d::CCPoint const& offset) {
-    auto* parent = node->getParent();
-    if (!parent) return;
-    const auto f = anchorFraction(a);
-    const auto size = parent->getContentSize();
-    node->setPosition({offset.x + f.x * size.width, offset.y + f.y * size.height});
-}
-
-inline void addChildAtPosition(cocos2d::CCNode* parent, cocos2d::CCNode* child, geode::Anchor a, cocos2d::CCPoint const& offset) {
-    parent->addChild(child);
-    updateAnchoredPosition(child, a, offset);
-}
-
+#if GEODE_COMP_GD_VERSION >= 22090
 // Where the touch handlers of the mod's popups sit. GD 2.209's CCTouchDispatcher clamps a handler registered while one of the game's own popups is up
 // (the level-complete screen is one: it holds a "force priority" of 2, which moves the base from -500 to -502) to that base, and the clamp stays when
 // the popup goes: leaving a level through the end screen's Menu button leaves the level page's handlers at -502 / -503 for good. A popup of the
@@ -98,14 +69,6 @@ inline int of(cocos2d::CCNode* node) {
     return kTop;
 }
 }  // namespace popupprio
-
-inline float scaledContentWidth(cocos2d::CCNode* node) { return node->getContentSize().width * node->getScaleX(); }
-inline float scaledContentHeight(cocos2d::CCNode* node) { return node->getContentSize().height * node->getScaleY(); }
-
-inline void limitNodeWidth(cocos2d::CCNode* node, float width, float defaultScale, float minScale) {
-    const float r = width / node->getContentSize().width;
-    node->setScale(defaultScale < r ? defaultScale : std::max(minScale, r));
-}
 
 // A window onto content taller than itself, clipped to its own rectangle and dragged with a finger: what geode::ScrollLayer is on 2.2081
 // (it is built on a game class Geode.dll reaches through baked addresses, so on 2.209 its constructor lands in the wrong function). The
@@ -259,6 +222,47 @@ protected:
 
     void ccTouchMoved(cocos2d::CCTouch* touch, cocos2d::CCEvent*) override { dragTo(touch->getLocation()); }
 };
+#endif
+
+#if GEODE_COMP_GD_VERSION >= 22090 && !defined(GDSOLVER_GEODE6)
+
+inline cocos2d::CCPoint anchorFraction(geode::Anchor a) {
+    using geode::Anchor;
+    switch (a) {
+        case Anchor::TopLeft: return {0.f, 1.f};
+        case Anchor::Top: return {.5f, 1.f};
+        case Anchor::TopRight: return {1.f, 1.f};
+        case Anchor::Right: return {1.f, .5f};
+        case Anchor::BottomRight: return {1.f, 0.f};
+        case Anchor::Bottom: return {.5f, 0.f};
+        case Anchor::BottomLeft: return {0.f, 0.f};
+        case Anchor::Left: return {0.f, .5f};
+        default: return {.5f, .5f};
+    }
+}
+
+inline void updateAnchoredPosition(cocos2d::CCNode* node, geode::Anchor a, cocos2d::CCPoint const& offset) {
+    auto* parent = node->getParent();
+    if (!parent) return;
+    const auto f = anchorFraction(a);
+    const auto size = parent->getContentSize();
+    node->setPosition({offset.x + f.x * size.width, offset.y + f.y * size.height});
+}
+
+inline void addChildAtPosition(cocos2d::CCNode* parent, cocos2d::CCNode* child, geode::Anchor a, cocos2d::CCPoint const& offset) {
+    parent->addChild(child);
+    updateAnchoredPosition(child, a, offset);
+}
+
+
+inline float scaledContentWidth(cocos2d::CCNode* node) { return node->getContentSize().width * node->getScaleX(); }
+inline float scaledContentHeight(cocos2d::CCNode* node) { return node->getContentSize().height * node->getScaleY(); }
+
+inline void limitNodeWidth(cocos2d::CCNode* node, float width, float defaultScale, float minScale) {
+    const float r = width / node->getContentSize().width;
+    node->setScale(defaultScale < r ? defaultScale : std::max(minScale, r));
+}
+
 class Popup : public FLAlertLayer {
 protected:
     cocos2d::CCSize m_size;
@@ -345,8 +349,10 @@ inline void addChildAtPosition(cocos2d::CCNode* parent, cocos2d::CCNode* child, 
 }
 inline float scaledContentWidth(cocos2d::CCNode* node) { return node->getScaledContentWidth(); }
 inline float scaledContentHeight(cocos2d::CCNode* node) { return node->getScaledContentHeight(); }
+#if GEODE_COMP_GD_VERSION < 22090
 using ScrollLayer = geode::ScrollLayer;
 using Scrollbar = geode::Scrollbar;
+#endif
 inline void limitNodeWidth(cocos2d::CCNode* node, float width, float defaultScale, float minScale) {
     geode::cocos::limitNodeWidth(node, width, defaultScale, minScale);
 }

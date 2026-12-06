@@ -27,7 +27,10 @@
 // own, so a decoration beside a moving block changes nothing about the block.
 //
 // "Relevant" groups start as every group a trigger or a gameplay object belongs to and grow by the
-// positions each trigger acting on a relevant group reads, to a fixed point.
+// positions each trigger acting on a relevant group reads, to a fixed point. With Options::aliasGroups
+// every group of an object in a position group is relevant too: one heavy level's area centre is moved
+// to follow the player through another group of the same object, and without that Move the copy's
+// blocks never came back from the area's offset.
 //
 // The object types, groups and trigger fields come from the objects the game built when it loaded
 // the level; the cut is made in the level STRING by index, so every kept object keeps its bytes and
@@ -91,6 +94,9 @@ struct Options {
     bool positions = true;     // false: cfg slicenoposition
     bool noTouchDeco = false;  // cfg slicenotouch
     bool dropTriggers = false; // cfg slicetriggers
+    // cfg slicealiasgroups: an object read as a position through one of its groups is the same object under every
+    // other group it is in, so those groups are relevant too and a trigger moving it through one of them is kept.
+    bool aliasGroups = false;
 };
 
 struct Cut {
@@ -279,6 +285,10 @@ inline Cut cut(const std::string& raw, const std::vector<LiveObj>& live, const O
         relevant.insert(refG.begin(), refG.end());
         for (const auto& r : reads)
             if (relevant.count(r.target)) refG.insert(r.pos.begin(), r.pos.end());
+        if (opt.aliasGroups)
+            for (const auto& o : live)
+                if (std::any_of(o.groups.begin(), o.groups.end(), [&](int g) { return refG.count(g) > 0; }))
+                    relevant.insert(o.groups.begin(), o.groups.end());
         if (relevant.size() == r0 && refG.size() == p0) break;
     }
     c.positionalGroups = refG.size();
@@ -319,6 +329,11 @@ inline Cut cut(const std::string& raw, const std::vector<LiveObj>& live, const O
             if (o.orderedSpawn && o.target51 > 0) ordered.insert(o.target51);
         }
         if (spawnGroup > 0) R.insert(spawnGroup);
+        // Options::aliasGroups: a mover naming any group of an object that is read as a position acts on that position.
+        if (opt.aliasGroups)
+            for (const auto& o : live)
+                if (std::any_of(o.groups.begin(), o.groups.end(), [&](int g) { return refG.count(g) > 0; }))
+                    R.insert(o.groups.begin(), o.groups.end());
         // A mover with no key 51 is kept unless it is cosmetic anyway: a Stop can name what it stops
         // by control ID rather than by group, so no group in the string is not "no target".
         auto actsOutside = [&](const StrObj& o) {

@@ -1,6 +1,7 @@
 #pragma once
 #include "dp/thread_pool.hpp"
 #include "dp/worldkey.hpp"
+#include <bit>
 
 namespace dp {
 
@@ -137,18 +138,40 @@ inline uint64_t coinKeyBits(const State& s) {
 // The Tap chain's part (game_event.hpp g_tapWinTicks): the presses heard per chain Tap (saturating at what the chain reads) and the edges of the last effect window, as one value; 0 = none heard, as on every level with
 // no Tap chain. The window is what keeps states that pressed at other ticks long ago in one group: older presses are only counted (the timeline is told every tick through State::evgate's chain all the same).
 inline uint64_t tapKeyBits(const State& s) {
-    uint64_t n = 0, a = 0;
+    uint64_t n = 0, a = 0, down = 0;
     for (int i = 0; i < 8; ++i) {
         if ((double)s.xAbs > gdev::g_tapPastX[i]) continue;   // the player is past everything this Tap's count can move (game_event.hpp g_tapPastX): the count is no part of the world any more
         n |= (uint64_t)s.tapN[i] << (8 * i); a |= (uint64_t)s.tapAge[i] << (8 * i);
+        down |= (uint64_t)(s.tapDown & (1u << i));   // --tapedgekey: which edge was heard last (0 without the switch)
     }
     const uint32_t w = (s.tapWin != 0 && gdev::tapNearXY((double)s.xAbs, (double)s.y)) ? s.tapWin : 0;   // the window only while the player is near what the chains move (game_event.hpp g_tapNear)
-    return (n | a | w) == 0 ? 0 : gdtrig::wkMix(gdtrig::wkMix(n, a), (uint64_t)w + 1);
+    const uint64_t h = (n | a | w) == 0 ? 0 : gdtrig::wkMix(gdtrig::wkMix(n, a), (uint64_t)w + 1);
+    return down ? gdtrig::wkMix(h, 0x54415044ULL + down) : h;
 }
 // the 0.25 px bucket of State::revOff the dedupe key reads (half away from zero, so +-0.125 are different buckets); the fieldcheck family stale_revoff_key and the dptest fixture compare what the key compares
 inline int32_t revOffBucket(float r) { return (int32_t)std::lround((double)r * 4.0); }
-inline uint64_t modelKeyOf(const State& s, long long t) {
-    // dedupe key: exact enough to keep distinct behaviours, coarse enough to
+// --followkey (modifiers.hpp): is the state inside the stretch where its follow value of slot `sl` decides a touch -- the slot's trigger moves touch boxes, the value is known, and the player is not yet
+// past them (always, where the level can run back)? `own` gets the trigger.
+inline bool followKeyWindow(const State& s, int sl, int& own) {
+    if (!(s.followOk & (1u << sl))) return false;
+    own = followOwner(sl, (double)s.xAbs);
+    if (own < 0) return false;
+    const FollowY& f = g_followYs[(size_t)own];
+    return !f.boxYh.empty() && (gdev::g_levelMayGoBack || (double)s.xAbs <= f.boxPastX);
+}
+// ...and the value's bin: the state's own y bins (modelKeyOf)
+inline int32_t followKeyBin(const State& s, int sl) { return (int32_t)std::lround((double)s.followF[sl] * ((s.mode == 1 || s.mode == 3) ? g_shipYq : g_cubeYq)); }
+inline uint64_t followKeyBits(const State& s) {
+    uint64_t h = 0;
+    for (int sl = 0; sl < kFollowYSlots; ++sl) {
+        int own = -1;
+        if (!followKeyWindow(s, sl, own)) continue;
+        const FollowY& f = g_followYs[(size_t)own];
+        h = gdtrig::wkMix(h + (uint64_t)(sl + 1), (uint64_t)(uint32_t)followKeyBin(s, sl) + 1);
+    }
+    return h;
+}
+inline uint64_t modelKeyOf(const State& s, long long t) {    // dedupe key: exact enough to keep distinct behaviours, coarse enough to
     // saturate. cube y 0.5px / vy 0.1; ship coarser (y 1px / vy 0.2) or the
     // per-layer set is ~100k cells and the run needs >10GB
     // The coarse grid belongs to the FLYING modes, not to the ship alone. This
@@ -268,6 +291,8 @@ inline uint64_t modelKeyOf(const State& s, long long t) {
            // ...and whether the band is still the anchor's branch A reading, which the next Static Camera exit replaces by the portal's band (bands.hpp
            // kBandAnchorA). Gated on the bit, so every key without it stays bit-identical.
            ^ ((s.bandBranch & kBandAnchorA) ? 0x5851F42D4C957F2Dull : 0ull)
+           // --bandholdportal (bands.hpp kBandHeldPortal): ...and, once a portal was held under it, that portal's y, from which the exit builds its band. The float's bits: two y a hair apart can floor to bands 30 px apart.
+           ^ (((s.bandBranch & (kBandAnchorA | kBandHeldPortal)) == (kBandAnchorA | kBandHeldPortal)) ? ((uint64_t)std::bit_cast<uint32_t>(s.bandRefY) + 1ull) * 0xD6E8FEB86659FD93ull : 0ull)
            ^ (((s.bandBranch & 3) == 1 && bandClamps(s))
                   ? ((uint64_t)(uint32_t)(int32_t)std::lround(
                         kBandRetracted
@@ -596,6 +621,7 @@ inline uint64_t modelKeyOf(const State& s, long long t) {
     if (s.action && nearCtrlHoldBox((double)s.xAbs)) k ^= 0x9FB21C651E98DF25ull;
     // --gravtouch: a branch that fired a touch-triggered gravity trigger falls at another rate (State::gravTouch)
     if (s.gravTouch) k ^= (uint64_t)s.gravTouch * 0xD6E8FEB86659FD93ull;
+    if (s.gravTouch2) k ^= (uint64_t)s.gravTouch2 * 0x9E3779B97F4A7C15ull;   // --dualgravtouch (0 with the flag off)
     // --tptouch: ...and one whose last touched teleport box will not fire again (State::tpTouch)
     if (s.tpTouch) k ^= (uint64_t)s.tpTouch * 0x94D049BB133111EBull;
     // --tpback: ...and one a teleport has left behind its farthest x, whose crossings wait for it (State::tpBack)
@@ -615,6 +641,7 @@ inline uint64_t modelKeyOf(const State& s, long long t) {
     // ...and the WHOLE world key (worldkey.hpp worldKeyOf without the camera summary, with tog / xgate): the full touch history (trig mask, fireB), items, the Rotate queue (rotSpent / rotChan / rotRev) -- finer than what
     // the key above keeps, so states that differ only in history nothing reads any more stop merging (restructure draft section 7.11 P5-2).
     k ^= worldKeyOf(s, false, true);
+    if (g_followKey) if (const uint64_t fb = followKeyBits(s)) k ^= gdtrig::wkMix(0x464f4c59ULL, fb);   // --followkey: the follow value while it decides a touch (0 without the switch or outside the stretch)
     return k;
 }
 inline uint64_t keyOf(const State& s, long long t) { return modelKeyOf(s, t) ^ coinKeyBits(s); }
@@ -805,6 +832,23 @@ inline bool xcLive(const State& s, int k, long long t) {
 }
 // the signature that splits groups by the game events their members raised that an Event trigger listens for (State::evgate: the digest of the chain of (step, events); 0 for a state with none): the group's timeline
 // is told those events, so members that raised other ones are other groups. (Not cut by a window yet: a lineage keeps its digest for good, so groups raised at other ticks do not merge again.)
+// --lockxkey (game_event.hpp g_lockXKey): a state's part of the group signature from two steps ahead of the first Move locked to the player's x (`from`; +inf without the switch or such a Move): its x now and before the step
+inline uint64_t lockXSig(float x, float dx, double from) {
+    if ((double)x + 2.0 * (double)dx < from) return 0;
+    const float before = x - dx;
+    uint32_t a = 0, b = 0; std::memcpy(&a, &x, 4); std::memcpy(&b, &before, 4);
+    return gdtrig::wkMix(0x4c4f434bULL, ((uint64_t)a << 32) | b);
+}
+// --crosspendkey: the group signature's part of a state whose crossing count (the x-crossing triggers behind its x) went up on its last step: `before` the count before that step, `now` after it; 0 where it did not
+inline uint64_t crossPendSig(uint32_t before, uint32_t now) { return before == now ? 0 : gdtrig::wkMix(0x5850454eULL, ((uint64_t)before << 32) | now); }
+// the x a state stood at before its last step (State::prevWX where the step wrote it)
+inline double crossPendBefore(const State& s) { return s.prevWX > -1e29f ? (double)s.prevWX : (double)s.xAbs - (double)(s.dx > 0.f ? s.dx : 0.f); }
+// The touch calls of the lineage that were the button phase's (State::trigBtn, the bits whose box is in the latch): the timeline dates what such a call queues one update later, so two states that
+// differ in it are two groups. 0 for a state with none: its signature is as it was.
+inline uint64_t btnSig(const State& s) { const uint32_t b = s.trigBtn & (uint32_t)s.trig.word(0); return b ? gdtrig::wkMix(0x42544e47ULL, b) : 0; }
+// KEYOBS=1 (env; observation only; the `btnobs:` line cli.hpp prints): what btnSig does to the groups -- the states of the layers, the ones with a button-phase call in their latch, and how many more
+// (touch latch, signature) pairs a layer holds with btnSig in the signature than without it, summed over the layers.
+inline long long g_btnObsLayers = 0, g_btnObsStates = 0, g_btnObsWith = 0, g_btnObsExtra = 0, g_btnObsLayersSplit = 0;
 inline uint64_t evSig(const State& s) { return (s.evKey ? gdtrig::wkMix(0x45564747ULL, s.evKey) : 0) ^ (tapKeyBits(s) ? gdtrig::wkMix(0x54415347ULL, tapKeyBits(s)) : 0); }
 // the signature that splits groups by what their members dated themselves (0 for a state with no live record)
 inline uint64_t xcSig(const State& s, long long t) {

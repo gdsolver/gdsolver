@@ -1,0 +1,34 @@
+[
+ {
+  "unit": 0,
+  "event": 23,
+  "marker_group": 100
+ },
+ {
+  "unit": 1,
+  "event": 24,
+  "marker_group": 101
+ },
+ {
+  "unit": 2,
+  "event": 41,
+  "marker_group": 102
+ },
+ {
+  "what": "evdash",
+  "dash_rings_x": [
+   1500.0,
+   3300.0
+  ],
+  "presses": [
+   [
+    1155,
+    1215
+   ],
+   [
+    2541,
+    2601
+   ]
+  ]
+ }
+]

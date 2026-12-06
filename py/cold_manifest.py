@@ -29,6 +29,9 @@ it was, and the comparison reads that record instead of the folder names:
   sources          per level, where it came from and a hash of its content (`levelsource:`:
                    main / file / saved), so the same ID from different level data is not
                    compared as the same run
+  tickrate         per level, the physics steps a second the mod read off the game at solve start
+                   (`tickrate:`; 240 is what the project was measured at). `compare` refuses two
+                   runs at different rates and `check` refuses a rate other than 240
   ride_pairing     per level, the anchored solver calls counted by the hist payload's version
                    (4 carries the slope ride's facts) against dp's ride consumer for that call;
                    `check` refuses a call where the two disagree
@@ -60,6 +63,10 @@ ARGS_LINE = re.compile(r"^dpsolve: solver args:(.*)$", re.M)
 EFF_LINE = re.compile(r"^cfgeff: (.*)$", re.M)
 DIFF_LINE = re.compile(r"^cfgdiff: (.*)$", re.M)
 DPDEF_LINE = re.compile(r"^dpdefaults: (.*)$", re.M)
+# The game's physics rate the mod read at solve start (tickrate_read.hpp). 240 is the one the project was measured at.
+TICKRATE_LINE = re.compile(r"^tickrate: (\d+) steps a second", re.M)
+MEASURED_TICKRATE = 240
+# The game
 # Which level a run played, by content (level_entry.hpp): kind main / file / saved.
 SOURCE_LINE = re.compile(r"^levelsource: id=(\d+) kind=(\w+) sig=([0-9a-f]+) bytes=(\d+)$", re.M)
 PER_LEVEL_KEYS = {"level", "levelfile"}   # differ between the levels of one run by design
@@ -233,6 +240,9 @@ def finish(out_dir: Path, logs: dict[int, Path]) -> dict:
                 continue
             text = f.read_text(encoding="utf-8", errors="replace")
             m["levels"][str(lv)] = solver_flags(text)
+            tr = TICKRATE_LINE.search(text)
+            if tr:
+                m.setdefault("tickrate", {})[str(lv)] = int(tr.group(1))
             src = [s for s in SOURCE_LINE.findall(text) if int(s[0]) == int(lv)]
             if src:
                 m.setdefault("sources", {})[str(lv)] = {"kind": src[0][1], "sig": src[0][2],
@@ -292,6 +302,15 @@ def compare(a: dict, b: dict, allow: set[str], allow_binary: bool) -> int:
             refuse.append(line + " (name it with --allow geode to accept)")
     elif bool(ga) != bool(gb):
         print("geode: recorded by only one of the two runs")
+    # The physics rate the game ran at (a run from before the mod printed it has none: nothing to compare).
+    ta, tb = a.get("tickrate") or {}, b.get("tickrate") or {}
+    for lv in sorted(set(ta) & set(tb), key=int):
+        if ta[lv] != tb[lv]:
+            refuse.append(f"lv{lv}: tick rate {ta[lv]} vs {tb[lv]} steps a second")
+    for side, t in (("A", ta), ("B", tb)):
+        other = sorted(set(t.values()) - {MEASURED_TICKRATE})
+        if other:
+            print(f"tickrate: run {side} had the game at {other} steps a second, not {MEASURED_TICKRATE}: not verified")
     for k in ("arrangement", "resolution"):
         if a.get(k) != b.get(k):
             line = f"{k}: {a.get(k)} vs {b.get(k)}"
@@ -393,6 +412,9 @@ def check(m: dict, expect: list[str], expect_dp: list[str], allow: set[str]) -> 
         if p["old_on"]:
             refuse.append(f"lv{lv}: {p['old_on']} anchored call(s) ran dp's ride consumer on a "
                           "payload without the ride's facts (cfg histride and --anchorride disagree)")
+    rates = sorted(set((m.get("tickrate") or {}).values()) - {MEASURED_TICKRATE})
+    if rates:
+        refuse.append(f"the game stepped at {rates} a second, not {MEASURED_TICKRATE}: a run at another rate is not verified and is not blessed")
     wmap = _cfg_map(m["cfg"])
     written = set(wmap)
     unexplained: dict = {}

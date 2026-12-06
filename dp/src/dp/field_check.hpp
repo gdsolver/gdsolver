@@ -155,7 +155,7 @@ inline void runFamily(Family& f, const Ctx& cx) {
 // The census of what the old tick moves (State before -> the old tick's result) and what the shadow (and the families' flags) then rewrite (the old tick's result -> the finished state), per member.
 // A member the old tick moves, that no registered family names and that the finished state never differs from the old tick's in, is one nobody else writes: it would stay at its value before the tick.
 // the members shadowAdvanceImpl writes itself (the c.* assignments of writeBody / writeBody2 and the derivations below them), by name
-inline bool writtenByShadow(const char* n) { static const char* const k[] = {"xAbs","y","vy","mode","flip","mini","grounded","rot","rev","boost","dashing","dx","dual","y2","vy2","mode2","flip2","mini2","grounded2","rot2","dashing2","rev2","dx2","slRef","slRef2","prevWX","prevWY","onSlope","slopeT","trig","trigT","ctrlT","gravTouch","lockOff","usedOrb","usedOrbOld","held","jumpBuf","holdDead"}; for (const char* q : k) if (!std::strcmp(q, n)) return true; return false; }
+inline bool writtenByShadow(const char* n) { static const char* const k[] = {"xAbs","y","vy","mode","flip","mini","grounded","rot","rev","boost","dashing","dx","dual","y2","vy2","mode2","flip2","mini2","grounded2","rot2","dashing2","rev2","dx2","slRef","slRef2","prevWX","prevWY","trigBtn","onSlope","slopeT","trig","trigT","ctrlT","gravTouch","lockOff","usedOrb","usedOrbOld","held","jumpBuf","holdDead"}; for (const char* q : k) if (!std::strcmp(q, n)) return true; return false; }
 struct Census { std::unique_ptr<std::atomic<long long>[]> moved, written; size_t n = 0; std::atomic<long long> ticks{0}; };
 inline Census& census() { static Census c; return c; }
 inline void runCensus(const Ctx& cx) {

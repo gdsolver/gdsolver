@@ -11,6 +11,7 @@
 //     an older one. The model is measured against those one mechanic at a time and much of it is
 //     not done, so such a level takes longer and may not solve.
 // Neither refuses anything; a warning that shows a little too often costs nothing.
+#include "mod/tickrate.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -322,10 +323,10 @@ inline bool gravityPortalsRefused(std::vector<GravPortal> g, bool reversal) {
 // speed's.
 inline double speedDx(int id) {
     switch (id) {
-        case 200: return 251.16 / 240.0;
+        case 200: return 251.16 / tickrate::kTicksPerSecond;
         case 202: return 1.6142578;
-        case 203: return 468.0 / 240.0;
-        case 1334: return 576.0 / 240.0;
+        case 203: return 468.0 / tickrate::kTicksPerSecond;
+        case 1334: return 576.0 / tickrate::kTicksPerSecond;
         default: return 1.29825044;
     }
 }
@@ -353,7 +354,7 @@ inline bool followSlotsShort(std::vector<FollowRun> runs, double dxMax) {
         for (int s = 0; s < kSlots; ++s)
             if (freeAt[s] < r.x && (slot < 0 || freeAt[s] < freeAt[slot])) slot = s;
         if (slot < 0) return true;
-        freeAt[slot] = r.x + r.dur * 240.0 * dxMax;
+        freeAt[slot] = r.x + r.dur * tickrate::kTicksPerSecond * dxMax;
     }
     return false;
 }
@@ -579,8 +580,44 @@ inline std::vector<char> spawnChainReach(std::string_view all, bool throughDelay
         objs.push_back(obj);
         forEachListed(field(obj, "57"), [&](int g) { members[g].push_back(j); });
     });
+    // `throughDelay`: ...and a Timer (3614) the trigger shadow runs spawns its target group when it reaches its stop time. The conditions are the shadow loader's (dp trigshadow_load.hpp), so that the walk
+    // says "reached" only where the timeline does run the Timer: its stop time is enabled (key 474; without it the timer never spawns), the string has its time modifier (470), and nothing the shadow does
+    // not run steers, reads or writes that timer -- no Time Event (3615) or Time Control (3617) on its item (80), no Item Compare / Item Edit (3620 / 3619) with a timer operand (476 / 477 = 2) of that item
+    // or writing it (3619, 478 = 2) -- and no Stop trigger (1616) the shadow leaves out names a group the Timer stands in: one by control ID (key 535; TriggerControlGameObject::customObjectSetup 0x664220: 51 the
+    // group, 535 "use control ID" +0x69c, 580 the mode +0x760: 0 stop, 1 pause, 2 resume), or a pause / resume of a group that holds an Area trigger (3006..3010). The Stops the shadow runs stop, pause and
+    // resume the timer as the game does.
+    std::unordered_set<int> timerOff, timerCtlGroups;
+    if (throughDelay)
+        for (const auto o : objs) {
+            const int id = toInt(field(o, "1"));
+            if (id == 1616) {
+                const int g = toInt(field(o, "51"));
+                bool notRun = isOn(field(o, "535"));
+                if (!notRun && toInt(field(o, "580")) != 0)
+                    for (const auto a : objs) {
+                        const int aid = toInt(field(a, "1"));
+                        if (aid < 3006 || aid > 3010) continue;
+                        const std::string_view gs = field(a, "57");
+                        for (size_t x = 0; x <= gs.size() && !gs.empty();) { size_t y = gs.find('.', x); if (y == std::string_view::npos) y = gs.size(); if (toInt(gs.substr(x, y - x)) == g) notRun = true; x = y + 1; }
+                    }
+                if (notRun) timerCtlGroups.insert(g);
+            }
+            if (id == 3615 || id == 3617) timerOff.insert(toInt(field(o, "80")));
+            else if (id == 3620 || id == 3619) {
+                if (field(o, "476") == "2") timerOff.insert(toInt(field(o, "80")));
+                if (field(o, "477") == "2") timerOff.insert(toInt(field(o, "95")));
+                if (id == 3619 && field(o, "478") == "2") timerOff.insert(toInt(field(o, "51")));
+            }
+        }
     auto hop = [&](std::string_view o) {   // the group a no-delay spawner fires, or 0
         const int id = toInt(field(o, "1"));
+        if (id == 3614 && throughDelay) {
+            bool ctl = false;
+            const std::string_view gs = field(o, "57");
+            for (size_t a = 0; a <= gs.size() && !gs.empty();) { size_t b = gs.find('.', a); if (b == std::string_view::npos) b = gs.size(); if (timerCtlGroups.count(toInt(gs.substr(a, b - a)))) ctl = true; a = b + 1; }
+            if (ctl) return 0;
+            return (isOn(field(o, "474")) && !field(o, "470").empty() && !timerOff.count(toInt(field(o, "80")))) ? std::max(0, toInt(field(o, "51"))) : 0;
+        }
         const bool spawner = id == 1268 || (id == 1049 && isOn(field(o, "56")));
         if (!spawner) return 0;
         if (id == 1268 && !throughDelay && (toNum(field(o, "63")) != 0.0 || isOn(field(o, "441")))) return 0;
@@ -659,8 +696,8 @@ inline std::vector<char> spawnChainReachDelayed(std::string_view all) {
         forEachListed(field(obj, "57"), [&](int g) { members[g].push_back(j); });
     });
     auto refused = [&](double rootX, double delayS) {
-        const double lag = std::max(0.0, std::ceil(delayS * 240.0 - 1e-9) - 1.0);
-        const double to = rootX + lag * (576.0 / 240.0) + 60.0;
+        const double lag = std::max(0.0, std::ceil(delayS * tickrate::kTicksPerSecond - 1e-9) - 1.0);
+        const double to = rootX + lag * (576.0 / tickrate::kTicksPerSecond) + 60.0;
         for (const double s : stops) if (s > rootX - 60.0 && s <= to) return true;
         return false;
     };

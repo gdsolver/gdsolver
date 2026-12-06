@@ -45,6 +45,7 @@
 // moving-geometry recording byte for byte (`cpflight: probe` lines). Nothing the loop decides
 // changes: the probe's death is not booked.
 // ============================================================
+#include "mod/tickrate.hpp"
 #include <memory>
 
 namespace p1 {
@@ -1474,6 +1475,10 @@ inline void splice(const Choice& c) {
     for (const auto& e : s.seeds.rings) if (e.second <= T) ringseed::g_fired.push_back(e);
     ringseed::g_fired2.clear();
     for (const auto& e : s.seeds.rings2) if (e.second <= T) ringseed::g_fired2.push_back(e);
+    ringseed::g_all.clear();
+    for (const auto& e : s.seeds.fires) if (e.second <= T) ringseed::g_all.push_back(e);
+    ringseed::g_events.clear();
+    for (const auto& e : s.seeds.events) if (e.second <= T) ringseed::g_events.push_back(e);
     touchseed::g_first.clear();
     for (const auto& kv : s.seeds.touch) if (kv.second <= T) touchseed::g_first.insert(kv);
     portalseed::g_first.clear();
@@ -1579,7 +1584,7 @@ inline void queueProbe() {
 // Without them (a restore against the attempt it came from) all three are compared as they are.
 inline long long clockAge(double now, double stamp, int cap) {
     const double since = now - stamp;
-    return since >= 0.0 ? std::min<long long>(std::llround(since * 240.0), cap) : -1;
+    return since >= 0.0 ? std::min<long long>(std::llround(since * tickrate::kTicksPerSecond), cap) : -1;
 }
 inline const char* rowDiff(const AnchorRow& a, const AnchorRow& b, std::map<std::string, long long>& count,
                            const double* clock0a = nullptr, const double* clock0b = nullptr) {
@@ -1594,8 +1599,8 @@ inline const char* rowDiff(const AnchorRow& a, const AnchorRow& b, std::map<std:
     CPF_F(b986) CPF_F(b985_2) CPF_F(b986_2) CPF_F(coins) CPF_F(item1) CPF_F(cnt1) CPF_F(item2)
     CPF_F(cnt2) CPF_F(onSlope) CPF_F(slopeUnder) CPF_F(slopeUid)
     if (clock0a && clock0b) {
-        CPF_V("clockTicks", std::llround((a.totalTime - *clock0a) * 240.0),
-              std::llround((b.totalTime - *clock0b) * 240.0))
+        CPF_V("clockTicks", std::llround((a.totalTime - *clock0a) * tickrate::kTicksPerSecond),
+              std::llround((b.totalTime - *clock0b) * tickrate::kTicksPerSecond))
         CPF_V("spiderAge", clockAge(a.totalTime, a.spiderStamp, 255), clockAge(b.totalTime, b.spiderStamp, 255))
         CPF_V("slopeAge", a.onSlope ? std::max<long long>(clockAge(a.totalTime, a.slopeStart, 255), 0) : -1,
               b.onSlope ? std::max<long long>(clockAge(b.totalTime, b.slopeStart, 255), 0) : -1)
@@ -1742,7 +1747,7 @@ inline std::string probeCapture(long long end, float endX, const char* how) {
     p.how = how;
     p.rows = anchors::g_live;
     p.seeds = anchors::Seeds{padseed::g_first, ringseed::g_fired, touchseed::g_first, portalseed::g_first,
-                             portalseed::g_first2, touchfire::g_first, ringseed::g_fired2};
+                             portalseed::g_first2, touchfire::g_first, ringseed::g_fired2, ringseed::g_all, ringseed::g_events};
     p.coinGd = solver::g_coinGdTick;
     p.coinPickup = solver::g_coinPickupTick;
     p.routeOn = route::g_onTick;
@@ -1812,7 +1817,7 @@ inline std::string controlEnd(long long end, float endX, const char* how) {
     const bool seedsSame = padseed::g_first == p.seeds.pads && ringseed::g_fired == p.seeds.rings
                            && touchseed::g_first == p.seeds.touch && portalseed::g_first == p.seeds.portal
                            && portalseed::g_first2 == p.seeds.portal2
-                           && touchfire::g_first == p.seeds.touchFire;
+                           && touchfire::g_first == p.seeds.touchFire && ringseed::g_all == p.seeds.fires && ringseed::g_events == p.seeds.events;
     const bool coinsSame = solver::g_coinGdTick == p.coinGd && solver::g_coinPickupTick == p.coinPickup
                            && sameCoinPos(solver::g_coinPosLog, p.coinPos)
                            && solver::g_itemCounts == p.itemCounts && route::g_onTick == p.routeOn

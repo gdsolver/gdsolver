@@ -7,6 +7,7 @@
 // are not computed; a top / bottom Camera Edge's object y -> `unk`; the exit offset tween after a 1914 exit (offApplied) -> 0; +0x284 (the rotated frame's tween) -> 0 and the frame is read as "rotated" from State::frame != 0;
 // the player's camera point y (pointY, bVar5) -> the player's own y; k2cc / rate2d0 (+0x2cc / +0x2d0) -> the level-start defaults 0.5 / 10 (a free-mode portal / camera-mode trigger changes them); the post500 timer -> 0.
 #pragma once
+#include "dp/tickrate.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -93,7 +94,7 @@ public:
             if (!yt.staticY) {
                 gdcam::CamYTween tw; tw.follow = false; tw.bezier = false; tw.dur = sdDur; tw.target = sdTarget; tw.ease = 1; tw.easeRate = 2.0f;
                 pst.fire(tw, sdStart); pst.cur = sdCur;
-                const double D = (double)sdDur * 240.0, span = (double)sdTarget - (double)sdStart;
+                const double D = (double)sdDur * kTicksPerSecond, span = (double)sdTarget - (double)sdStart;
                 double e = std::fabs(span) < 1e-6 ? 1.0 : ((double)sdCur - (double)sdStart) / span; e = e < 0 ? 0 : (e > 1 ? 1 : e);
                 const double u = e < 0.5 ? std::sqrt(e / 2.0) : 1.0 - std::sqrt(2.0 * (1.0 - e)) / 2.0;   // the inverse of ease 1 (in / out, rate 2)
                 pst.k = (long long)std::llround(u * D);
@@ -103,7 +104,7 @@ public:
         // the camera centre of the previous tick = the start point of a static tween ([M] c1dc = c414 + 160 / zoom - offset)
         const float centrePrev = camY + 160.0f / zoomPrev - offYPrev;
         // 1914: the timeline's static (the target group's point is not available here)
-        if (yt.yev) { restOn = false; src = 2; st1914Known = !anchorTick && yt.tw == 1.0f && camDy > -1e29f; st1914Start = centrePrev; st1914Tan = camDy * 240.0f; }   // [M] start = the previous tick's centre, tangent = the camera's speed one tick before (per second)
+        if (yt.yev) { restOn = false; src = 2; st1914Known = !anchorTick && yt.tw == 1.0f && camDy > -1e29f; st1914Start = centrePrev; st1914Tan = camDy * kTicksPerSecondF; }   // [M] start = the previous tick's centre, tangent = the camera's speed one tick before (per second)
         else if (!anchorTick && src == 2 && !yt.staticY) { src = 0; exitSnap = true; restOn = false; }
         if (anchorTick && src == 2 && restPt > -1e29f && !yt.st.follow) restOn = true;
         // a mode portal's ground-limited camera ([R] updateDualGround 0x31a4a0 -> 0x31a920 -> prepareMoveActions 0x3490a0)
@@ -138,6 +139,9 @@ public:
         ci.prevCand = prevCand;
         bool snap = first || exitSnap;
         // [R] checkCameraLimitAfterTeleport (0x3427b0): after a teleport with no static camera, a player beyond the window snaps the camera ([M] a jump of y by more than 20 in one tick; margin 90)
+        // MEASURED (2026-11-26, T220 O4; the 22 GD reference dumps, 456,594 tick pairs): the largest one-tick move the level's own physics makes is |dx| 3.61 and |dy| 19.57 px (lv22; lv12 17.13), so the 20 px
+        // that stands for "a teleport happened" is 0.4 px above it, and four y-steps of 20.2 - 21.3 (lv12 x2, lv18 x2) cannot be told from a fast ordinary move by distance alone. An event raised by the teleport itself has no such margin:
+        // the model's own teleport can set it, and GD's own call is checkCameraLimitAfterTeleport. Ledger: campaign-fixup-elimination, T220 O4 (teleport).
         if (!first && src == 0 && in.frame == 0 && std::fabs(in.y - lastY) > 20.0) {
             const double cy = camY, py = in.y; if (320.0 + cy + 90.0 < py || cy - 90.0 > py) snap = true;
         }

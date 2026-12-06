@@ -7,6 +7,7 @@
 // What PlayerObject::update does to the image between two passes, besides the integration the caller supplies (measured on the calibration rigs, notes
 // section 12.6): the ground byte G is dropped, the bottom-contact uid goes back to -1, the integer tick counters count down, the clock advances, the previous
 // position is the last exit, and the position moves (which marks the cached rect dirty).
+#include "dp/tickrate.hpp"
 #include "dp/collide.hpp"
 #include "dp/collide_tmpl.gen.hpp"
 #include <algorithm>
@@ -154,7 +155,7 @@ public:
             const int32_t v = P.i32((size_t)off);
             if (v > -0x40000000) P.i32((size_t)off, v - 1);
         }
-        P.f64(po::Time, (double)(in.t + 240) / 240.0);
+        P.f64(po::Time, (double)(in.t + kTicksPerSecondI) / kTicksPerSecond);
         for (int off : {0x993, 0x994, 0x995}) P.u8((size_t)off, 0);   // updateJump's end: the ring slots are per press
         const bool boost = P.u8(po::Boost) != 0;
         const bool flying = in.mode == 1 || in.mode == 3 || in.mode == 4 || in.mode == 7;   // ship, UFO, wave, swing: updateJump's flying arms
@@ -277,7 +278,7 @@ public:
                 for (int iy = std::max(0, pcy - 1); iy <= pcy + 1; ++iy) {
                     std::vector<GObj> cell;
                     for (const GObj& o : cands)
-                        if (!o.extCol && cellOf((double)o.cx + (double)o.secDx, sxs) == ix && cellOf((double)o.cy + (double)o.secDy, sys) == iy) cell.push_back(o);
+                        if (!o.extCol && cellOf(o.realX(), sxs) == ix && cellOf(o.realY(), sys) == iy) cell.push_back(o);
                     std::sort(cell.begin(), cell.end(), [](const GObj& a, const GObj& b) { return a.uid < b.uid; });
                     ordered.insert(ordered.end(), cell.begin(), cell.end());
                 }

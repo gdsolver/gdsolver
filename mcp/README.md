@@ -13,7 +13,7 @@ a full GD launch.
 An MCP server is a long-lived process, so it can hold the same GD and query it as many
 times as it likes.
 
-Measured (lv1, worker-98):
+Measured once on lv1 (an early build; not measured again since):
 
 | Operation | Measured |
 |---|---|
@@ -22,10 +22,10 @@ Measured (lv1, worker-98):
 | Including the automatic reopen after a run to completion | 4.6 s |
 | 5 plans + an object query | 16.4 s in total |
 
-## Scope of phase 1 (current state)
+## The tools
 
-**Not a single line of C++ is touched.** It only wraps the existing cfg / commands /
-dumps, and therefore does not conflict with the main line's build.
+Phase 1 touched no C++: it only wrapped the existing cfg / commands / dumps, and therefore did not conflict with
+the main line's build. Phases 2 and 3 added what the MOD side needed (below); this table is the tool list.
 
 | tool | what it does |
 |---|---|
@@ -40,6 +40,7 @@ dumps, and therefore does not conflict with the main line's build.
 | `gd_objects(x0, x1, ... \| tick, pad)` | objects in a range with GD-measured hitboxes |
 | `gd_cmd(cmd)` | the escape hatch for `status` / `diag` / `pause` / `resume` / `step N` |
 | `gd_reload()` | reload worker.py / data.py (tools.py needs a restart) |
+| `gd_call(function, patches, args, read)` | run one allowed GD function on a scratch object and read its bytes back (see "`gd_call`" below; needs `callverify=1`) |
 
 ## Fewer relaunches (2026-10-27, 22091)
 
@@ -88,10 +89,10 @@ of `trace.csv`, because the worker that stopped at a clear is still locked by th
 runs one tick in its first frame, so the same ticks are batched differently; and the lines the two
 arms print differently by construction (GD's own end screen, `endtrigger:` which fires one tick after
 `complete:`, `clearcheck:` which the mod prints for the first 40 clears of a *process*).
-In the first T pass over the customs one case (lv139771614, first plan) had two extra
+In the first T pass over the customs one case (a custom level, first plan) had two extra
 `handleButton_BLOCKED` rows in `trace.csv` (a real button event reaching the worker window and
 blocked; the dump was equal); the same case was equal in a rerun alone and in a full second pass.
-Measured on w100/w102 (22091), per operation:
+Measured on two provisioned workers (22091), per operation:
 
 | Operation | Measured |
 |---|---|
@@ -106,6 +107,8 @@ Not covered: calibration rigs (`levelfile=`) cannot be switched to and still rel
 cfg between two opens relaunches (a key the new cfg leaves out would otherwise survive from the
 old one, the mod parses cfg keys into globals that no reset puts back).
 
+The tables in this section were measured on 2026-10-27 on the 22091 build and have not been measured again for v0.9.0.
+
 ## A cfg per level in one game (batch tools)
 
 `cold_regress.py --one-session --levels 16 17 18 --level-cfg cfgs.json` (cfgs.json is
@@ -115,7 +118,7 @@ reads autorun.cfg again). The cfg keys whose variable is a global of its own are
 pre-cfg values first (a generated snapshot, `tools/gen_effective_cfg.py`) -- without it
 `trigtrace=1` of one level stayed on for the next three, which `py/cfg_swap_check.py` caught as a
 `cfgeff:` difference. That script is the proof to rerun after touching the parsers: one launch per
-level against one game, per level the whole `cfgeff:` line (416 keys), the last `[fp]` and the record
+level against one game, per level the whole `cfgeff:` line (every key the parser knows), the last `[fp]` and the record
 verdict must be identical. Measured on lv16-21 with five cfg variants: 6 of 6 equal. (The
 "(restored N)" count after the record verdict is one higher for every level after the first in a
 game, as in any `--one-session`; it is printed, not compared.)
@@ -128,7 +131,7 @@ injection grid, or a list of plan files.
 
 ```powershell
 $env:PYTHONPATH="$PWD\mcp;$PWD\py"
-python -m gdmcp.sweep --level 1 --worker 100 --plan data/solution_lv1_dp.txt press --index 11 --by=-3:3
+python -m gdmcp.sweep --level 1 --worker <N> --plan data/solution_lv1_dp.txt press --index 11 --by=-3:3
 python -m gdmcp.sweep --level 1 --plan P inject --tick 380 --y 100:112:7 --vy 0:12:5 --after 30
 python -m gdmcp.sweep --level 16 plans a.txt b.txt
 ```
@@ -138,7 +141,7 @@ Each run enters the level afresh (the exact mode); `--fast` resets in place inst
 `python -m gdmcp.soak` repeats one short run n times and writes the GD process's private bytes and
 working set to a CSV (every 5 s and after every run), to see whether a resident game keeps growing.
 
-Measured (22091, Windows, the run is the first 3 inputs, which die near the start; private bytes,
+Measured (22091, Windows, on 2026-10-27, not measured again for v0.9.0; the run is the first 3 inputs, which die near the start; private bytes,
 MB, after 0 / 10 / 50 / last run):
 
 | soak | runs | 0 | 10 | 50 | last | slope, 2nd half |
@@ -194,8 +197,8 @@ Constraints and practice:
   because the run stepped past the tick (a `warning` is attached if the counts do not
   match)
 
-Not implemented (phase 3 onwards): screenshots with a hitbox overlay, death
-disabled, divergence detection against the approximate model (`gd_diverge`).
+Not done in phase 2, and what became of it: screenshots with a hitbox overlay are not implemented; death disabled is the
+cfg `nodeath`; divergence detection against the approximate model is `gd_diff` (phase 3, below).
 
 ## Phase 3 (2026-07-31, what turned out to be missing in actual use)
 
@@ -281,7 +284,7 @@ Cautions:
   only at the physics words. **The mod refuses a patch that changes a pointer slot** (any 8-aligned word of the freshly made scratch
   object that holds a value above 32 bits and below 2^48, the vtable at +0 included; a value written elsewhere is judged by where it points: an address of committed memory (VirtualQuery) put into a plain word is refused too, a flag word that merely looks like one is not): `ok 0 refused: the patches change the word at p+0x..`,
   the function is not called, and the answer lists the slots (`ptr_slots_p`, `ptr_slots_s`). Copying a byte image from the running game over the object
-  is exactly what this stops: it laid the game's sprite pointers into the scratch player and crashed worker 102 in `PlayerObject::setPosition` (2026-10-29). Skip those
+  is exactly what this stops: it laid the game's sprite pointers into the scratch player and crashed the game in `PlayerObject::setPosition` (2026-10-29). Skip those
   words when you seed a player from a recorded image.
 - **The mod re-checks, after your patches, what could reach the real PlayLayer** (a caller's patch cannot undo it): `collidedWithSlopeInternal` is refused
   (`ok 0`, the function is not called) when the slope object has `m_slopeIsHazard` set (`slope_hazard_off` in the answer is where that byte lives); for
@@ -293,20 +296,21 @@ Cautions:
 
 Measured: `updateSlopeRotation`, port (`upd::updateSlopeRotation`) against GD, 224 inputs (8 modes x gravity
 up/down x 7 slope angles x 2 start rotations): 224 identical.
+
 ## The promises that keep this from colliding with the main line
 
-1. **Workers 98 and above only, and not under a running GD.** A session starts on worker 100, the
-   second of the default pool (99-101, the workers of the game's current build); the batches
-   (`cold_regress` and the like) start from 99. If 2 GDs sit on the same worker, result.txt gets
-   mixed up and returns plausible numbers that belong to a different run, so a launch is refused
-   while a GD runs under the worker: name a free one (`worker_id=`) when a batch holds 100.
-   The code rejects `worker_id < 98` as well.
+1. **Only the workers of the game's current build, and not under a running GD.** A session starts on
+   `MCP_WORKER`, the second of `DEFAULT_POOL` in `py/gdtas/paths.py`; the batches (`cold_regress` and the like)
+   start from the first. If 2 GDs sit on the same worker, result.txt gets mixed up and returns plausible numbers
+   that belong to a different run, so a launch is refused while a GD runs under the worker: name a free one
+   (`worker_id=`) when a batch holds the session's. The server rejects any id below `MCP_MIN_WORKER_ID` as well.
 2. **Never write to the repository's own `data/`.** All writes go to the worker's data_root.
    Reads do go there (`objrects_lv<N>.txt` is invariant per level, so it is reused).
 3. **The `.geode` is snapshotted and pinned at session start** (`mcp/.cache/`).
    The binary being measured is not swapped out even if the main line rebuilds. Which
    build a measurement was taken on can be stated with `gd_session_info().mod_sha1`.
-4. **Do not touch C++** (for the duration of phase 1).
+4. **Phase 1 did not touch C++.** Phase 2 added the MOD-side pieces described above (`inject` / `stopat`, `serverearm`, `cmd switch`) and
+   `gd_call` added `callverify`; they are off or inert unless the tools ask for them.
 
 ## Relationship to the absolute rule on solving
 
@@ -327,7 +331,7 @@ frozen GD build that `python -m gdtas.gdbase freeze` makes, never to the Steam i
 
 ```powershell
 $env:PYTHONPATH="$PWD\mcp;$PWD\py"    # from the repository root
-python -m gdtas.provision --worker-id 98 --min-worker-id 98
+python -m gdtas.provision --worker-id <N> --min-worker-id <N>
 ```
 
 Registration as an MCP server lives in the repository's `.mcp.json` (see
@@ -337,7 +341,7 @@ Code is restarted** (MCP servers are only loaded at the start of a session).
 When you only want to verify something without going through MCP:
 
 ```powershell
-python -m gdmcp.cli smoke --level 1 --plan-file data/solution_lv1_final.txt
+python -m gdmcp.cli smoke --level 1 --plan-file data/solution_lv1_dp.txt
 python -m gdmcp.cli objects --level 1 --x0 500 --x1 800
 ```
 

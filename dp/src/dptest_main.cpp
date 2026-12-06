@@ -333,6 +333,137 @@ const dp::TouchTrig* boxOf(const std::vector<dp::TouchTrig>& v, int uid) {
     return nullptr;
 }
 
+// --tapbyplayer: whose press a Touch trigger hears. The five kinds are the units of the rig calib_p2tap, and the expected edges are what the game counted there (two-player level, dual or not).
+void tapByPlayerFixtures() {
+    const auto row = [](int uid, int tdual, int tplayer, const char* advp, bool column) {
+        std::vector<std::string> c(71, "0");
+        c[0] = std::to_string(uid); c[1] = "1595"; c[2] = "300"; c[6] = "200"; c[35] = "-"; c[38] = "-1"; c[42] = "1"; c[43] = std::to_string(tdual); c[65] = "-"; c[66] = "0:0"; c[70] = advp;
+        if (column) c.push_back(std::to_string(tplayer));
+        std::string s;
+        for (size_t i = 0; i < c.size(); ++i) s += (i ? "," : "") + c[i];
+        return s + "\n";
+    };
+    const int kinds[5][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 0}, {1, 1}};   // {tdual, tplayer}
+    std::string text = "header\n";
+    for (int k = 0; k < 5; ++k) text += row(1 + k, kinds[k][0], kinds[k][1], "-", true);
+    text += row(6, 0, 2, "138=1|306=1|", true) + row(7, 0, 0, "138=1|306=1", false);
+    for (int uid : {8, 9}) {   // the resetremap column, after tplayer
+        std::string r = row(uid, 0, 2, uid == 8 ? "-" : "138=1|306=1|", true);
+        r.pop_back();
+        text += r + ",1\n";
+    }
+    std::unordered_map<int, dp::TrigRow> rows;
+    check(dp::loadTrigRows(writeTmp("dptest_tapby_trig.txt", text), rows) && rows.size() == 9, "tapbyplayer: the rows load");
+    check(rows[8].tplayer == 2 && rows[8].advp.empty() && rows[9].tplayer == 2 && rows[9].advp == "138=1|306=1", "tapbyplayer: tplayer and advp read the same with the resetremap column after them");
+    bool read = true;
+    for (int k = 0; k < 5; ++k) read = read && rows[1 + k].tdual == kinds[k][0] && rows[1 + k].tplayer == kinds[k][1] && rows[1 + k].advp.empty();
+    check(read, "tapbyplayer: tdual and the tplayer column are read, and an empty advp stays empty");
+    check(rows[6].tplayer == 2 && rows[6].advp == "138=1|306=1" && rows[7].tplayer == 0 && rows[7].advp == "138=1|306=1", "tapbyplayer: advp reads the same with the tplayer column after it and without it");
+    const bool was = dp::g_tapByPlayer;
+    dp::g_tapByPlayer = false;
+    bool one = true;
+    for (int k = 0; k < 5; ++k) one = one && dp::tapByOf(rows[1 + k]) == 1;
+    check(one, "tapbyplayer off: every Tap hears player 1's button alone");
+    dp::g_tapByPlayer = true;
+    const int hears[5][3] = {{1, 1, 1}, {1, 0, 1}, {0, 1, 1}, {0, 1, 1}, {0, 0, 0}};   // by kind: a press of player 1's, of player 2's, of both on one tick
+    bool table = true, release = true;
+    for (int k = 0; k < 5; ++k) {
+        const int by = dp::tapByOf(rows[1 + k]);
+        for (int m = 1; m <= 3; ++m) {
+            table = table && (dp::tapEdgeOf(dp::ButtonEdges{m, 0}, by, false) == 1) == (hears[k][m - 1] != 0);
+            release = release && dp::tapEdgeOf(dp::ButtonEdges{0, m}, by, false) == 0 && (dp::tapEdgeOf(dp::ButtonEdges{0, m}, by, true) == 2) == (hears[k][m - 1] != 0);
+        }
+    }
+    check(table, "tapbyplayer: the five kinds of Tap hear the presses the game counted for them");
+    check(release, "tapbyplayer: a release is heard by a hold-mode Tap alone, from the buttons it takes");
+    const int two = dp::g_twoPlayer;
+    dp::g_twoPlayer = 0;
+    check(dp::buttonEdges(1, 0, 10).press == 1 && dp::buttonEdges(0, 1, 10).release == 1, "tapbyplayer: a one-player level has player 1's button alone");
+    dp::g_twoPlayer = 1;
+    check(dp::buttonEdges(1, 0, 10).press == 3, "tapbyplayer: a two-player search with one body: the one plan presses both buttons");
+    dp::g_p2ReplayBase = 8; dp::g_p2ReplayLvl = {0, 0, 1, 1};   // ticks 8..11: player 2 presses at 10
+    check(dp::buttonEdges(0, 0, 10).press == 2 && dp::buttonEdges(1, 0, 10).press == 3 && dp::buttonEdges(0, 0, 11).press == 0 && dp::buttonEdges(1, 0, 11).press == 1,
+          "tapbyplayer: in a walk player 2's edges come from the plan's second button, a held one no new edge");
+    dp::g_p2ReplayLvl.clear(); dp::g_p2ReplayBase = 0; dp::g_twoPlayer = two; dp::g_tapByPlayer = was;
+}
+
+// A spawn-triggered Rotate Gameplay no Spawn targets (frames.hpp g_rotSpawnOnly): the queue's walk never fires it, a Toggle Orb that spawns it does when pressed.
+void rotSpawnOnlyFixtures() {
+    const auto row = [](int uid, int id, int target, int spawn) {
+        dp::TrigRow r{}; r.uid = uid; r.id = id; r.target = target; r.spawn = spawn; r.touch = 0; return r;
+    };
+    std::unordered_map<int, dp::TrigRow> rows{{200, row(200, 1268, 11, 0)}, {300, row(300, 1594, 10, 0)}};
+    const std::unordered_set<int> spawnType{100, 101};   // the two 2900s (objrects `spawn`)
+    rows[300].actgrp = 1;
+    const std::unordered_map<int, std::vector<int>> members{{10, {100}}, {11, {101}}};
+    std::vector<dp::TouchTrig> boxes(1);
+    boxes[0].uid = 300;
+    auto so = dp::rotSpawnOnly(spawnType, rows, members, boxes);
+    check(so.size() == 1 && so.count(100) && so[100] == std::vector<int>{0}, "rotspawnonly: left off the walk only where no Spawn targets it, with the orb's box");
+    rows[300].actgrp = 0;
+    so = dp::rotSpawnOnly(spawnType, rows, members, boxes);
+    check(so.size() == 1 && so[100].empty(), "rotspawnonly: an orb that switches its group off spawns nothing");
+    const auto keepTrig = dp::g_rotTrig; const auto keepQ = dp::g_rotQ; const bool keepOn = dp::g_rotQueue; const int keepChans = dp::g_rotQChans;
+    const auto keepBeg = dp::g_rotQBeg; const auto keepEnd = dp::g_rotQEnd; const auto keepMask = dp::g_rotQChanMask;
+    dp::RotTrig t{100.0, 0.0, 0}; t.uid = 100;
+    dp::g_rotTrig = {t};
+    dp::RotQEntry e; e.uid = 100; e.id = 2900; e.px = 100.0; e.swarm = 1; e.swch = 5; e.chanOnly = 1; e.rotIdx = 0; e.skip = 1; e.orbBoxes = {0};
+    dp::g_rotQ = {e}; dp::g_rotQChans = 0; dp::g_rotQBeg.fill(0); dp::g_rotQEnd.fill(0); dp::g_rotQChanMask.fill(0);
+    dp::buildRotQueue();
+    dp::g_rotQueue = true;
+    dp::State a{}; a.xAbs = 200.0f; a.y = 0.0f;
+    dp::applyRotation(a, 50.0, 150.0, 10);
+    check(a.rotChan == 0 && a.rotSpent == 0, "rotspawnonly: crossed without the orb pressed, it does not fire");
+    dp::State b{}; b.xAbs = 200.0f; b.y = 0.0f; b.trig = dp::touchBit(0);
+    dp::applyRotation(b, 50.0, 150.0, 10);
+    check(b.rotChan == 5 && b.rotSpent == 1, "rotspawnonly: with the orb's box fired, it switches the channel and is spent");
+    // a state seeded after the press (the channel since switched on to 7): the orb's slot is held spent, and the tick does not switch back
+    dp::State s{}; s.xAbs = 200.0f; s.y = 0.0f; s.trig = dp::touchBit(0); s.rotChan = 7;
+    check(dp::rotOrbSpent(s) == 1 && dp::rotOrbSpent(a) == 0, "rotspawnonly: a state holding the orb's box holds its slot spent");
+    s.rotSpent |= dp::rotOrbSpent(s);
+    dp::applyRotation(s, 50.0, 150.0, 10);
+    check(s.rotChan == 7, "rotspawnonly: spent at the anchor, it does not switch the channel again");
+    dp::g_rotTrig = keepTrig; dp::g_rotQ = keepQ; dp::g_rotQueue = keepOn; dp::g_rotQChans = keepChans;
+    dp::g_rotQBeg = keepBeg; dp::g_rotQEnd = keepEnd; dp::g_rotQChanMask = keepMask;
+}
+
+// --levelflags: the layer's byte for the spawn dedupe comes from the file the call names; the older line stands in where the newer one is absent, and a missing
+// or unreadable file leaves it unknown.
+void levelFlagsFixtures() {
+    const int wasP22 = dp::g_hsP22, was = dp::g_spawnBySource;
+    const auto read = [](const char* name, const char* body) {
+        dp::g_spawnBySource = -1;
+        dp::readLevelFlags(writeTmp(name, body).c_str());
+        return dp::g_spawnBySource;
+    };
+    check(read("dptest_flags_a.txt", "enable22Changes=1\nplayer1Enable22Changes=1\nspawnGroupBySource=0\n") == 0, "levelflags: spawnGroupBySource wins over enable22Changes");
+    check(read("dptest_flags_b.txt", "enable22Changes=0\nspawnGroupBySource=1\r\n") == 1, "levelflags: ...either way round, a trailing return ignored");
+    check(read("dptest_flags_c.txt", "enable22Changes=1\nplayer1Enable22Changes=0\n") == 1 && dp::g_hsP22 == 0, "levelflags: a file without the line reads enable22Changes");
+    check(read("dptest_flags_d.txt", "enable22Changes=-1\n") == -1, "levelflags: an unknown value stays unknown");
+    dp::g_spawnBySource = -1;
+    dp::readLevelFlags("dptest_flags_no_such_file.txt");
+    check(dp::g_spawnBySource == -1, "levelflags: no file, unknown");
+    dp::g_hsP22 = wasP22; dp::g_spawnBySource = was;
+}
+
+// --touchquiet: a touch box that moves a decoration an Area takes its centre from is not quiet -- and when the Area dump cannot say where the centres are (no file, or no `uid` / `center` column), nothing is.
+void touchQuietAreaFixtures() {
+    std::unordered_map<int, dp::TrigRow> rows;
+    dp::TrigRow box; box.uid = 1; box.id = 901; box.target = 10; rows[1] = box;     // the touch box: a Move on group 10
+    dp::TrigRow area; area.uid = 2; area.id = 3006; area.target = 20; rows[2] = area;   // an Area Move on group 20, centred (by the dump) on group 10
+    const std::unordered_map<int, std::vector<int>> groups{{10, {100}}, {20, {200}}};
+    const std::unordered_map<int, int> types{{100, 7}, {200, 0}};                  // group 10 a decoration, group 20 a solid
+    const auto quiet = [&](const std::string& areas) { return dp::TouchQuiet(rows, groups, types, areas).quiet(1); };
+    check(!quiet(writeTmp("dptest_quiet_areas.txt", "uid,center\n2,10\n")), "touchquiet: a box that moves an Area's centre object keeps its bit");
+    check(!quiet(writeTmp("dptest_quiet_nocentre.txt", "uid,centre\n2,10\n")), "touchquiet: ...and with an Area dump that has no center column");
+    check(!quiet(writeTmp("dptest_quiet_nouid.txt", "id,center\n2,10\n")), "touchquiet: ...or no uid column");
+    check(!quiet(writeTmp("dptest_quiet_empty.txt", "")), "touchquiet: ...or nothing in it");
+    check(!quiet(""), "touchquiet: ...or no Area dump at all");
+    check(quiet(writeTmp("dptest_quiet_elsewhere.txt", "uid,center\n2,30\n")), "touchquiet: the control: the Area centred elsewhere, the box is quiet");
+    rows.erase(2);
+    check(quiet(writeTmp("dptest_quiet_nocentre2.txt", "uid,centre\n")), "touchquiet: a level with no Area does not need the dump's columns");
+}
+
 // WHICH PICKUPS BECOME BOXES (--activators). Only one that switches its group ON, and only when
 // everything in the group is something to stand on, collect or press: custom levels have pickups
 // that bring hazards in or take coins away, and those are left out rather than guessed at.
@@ -462,6 +593,31 @@ void keyHoldsDelayedSwitch() {
 // --layerdigest v1 IS A PROJECTION OF THE STATE, NOT THE STATE (audit AUD-856). The dedupe key rounds the second body's y2 / vy2 to a bin, so two states that differ only in y2 inside
 // one bin have the same key and the same fingerprint -- a layer made of them has the same layer digest. A matching layer digest means "the projections agree", not "the states are
 // bit for bit the same". The fixture pins both: the pair that is NOT told apart (and says why), and the pairs that are.
+// --bandholdportal: two states that held portals at different y under the Static Camera have different exit bands, so they are different cells -- also when the y are a quarter px apart,
+// on the two sides of a 30 px floor, and when the held y is the anchor's own. Without a held portal the reference y is no part of the key.
+void bandHoldFixture() {
+    dp::State a{};
+    a.mode = 4; a.y = 1050.f; a.xAbs = 6600.f; a.bandFloor = 896.7f; a.bandCeil = 1203.3f; a.bandBranch = (uint8_t)(dp::kBandAnchorA | dp::kBandHeldPortal); a.bandRefY = 1049.875f;
+    dp::State b = a; b.bandRefY = 1050.125f;
+    dp::State none = a; none.bandBranch = dp::kBandAnchorA;   // no portal held
+    dp::State none2 = none; none2.bandRefY = b.bandRefY;
+    const long long t = 4100;
+    const dp::FlyBand ea = dp::heldExitBand(a.bandRefY, (int)a.mode), eb = dp::heldExitBand(b.bandRefY, (int)b.mode);
+    check(ea.floorY != eb.floorY && ea.ceilY != eb.ceilY, "bandholdportal: held y a quarter px apart can give different exit bands");
+    check(dp::keyOf(a, t) != dp::keyOf(b, t), "bandholdportal: ...and the two states are different cells");
+    check(dp::keyOf(a, t) != dp::keyOf(none, t), "bandholdportal: a held portal differs from none held, at the same reference y");
+    check(dp::keyOf(none, t) == dp::keyOf(none2, t), "bandholdportal: with none held, the reference y is no part of the key");
+}
+// The tick rate is the game's (tickrate.hpp): setTickRate moves the four values together, and what is computed from them follows; the default comes back.
+void tickRateFixture() {
+    check(dp::tickRateIsDefault() && dp::kTicksPerSecondI == 240 && dp::kTicksPerSecond == 240.0 && dp::kTicksPerSecondF == 240.0f && dp::kSubstepsPerFrame == 4.0, "tickrate: the default is 240 steps a second, 4 to a frame");
+    check(dp::gdev::kMaxStepPx() == 576.0 / 240.0, "tickrate: the farthest step is 576 px a second over the rate (240)");
+    dp::setTickRate(480);
+    check(!dp::tickRateIsDefault() && dp::kTicksPerSecondI == 480 && dp::kTicksPerSecond == 480.0 && dp::kTicksPerSecondF == 480.0f && dp::kSubstepsPerFrame == 8.0, "tickrate: setTickRate(480) moves the four values together");
+    check(dp::gdev::kMaxStepPx() == 576.0 / 480.0, "tickrate: ...and the farthest step follows");
+    dp::setTickRate(dp::kDefaultTicksPerSecond);
+    check(dp::tickRateIsDefault() && dp::kSubstepsPerFrame == 4.0 && dp::gdev::kMaxStepPx() == 576.0 / 240.0, "tickrate: and 240 comes back");
+}
 void layerDigestIsAProjection() {
     dp::State a{};
     a.dual = 1;
@@ -605,6 +761,49 @@ void orbProducerFixtures() {
     const Event ev = orbEvent(2000, 77, true);
     check(ev.kind == kEvOrb && ev.step == 2000 && ev.uid == 77 && ev.late && !orbEvent(2000, 77, false).late, "the orb Event: step, uid, late = the push path");
 }
+// A Random (1912) with the trigger LCG not run: one whose chance decides every draw is run, without a draw; any other stays out (TrigShadow::markRandom).
+void fixedRandomFixtures() {
+    using namespace dp::gdtrig;
+    auto build = [](double chance) {
+        TrigShadow z;
+        z.addObject(402, 6000, 100, 0, 0, {101});     // the pad
+        z.addObject(412, 10, 0, 0, 0, {});            // the start Toggle
+        z.addObject(415, 100, 0, 0, 0, {});           // the Random
+        z.addObject(413, 200, 0, 0, 0, {103});        // the Toggle of the true group
+        z.addObject(403, 6100, 100, 0, 0, {105});     // the second pad
+        z.addObject(416, 20, 0, 0, 0, {});            // the second start Toggle
+        z.addObject(417, 200, 0, 0, 0, {104});        // the Toggle of the false group
+        TrigDef off2; off2.uid = 416; off2.id = 1049; off2.target = 105; off2.togon = 0; off2.cx = 20; z.addTrigger(off2);
+        TrigDef on2; on2.uid = 417; on2.id = 1049; on2.target = 105; on2.togon = 1; on2.spawn = 1; on2.cx = 200; z.addTrigger(on2);
+        TrigDef off; off.uid = 412; off.id = 1049; off.target = 101; off.togon = 0; off.cx = 10; z.addTrigger(off);
+        TrigDef r; r.uid = 415; r.id = 1912; r.target = 103; r.center = 104; r.cx = 100; z.addTrigger(r);
+        TrigDef on; on.uid = 413; on.id = 1049; on.target = 101; on.togon = 1; on.spawn = 1; on.cx = 200; z.addTrigger(on);
+        z.markRandom(415, chance, true);
+        z.finish();
+        return z;
+    };
+    auto padOn = [](const TrigShadow& z) { return z.objs[z.byUid.find(402)->second].on(); };
+    auto pad2On = [](const TrigShadow& z) { return z.objs[z.byUid.find(403)->second].on(); };
+    {
+        TrigShadow z = build(100.0);
+        check(z.modelled(415) && z.modelled(413), "fixed random: a chance of 100 is run without the stream, and the Toggle its true group holds");
+        z.step(1, 50); check(!padOn(z), "fixed random: the start Toggle switched group 101 off");
+        z.step(2, 150); z.step(3, 250);
+        check(padOn(z) && !pad2On(z) && z.randDraws_ == 0, "fixed random: the true group alone is spawned and no number is drawn");
+    }
+    {
+        TrigShadow z = build(-1.0);
+        check(z.modelled(415) && z.modelled(417), "fixed random: a chance below 0 is run without the stream, and the Toggle its false group holds");
+        z.step(1, 50); check(!padOn(z) && !pad2On(z), "fixed random: the start Toggles switched groups 101 and 105 off");
+        z.step(2, 150); z.step(3, 250);
+        check(pad2On(z) && !padOn(z) && z.randDraws_ == 0, "fixed random: the false group alone is spawned and no number is drawn");
+    }
+    for (const double chance : {0.0, 50.0, 99.99}) {
+        TrigShadow z = build(chance);
+        check(!z.modelled(415) && !z.modelled(413), "fixed random: a chance a draw can decide either way is not run without the stream");
+    }
+}
+
 // An Event trigger (3604, GJBaseGameLayer::activateEventTrigger 0x33ada0 / gameEventTriggered 0x33ac80): crossed, it registers a listener; a game event raised with its key spawns its target group, whose spawn-triggered
 // Toggle switches a group on. The level is a custom level's chain at a small scale: Toggle 412 (group 101 off at the start), Event 414 (events 42, target 103), Toggle 413 in group 103 (spawn-triggered, activates 101), a pad 402 in 101.
 void eventTriggerFixtures() {
@@ -632,6 +831,24 @@ void eventTriggerFixtures() {
         z.step(6, 400); check(padOn(z) && z.eventsRaised == 1, "event: event 42 raised at step 6 spawned group 103, Toggle 413 switched 101 on");
         z.step(7, 450);
         z.step(8, 500); z.step(9, 550); check(z.eventsRaised == 2, "event: a second event of the list (39) raised later calls the listener again");
+    }
+    {   // --evpre: two firings of one ring before an anchor are two calls of the listener (the replay files each firing's events under its own step)
+        int ring[2], pad[2];
+        dp::gdev::eventsOfFiring(35, ring);
+        dp::gdev::eventsOfFiring(8, pad);
+        check(ring[0] == dp::gdev::kOrbActivated && ring[1] == dp::gdev::gdEventOfType(35), "evpre: a ring raises OrbActivated, then its type's event");
+        check(pad[0] == dp::gdev::gdEventOfType(8) && pad[1] == dp::gdev::kPadActivated, "evpre: a pad raises its type's event, then PadActivated");
+        TrigShadow z;
+        z.addObject(414, 100, 0, 0, 0, {});
+        TrigDef ev; ev.uid = 414; ev.id = 3604; ev.target = 103; ev.cx = 100; ev.evList = {ring[1]}; ev.evOk = true; z.addTrigger(ev);
+        z.setEventsFed();
+        for (const long long tick : {5LL, 8LL})
+            for (const int e : ring) z.addGameEvent(tick + 1, e);
+        z.finish();
+        z.step(1, 150); z.step(2, 160); z.step(3, 170); z.step(4, 180); z.step(5, 190);
+        check(z.eventsRaised == 0, "evpre: nothing before the first firing's step");
+        z.step(6, 200); check(z.eventsRaised == 1, "evpre: the firing at tick 5 calls the listener at step 6");
+        z.step(7, 210); z.step(8, 220); z.step(9, 230); check(z.eventsRaised == 2, "evpre: the same ring fired again at tick 8 calls it again");
     }
     {   // not fed: an Event trigger is not run (its groups are not vouched for), a raised event does nothing
         TrigShadow z = build(false, false);
@@ -698,10 +915,88 @@ void eventChainFixtures() {
         p3.xAbs = p4.xAbs = 150.0f;
         check(dp::keyOf(p3, 100) == dp::keyOf(p4, 100), "tapkey: past the Tap's past x the count is no part of the key");
         dp::gdev::g_tapPastX[0] = pastKeep;
+        // --tapedgekey: the newest edge's kind (State::tapDown) is another world at one count, and leaves the key with the count past the Tap's past x
+        dp::State d0{}, d1{}; d0.tapN[0] = d1.tapN[0] = 3; d1.tapDown = 1; d0.xAbs = d1.xAbs = 50.0f; dp::gdev::g_tapPastX[0] = 100.0;
+        check(dp::keyOf(d0, 100) != dp::keyOf(d1, 100) && dp::evSig(d0) != dp::evSig(d1), "tapkey: the same count whose newest edge differs in kind (State::tapDown) is another world and group");
+        d0.xAbs = d1.xAbs = 150.0f;
+        check(dp::keyOf(d0, 100) == dp::keyOf(d1, 100), "tapkey: past the Tap's past x State::tapDown is no part of the key");
+        dp::gdev::g_tapPastX[0] = pastKeep;
     }
 }
 // The world's tog (restructure draft section 7.7): the per-tick update of State::tog / xgate against trigtouch.hpp's TapDecider, and the table builder
 // --trigsupply-group: a group that a camera-reading trigger acts on is not supplied (AUD-871). groupReadsCamera is what ensure() asks per supplied group.
+// The three defects --evcanoncheck counts, each as a short control: the two lineages differ, and the key or the parent tells them apart only with the switch.
+void evControlFixtures() {
+    using namespace dp::gdtrig;
+    {   // --tapedgekey: one count, opposite newest edges, two worlds
+        auto world = [](bool pressFirst) {
+            TrigShadow z; z.addObject(1, 100, 100, 0, 0, {300});
+            z.addGroupToggleEvent(2, 300, !pressFirst, 99); z.addGroupToggleEvent(3, 300, pressFirst, 99);   // (a Tap that switches off on a press: the release switches on)
+            z.finish(); for (int s = 1; s <= 5; ++s) z.step(s, 10.0, 0.0);
+            return z.groupBit.count(300) ? z.groupBit.at(300) : true;
+        };
+        check(world(true) != world(false), "control tap: press then release and release then press leave a toggled group in other states");
+        const bool keep = dp::gdev::g_tapEdgeKey;
+        for (const bool on : {false, true}) {
+            dp::gdev::g_tapEdgeKey = on;
+            dp::State a{}, b{}; a.tapN[0] = b.tapN[0] = 2;
+            dp::gdev::tapEdgeNote(a.tapDown, 0, 1); dp::gdev::tapEdgeNote(a.tapDown, 0, 2);
+            dp::gdev::tapEdgeNote(b.tapDown, 0, 2); dp::gdev::tapEdgeNote(b.tapDown, 0, 1);
+            check((dp::keyOf(a, 100) != dp::keyOf(b, 100)) == on, on ? "control tap: with --tapedgekey the two have other keys" : "control tap: without it the two share a key (the defect)");
+        }
+        dp::gdev::g_tapEdgeKey = keep;
+    }
+    {   // --evcanon: the look key's line was told a chain that is not on the group's
+        dp::gdev::evChainReset();
+        const uint64_t own = dp::gdev::evChainAdd(0, 100, {1}), other = dp::gdev::evChainAdd(0, 101, {1}), child = dp::gdev::evChainAdd(own, 140, {2});
+        auto tl = std::make_unique<dp::TrigLive>();
+        tl->prev[1000].evtold = other; tl->prev[2000].evtold = own;
+        dp::TrigLive::GroupIn in; in.hasWorld = true; in.world = 2000; in.evg = child;
+        std::vector<dp::gdev::EvNode> c1, c2;
+        check(!dp::TrigLive::evChain(child, other, c1) && dp::TrigLive::evChain(child, own, c2) && c2.size() == 1, "control chain: only the own line's told digest is on the group's chain");
+        const bool keep = dp::gdev::g_evCanon, keepOrd = dp::gdev::g_evOrderKey;
+        dp::gdev::g_evOrderKey = false;   // (--evorderkey, on by default, picks the line as --evcanon does)
+        dp::gdev::g_evCanon = false; check(tl->namedParent(1000, in)->first == 1000, "control chain: without --evcanon the other lineage's line is the parent (the defect)");
+        dp::gdev::g_evCanon = true; check(tl->namedParent(1000, in)->first == 2000, "control chain: with --evcanon the first member's own line is");
+        dp::gdev::g_evCanon = keep; dp::gdev::g_evOrderKey = keepOrd; dp::gdev::evChainReset();
+    }
+    {   // --lockxkey: a Move locked to the player's x places its group by the x the timeline was fed
+        auto build = []() {
+            TrigShadow z; z.addObject(1, 1000, 100, 0, 0, {400});
+            TrigDef m; m.uid = 2; m.id = 901; m.cx = 5; m.target = 400; m.dur = 100; m.lockPlayer = true; m.lockPX = true; z.addTrigger(m);
+            z.finish(); return z;
+        };
+        TrigShadow a = build(), b = build();
+        const double xa[] = {0, 10, 20, 30, 40}, xb[] = {0, 15, 30, 45, 60};
+        for (int s = 0; s < 4; ++s) { a.step(s + 1, xa[s], 0.0); b.step(s + 1, xb[s], 0.0); }
+        TrigShadow borrowed(a);
+        borrowed.step(5, xb[4], 0.0); b.step(5, xb[4], 0.0);
+        check(borrowed.objs[borrowed.byUid.at(1)].x != b.objs[b.byUid.at(1)].x, "control lock: a line of another x history, fed the same x, places the locked group elsewhere");
+        const double inf = std::numeric_limits<double>::infinity();
+        check(dp::lockXSig(20.f, 10.f, inf) == 0 && dp::lockXSig(30.f, 15.f, inf) == 0, "control lock: without --lockxkey the signature does not read x (the defect)");
+        check(dp::lockXSig(20.f, 10.f, 5.0) != dp::lockXSig(30.f, 15.f, 5.0) && dp::lockXSig(30.f, 10.f, 5.0) != dp::lockXSig(30.f, 15.f, 5.0) && dp::lockXSig(1.f, 1.f, 5000.0) == 0, "control lock: with it another x, or another x before the step, is another group; far ahead of the Move none is split");
+        auto tl = std::make_unique<dp::TrigLive>();
+        tl->prev[1000].x = 1; tl->prev[2000].x = 2;
+        dp::TrigLive::GroupIn in; in.hasWorld = true; in.world = 2000;
+        check(tl->namedParent(1000, in)->first == 1000, "control lock: a group that is not split takes the look key's line");
+        in.own = true; check(tl->namedParent(1000, in)->first == 2000, "control lock: a split group continues its own line");
+    }
+}
+// --crosspendkey: two lineages that crossed an instant Move's x on neighbouring steps count it the same one step later, while one world holds the Move and the other not yet
+void crossPendFixtures() {
+    using namespace dp::gdtrig;
+    auto build = []() { TrigShadow z; z.addObject(1, 4900, 336, 0, 0, {235}); TrigDef m; m.uid = 2; m.id = 901; m.cx = 100; m.target = 235; m.dur = 0; m.oy = -30; z.addTrigger(m); z.finish(); return z; };
+    TrigShadow a = build(), b = build();
+    const double xa[] = {89, 99, 101, 111, 121}, xb[] = {91, 101, 111, 121, 131};
+    double ya[5], yb[5];
+    for (int s = 0; s < 5; ++s) { a.step(s + 1, xa[s], 0.0); b.step(s + 1, xb[s], 0.0); ya[s] = a.objs[a.byUid.at(1)].y; yb[s] = b.objs[b.byUid.at(1)].y; }
+    int differ = 0; for (int s = 0; s < 5; ++s) if (ya[s] != yb[s]) ++differ;
+    check(differ >= 1 && ya[4] == yb[4] && yb[4] != 336, "control crosspend: lineages that cross on neighbouring steps differ for a step or more, then agree");
+    check(dp::crossPendSig(7, 7) == 0 && dp::crossPendSig(6, 7) != 0 && dp::crossPendSig(6, 7) != dp::crossPendSig(5, 7), "control crosspend: only a state whose count went up on its last step keys apart");
+    dp::State s{}; s.xAbs = 101.f; s.dx = 2.f; s.prevWX = -1e30f;
+    check(dp::crossPendBefore(s) == 99.0, "control crosspend: the x before the step is xAbs less dx where no previous x was written");
+    s.prevWX = 98.5f; check(dp::crossPendBefore(s) == 98.5, "control crosspend: and State::prevWX where it was");
+}
 void supplyCameraFixtures() {
     using namespace dp::gdtrig;
     auto build = [](bool screenArea, bool lockCam, bool plainArea) {
@@ -743,6 +1038,7 @@ void supplyCameraFixtures() {
             // T80 (05be757e): a screen Area Move along x (dirType 1, AreaDef's default) reads the camera's x alone: a soft reader; along y or radial it reads the camera's bottom / height, which the camera model has not: hard
             check(build(true, false, false).groupCameraReader(636) == 2 && build(false, false, false).groupCameraReader(636) == 0 && cx.groupCameraReader(1708) == 0, "supply: a screen Area along x is a soft camera reader; no camera trigger, and a group out of reach, read nothing");
             for (int dt : {0, 2}) { TrigShadow sa = build(false, false, false); AreaDef a; a.uid = 905; a.target = 240; a.special = -3; a.dirType = dt; sa.addArea(a); check(sa.groupCameraReader(636) == 1, "supply: a screen Area along y (or radial) is a hard camera reader"); }
+            check(dp::waitingActivator(3614) && dp::waitingActivator(3615) && dp::waitingActivator(3609) && dp::waitingActivator(2068) && !dp::waitingActivator(1268) && !dp::waitingActivator(1049) && !dp::waitingActivator(901), "noactchain: the walk leaves a Timer, a Time Event, an Instant Collision and an Advanced Random, and no Spawn, Toggle or Move");
             check(dp::TrigLive::supplyBoundary(cx, 636, false, false, &bv) == 1, "supply: a camera-X group is dropped by default");
             check(dp::TrigLive::supplyBoundary(cx, 636, false, true, &bv) == 4, "supply: with --trigsupplycam a camera-X group is supplied (outcome 4)");
             check(dp::TrigLive::supplyBoundary(cxy, 636, false, false, &bv) == 1 && dp::TrigLive::supplyBoundary(cxy, 636, false, true, &bv) == 4, "supply: a camera-Y group is dropped by default and supplied with --trigsupplycam (outcome 4)");
@@ -878,7 +1174,7 @@ void stateSerialFixtures() {
 #undef X
     auto rec = [](const State& s) { std::vector<uint8_t> o; serializeState(s, o); return o; };
     const std::vector<uint8_t> r0 = rec(base);
-    check(fo.size() == fields().size() && fo.size() == 182, "serializer: the field table has 182 rows (State's members)");
+    check(fo.size() == fields().size() && fo.size() == 186, "serializer: the field table has 186 rows (State's members)");
     // 1. every byte-valued and float member: flip one bit of its first byte, the record must differ
     int missed = 0; std::string missedNames;
     for (const FO& f : fo) {
@@ -890,7 +1186,7 @@ void stateSerialFixtures() {
     check(missed == 0, ("serializer: a one-bit change in any plain member is seen (missed: " + missedNames + ")").c_str());
     { State s = base; s.parent += 7; check(rec(s) == r0, "serializer: State::parent (an arena index) is not in the record"); }
     { State s = base; s.evgate = 0x1234; check(rec(s) == r0, "serializer: State::evgate is not in the record yet (a level with no Event trigger serializes as before)"); }
-    { State s = base; s.evKey = 0x1234; s.tapN[2] = 7; s.tapAge[1] = 9; s.tapWin = 0xf0; check(rec(s) == r0, "serializer: State::evKey / tapN / tapAge / tapWin are not in the record yet (a level with no Tap chain serializes as before)"); }
+    { State s = base; s.evKey = 0x1234; s.tapN[2] = 7; s.tapAge[1] = 9; s.tapWin = 0xf0; s.tapDown = 5; check(rec(s) == r0, "serializer: State::evKey / tapN / tapAge / tapWin / tapDown are not in the record yet (a level with no Tap chain serializes as before)"); }
     // 2. pointers: the uid is written, not the address
     {
         Obj oa; oa.uid = 11; Obj ob; ob.uid = 12; Obj oc; oc.uid = 11;
@@ -1158,7 +1454,7 @@ void togStateFixtures() {
     // Toggle Orbs by the push path: the box of the parent row against the orb's rect, only on a press edge; a hit sets the orb's group (actgrp)
     {
         TogTable O; O.groups = {70, 827}; O.initialOn = {1, 1};
-        TogOrb a; a.uid = 2399; a.idx = 0; a.target = 70; a.on = true; a.r.cx = 4110; a.r.cy = 390; a.r.w = 36; a.r.h = 36;   // c133224341's first orb
+        TogOrb a; a.uid = 2399; a.idx = 0; a.target = 70; a.on = true; a.r.cx = 4110; a.r.cy = 390; a.r.w = 36; a.r.h = 36;   // c<custom>'s first orb
         TogOrb b; b.uid = 43426; b.idx = 1; b.target = 827; b.on = false; b.r.cx = 38025; b.r.cy = 585; b.r.w = 36; b.r.h = 36;
         O.orbs = {a, b};
         std::vector<int> hits;
@@ -1752,6 +2048,28 @@ void rotBoostDontSlide() {
     dp::g_rotBoost = savedFlag;
 }
 
+// The reversed walk of the Teleport triggers (shadow_step.hpp tpWalkReversed): the channel's byte with the rotation queue; without it, the body's heading only on a level that can reverse a channel.
+void tpWalkReversedFixtures() {
+    const auto savedTrig = dp::g_rotTrig;
+    const auto savedQ = dp::g_rotQ;
+    const bool savedQueue = dp::g_rotQueue;
+    dp::g_rotTrig.clear();
+    dp::g_rotQ.assign(1, dp::RotQEntry{});
+    dp::g_rotQueue = true;
+    check(dp::tpWalkReversed(1u << 2, 2) && !dp::tpWalkReversed(1u << 2, 0), "tp walk: with the queue, only a reversed channel is walked backwards");
+    dp::g_rotQueue = false;
+    check(!dp::tpWalkReversed(0, 0), "tp walk: no queue and no Rotate Gameplay: never backwards");
+    dp::RotTrig rt{100.0, 0.0, 3};
+    rt.gndDir = 1;
+    dp::g_rotTrig.push_back(rt);
+    check(!dp::tpWalkReversed(0, 0), "tp walk: no queue, no trigger that can reverse a channel: never backwards");
+    dp::g_rotTrig[0].gndDir = 3;
+    check(dp::tpWalkReversed(0, 0), "tp walk: no queue, a trigger that can reverse a channel: the body's heading decides");
+    dp::g_rotTrig = savedTrig;
+    dp::g_rotQ = savedQ;
+    dp::g_rotQueue = savedQueue;
+}
+
 
 // --moverextend's data form needs the Move's start: a run of constant-velocity rows that goes back to
 // the object's OWN first row has nothing before it that dates the Move. Object A stands still at t=0 (a row), then
@@ -2191,12 +2509,576 @@ void cowPagesFixtures() {
     R.setPersistForTest(3, false);
     check(R.contentHash() == hP, "content hash: taken out of the set, it is the parent's again");
 }
+// The button phase's touch calls (TrigShadow::fireTouch, State::trigBtn). One tick of the game's update runs updateSpawnTriggers, then the button phase (a Toggle Orb's push), then the collision pass;
+// a step of the timeline is one update's collision pass and the next one's updateSpawnTriggers. So what a call of the pass queues is counted for the first time in its own step, and what a call of
+// the button phase queues one step later. The fixture: a Toggle Orb whose group holds an ordered Spawn of two spawn-triggered Toggles 7.5 units apart (7.5 / 311.58 s = 5.78 steps of 1/240 s): the first is
+// spawned at once, the second after 6 counts of dt. [M] a custom level's record: the push in the update numbered 7120, the Toggle 6 counts behind it in the update 7126.
+void buttonPhaseSpawnFixture() {
+    using dp::gdtrig::TrigDef;
+    using dp::gdtrig::TrigShadow;
+    const auto secondAt = [](bool button, long long& firstAt) -> long long {
+        TrigShadow S;
+        S.addObject(1, 900.0, 0.0, 0.0, 0, {9});
+        S.addObject(7, 950.0, 0.0, 0.0, 0, {8});
+        S.addObject(2, 1000.0, 0.0, 0.0, 0, {5});
+        S.addObject(3, 1007.5, 0.0, 0.0, 0, {5});
+        S.addObject(4, 2000.0, 0.0, 0.0, 0, {6});
+        TrigDef orb; orb.uid = 1; orb.id = 1594; orb.target = 8; orb.touch = 1; orb.togon = 1; orb.cx = 900.0;   // the Toggle Orb: switches group 8 on and spawns it
+        TrigDef sp; sp.uid = 7; sp.id = 1268; sp.target = 5; sp.spawn = 1; sp.sordd = true; sp.cx = 950.0;       // ...the ordered Spawn in it
+        S.addTrigger(orb);
+        TrigDef a; a.uid = 2; a.id = 1049; a.target = 6; a.spawn = 1; a.togon = 0; a.cx = 1000.0;
+        TrigDef b; b.uid = 3; b.id = 1049; b.target = 6; b.spawn = 1; b.togon = 1; b.cx = 1007.5;
+        S.addTrigger(sp); S.addTrigger(a); S.addTrigger(b);
+        S.addTouchEvent(10, 1, button);
+        S.finish();
+        for (long long t = 1; t <= 24; ++t) S.step(t, 0.0);
+        long long second = -1; firstAt = -1;
+        for (const auto& f : S.spawnFires) { if (f.second == 2 && firstAt < 0) firstAt = f.first; if (f.second == 3 && second < 0) second = f.first; }
+        return second;
+    };
+    long long f0 = -1, f1 = -1;
+    const long long pass = secondAt(false, f0), button = secondAt(true, f1);
+    check(f0 == 10 && f1 == 10, "button phase: an ordered Spawn's first trigger is spawned in the step of the call, whichever phase made it");
+    check(pass == 15, "button phase: a call of the collision pass: the second trigger, 5.78 steps behind, takes its sixth count in step 15");
+    check(button == 16, "button phase: a call of the button phase: the step's counts ran before it, so the sixth is step 16's");
+}
+// A Toggle Orb's fire outside the touch-box window (game_event.hpp kOrbTok): the tokens of the chain are told apart by their ranges, the token keeps the orb's index and its two bits, and the call the
+// token stands for (TrigShadow::fireTouchLate, what TrigLive::feedEvents makes of it) switches the orb's group as a box's latch call does -- off for an "activate group" column of 0.
+void orbTokenFixture() {
+    using namespace dp::gdev;
+    using dp::gdtrig::TrigDef;
+    using dp::gdtrig::TrigShadow;
+    const int tok = kOrbTok + 4 * 37 + 1 + 2;
+    check(isOrbTok(tok) && !isCollTok(tok) && !isTapTok(tok), "orb token: an orb's token is neither a contact's nor a Tap's");
+    check(isCollTok(kCollTok + 5) && !isOrbTok(kCollTok + 5) && isTapTok(kTapTok + 9) && !isCollTok(kTapTok + 9) && !isOrbTok(kOrbActivated), "orb token: the contacts', the Taps' and the game events' tokens are not an orb's");
+    check(((tok - kOrbTok) >> 2) == 37 && ((tok - kOrbTok) & 1) == 1 && ((tok - kOrbTok) & 2) == 2, "orb token: the index, the button-phase bit and the step-before bit come back");
+    TrigShadow S;
+    S.addObject(1, 900.0, 0.0, 0.0, 0, {9});
+    S.addObject(4, 2000.0, 0.0, 0.0, 0, {6});
+    TrigDef orb; orb.uid = 1; orb.id = 1594; orb.target = 6; orb.touch = 1; orb.togon = 0; orb.cx = 900.0;
+    S.addTrigger(orb);
+    S.setTouchEvents({});
+    S.finish();
+    for (long long t = 1; t <= 5; ++t) S.step(t, 0.0);
+    const bool onBefore = S.objs[1].on();
+    S.fireTouchLate(1, true);
+    check(onBefore && !S.objs[1].on(), "orb token: the call made for it switches the orb's group off");
+}
+// The game events a pass makes beyond the rings' and the pads' own (game_event.hpp): a mode portal taken fresh raises its type's event (the spider portal's is 32), and a dash ring fired by a player
+// that is not dashing raises DashStart (23) after OrbActivated and the ring's own.
+void portalDashEventFixture() {
+    using namespace dp::gdev;
+    std::vector<EvTok> out;
+    eventsOfFired({{1000 + 0x21, 7}, {0x21, 8}, {1000 + 5, 9}, {1000 + 3, 10}, {1000 + 8, 11}}, out);
+    check(out.size() == 4 && out[0].ev == 32 && out[0].uid == 7 && out[1].ev == 27 && out[1].uid == 9 && out[2].ev == 45 && out[3].ev == kPadActivated && out[3].uid == 11,
+          "events: a fresh spider portal raises 32 and a fresh ship portal 27; a portal not fresh and a gravity portal raise none here; a pad raises its two");
+    out.clear();
+    bool dashing = false;
+    eventsOfRing(20, 0x25, dashing, out);
+    eventsOfRing(21, 0x25, dashing, out);
+    check(out.size() == 5 && out[0].ev == kOrbActivated && out[1].ev == 41 && out[2].ev == kDashStart && out[2].uid == 20 && out[3].ev == kOrbActivated && out[4].ev == 41 && dashing,
+          "events: a dash ring fired while not dashing raises 8, 41 and DashStart; the next one of the pass raises no DashStart");
+    out.clear();
+    bool d2 = true, d3 = false;
+    eventsOfRing(22, 0x26, d2, out);
+    eventsOfRing(23, 0xb, d3, out);
+    check(out.size() == 4 && out[1].ev == 42 && out[3].ev == 34 && !d3, "events: a dash ring fired while dashing raises no DashStart, nor does a ring that is not a dash ring");
+}
+// --followtouchbox: a touch box of a Follow Player Y group stands at F + (y0 - y0ref) * (1 - k)^n for a state whose slot holds the trigger (n = the moves by the tick, at most dur + 1), and is
+// left where it was when the slot is another trigger's, the value unknown, or the trigger not yet crossed.
+void followTouchBoxFixture() {
+    using namespace dp;
+    const std::vector<FollowY> saved = g_followYs;
+    g_followYs.clear();
+    FollowY f; f.cx = 100.0; f.uid = 7; f.group = 3; f.k = 0.25; f.offset = 0.0; f.maxStep = 0.0; f.durTicks = 120.0; f.endX = 400.0; f.slot = 0; f.y0ref = 50.0; f.refUid = 9; f.tAct = 10;
+    g_followYs.push_back(f);
+    TouchTrig T; T.followYCmd = 0; T.followYy0 = 80.0;
+    const float F[kFollowYSlots] = {60.f, 0.f};
+    double by = -1.0;
+    check(followYBoxPlace(T, F, 1, 150.0, 10, by) && std::fabs(by - 90.0) < 1e-9, "followtouchbox: on the crossing tick the box is its own distance from the reference");
+    check(followYBoxPlace(T, F, 1, 150.0, 12, by) && std::fabs(by - (60.0 + 30.0 * 0.5625)) < 1e-9, "followtouchbox: two moves later the distance is (1 - k)^2 of it");
+    double a = 0.0, b = 0.0;
+    check(followYBoxPlace(T, F, 1, 150.0, 131, a) && followYBoxPlace(T, F, 1, 150.0, 900, b) && a == b, "followtouchbox: nothing closes after the command's last move");
+    by = -1.0;
+    check(!followYBoxPlace(T, F, 1, 50.0, 12, by) && !followYBoxPlace(T, F, 0, 150.0, 12, by) && !followYBoxPlace(T, F, 1, 150.0, 9, by) && by == -1.0, "followtouchbox: not placed before the crossing or without the state's value");
+    TouchTrig U;
+    check(!followYBoxPlace(U, F, 1, 150.0, 12, by) && by == -1.0, "followtouchbox: a box of no follow group is left alone");
+    g_followYs = saved;
+}// --followkey: the key takes the follow value only of a slot whose trigger moves touch boxes, only until the player is past them, and only with the switch.
+void followKeyFixture() {
+    using namespace dp;
+    const std::vector<FollowY> saved = g_followYs; const bool savedKey = g_followKey; const bool savedBack = gdev::g_levelMayGoBack;
+    g_followYs.clear();
+    FollowY f; f.cx = 100.0; f.uid = 7; f.group = 3; f.k = 0.25; f.durTicks = 120.0; f.endX = 400.0; f.slot = 0; f.y0ref = 50.0; f.refUid = 9; f.tAct = 10;
+    f.boxYh.push_back({50.0, 15.0}); f.boxPastX = 300.0;
+    g_followYs.push_back(f);
+    gdev::g_levelMayGoBack = false;
+    State a; a.xAbs = 150.f; a.y = 100.f; a.followOk = 1; a.followF[0] = 100.f;
+    State b = a; b.followF[0] = 160.f;
+    g_followKey = false;
+    check(modelKeyOf(a, 20) == modelKeyOf(b, 20), "followkey: without the switch the follow value is no part of the key");
+    g_followKey = true;
+    State c = a; c.followF[0] = 100.01f;
+    check(modelKeyOf(a, 20) != modelKeyOf(b, 20) && modelKeyOf(a, 20) == modelKeyOf(c, 20), "followkey: values in other bins are other cells, values in one bin are one");
+    State pa = a, pb = b; pa.xAbs = pb.xAbs = 350.f;
+    check(modelKeyOf(pa, 20) == modelKeyOf(pb, 20), "followkey: past the boxes the value is dropped");
+    State na = a, nb = b; na.followOk = nb.followOk = 0;
+    check(modelKeyOf(na, 20) == modelKeyOf(nb, 20), "followkey: an unknown value is no part of the key");
+    g_followYs[0].boxYh.clear();
+
+    check(modelKeyOf(a, 20) == modelKeyOf(b, 20), "followkey: a trigger with no touch box adds nothing");
+    g_followYs = saved; g_followKey = savedKey; gdev::g_levelMayGoBack = savedBack;
+}// --gravlate: a layer's list of Gravity fires takes the entries of its own step, and with the flag the touch calls' late entries of the step before (as -(uid) - 1) instead of dropping them.
+void gravLateFixture() {
+    using namespace dp;
+    struct Ev { long long step; int uid; };
+    struct Fake { std::vector<gdtrig::TrigShadow::GravChange> gravChanges; std::vector<Ev> events; } m;
+    m.events = {{9, 31}, {10, 32}, {10, 33}};
+    m.gravChanges.push_back({8, 1, 1.0, 4, false});
+    m.gravChanges.push_back({9, 1, 1.0, 5, false});
+    m.gravChanges.push_back({9, 1, 0.22, 6, true});
+    Fake m9 = m;   // (the list is asked at the newest step: the timeline as it stood after step 9)
+    m.gravChanges.push_back({10, 1, 1.0, 7, false});
+    const bool saved = g_gravLate;
+    std::vector<int> a, b, c, d;
+    g_gravLate = false;
+    decltype(g_trigLive)::gravFiresOf(m, 10, a);
+    decltype(g_trigLive)::gravFiresOf(m9, 9, b);
+    g_gravLate = true;
+    decltype(g_trigLive)::gravFiresOf(m, 10, c);
+    decltype(g_trigLive)::gravFiresOf(m9, 9, d);
+    // the list a layer keeps (stepFiresOf: what the step and its check both call), in firing order
+    std::vector<int> tpOn, gOn, tpOff, gOff, tp9, g9;
+    decltype(g_trigLive)::stepFiresOf(m, 10, tpOn, gOn);
+    decltype(g_trigLive)::stepFiresOf(m9, 9, tp9, g9);
+    g_gravLate = false;
+    decltype(g_trigLive)::stepFiresOf(m, 10, tpOff, gOff);
+    g_gravLate = saved;
+    check(tpOn == std::vector<int>({32, 33}) && tpOff == tpOn && gOff == std::vector<int>{7}, "gravlate: a layer keeps its step's Teleport fires in firing order, and without the flag its step's Gravity fires only");
+    check(gOn == std::vector<int>({-7, 7}) && g9 == std::vector<int>{5}, "gravlate: the list a layer keeps carries the late fire of the step before (the site the step takes its list from)");
+    check(a == std::vector<int>{7} && b == std::vector<int>({6, 5}), "gravlate: without the flag a layer lists its own step's fires, a touch call's among them");
+    check(c == std::vector<int>({7, -7}) && d == std::vector<int>{5}, "gravlate: with it a touch call's fire is listed a layer later, marked, and not in its own step's list");
+}
+// --chandirplain (trigshadow.hpp): a channel's crossing list takes its direction from the first PLAIN Rotate Gameplay trigger that switches to it, and reads it off the object's own orientation
+// (rgSortDir), not the ground-direction key (rgDir). calib_chandir: a touch one turned 180 degrees leaves the channel ascending, a plain one turned 180 degrees makes it descending, a plain one with the
+// key alone leaves it ascending.
+void chanDirPlainFixture() {
+    using dp::gdtrig::TrigDef;
+    using dp::gdtrig::TrigShadow;
+    const auto first = [](bool flag, int namerTouch, int namerSpawn, int gnd, int sortDir) {
+        const bool saved = dp::gdtrig::g_chanDirPlain;
+        dp::gdtrig::g_chanDirPlain = flag;
+        TrigShadow S;
+        S.setChannelModel(true);
+        S.addObject(50, 500.0, 0.0, 0.0, 0, {7});
+        { TrigDef n; n.uid = 10; n.id = 2900; n.cx = 3000.0; n.touch = namerTouch; n.spawn = namerSpawn; n.rgSwarm = 1; n.rgSwch = 2; n.rgDir = gnd; n.rgSortDir = sortDir; S.addObject(10, 3000.0, 0.0, 0.0, 0, {}); S.addTrigger(n); }
+        { TrigDef w; w.uid = 11; w.id = 2900; w.cx = -15.0; w.spawn = 1; w.rgSwarm = 1; w.rgSwch = 2; w.rgDir = 4; w.rgSortDir = 4; S.addObject(11, -15.0, 0.0, 0.0, 0, {}); S.addTrigger(w); }
+        for (int k = 0; k < 2; ++k) { TrigDef t; t.uid = 21 + k; t.id = 1049; t.cx = 100.0 + 100.0 * k; t.chan = 2; t.target = 7; t.togon = k; S.addObject(21 + k, t.cx, 0.0, 0.0, 0, {}); S.addTrigger(t); }
+        S.finish();
+        const std::vector<size_t>* q = S.chanQueue(2);
+        const int uid = (q && !q->empty()) ? S.triggers()[q->front()].uid : -1;
+        dp::gdtrig::g_chanDirPlain = saved;
+        return uid;
+    };
+    check(first(false, 1, 0, 3, 3) == 22, "chandirplain control: without the flag a touch 2900 names the channel's direction (the far trigger first)");
+    check(first(true, 1, 0, 3, 3) == 21, "chandirplain: a touch 2900 names no direction: the channel runs ascending");
+    check(first(true, 0, 1, 3, 3) == 21, "chandirplain: a spawn-triggered 2900 names no direction either");
+    check(first(true, 0, 0, 3, 3) == 22, "chandirplain: a plain 2900 turned 180 degrees makes the channel descending");
+    check(first(true, 0, 0, 3, 4) == 21, "chandirplain: a plain 2900 with the ground-direction key alone, not turned, leaves it ascending");
+    check(first(false, 0, 0, 3, 4) == 22, "chandirplain control: without the flag the ground-direction key is what is read");
+}
+
+// --tprespawn / --tpresetskip (trigshadow.hpp). calib_tprefire: of a Teleport and a Toggle without multi-trigger in one group spawned twice, the Teleport runs both times and the Toggle once.
+// calib_chanhead: a Teleport fired on the first step (the game's tick 0, inside the reset) is in the fire log and moves nobody -- the timeline hands the state no event for it.
+void tpRespawnResetFixture() {
+    using dp::gdtrig::TrigDef;
+    using dp::gdtrig::TrigShadow;
+    const auto run = [](bool respawn, bool resetSkip, int& tpSpawned, int& togSpawned, int& evFirst, int& evLater) {
+        const bool s1 = dp::gdtrig::g_tpRespawn, s2 = dp::gdtrig::g_tpResetSkip;
+        dp::gdtrig::g_tpRespawn = respawn; dp::gdtrig::g_tpResetSkip = resetSkip;
+        TrigShadow S;
+        S.addObject(60, 5000.0, 0.0, 0.0, 0, {6});
+        for (int k = 0; k < 2; ++k) { TrigDef sp; sp.uid = 40 + k; sp.id = 1268; sp.cx = 100.0 + 100.0 * k; sp.target = 5; S.addObject(sp.uid, sp.cx, 0.0, 0.0, 0, {}); S.addTrigger(sp); }
+        { TrigDef tp; tp.uid = 30; tp.id = 3022; tp.cx = -195.0; tp.spawn = 1; tp.multi = false; tp.target = 8; S.addObject(30, -195.0, 0.0, 0.0, 0, {5}); S.addTrigger(tp); }
+        { TrigDef tg; tg.uid = 31; tg.id = 1049; tg.cx = -195.0; tg.spawn = 1; tg.multi = false; tg.target = 6; tg.togon = 0; S.addObject(31, -195.0, 0.0, 0.0, 0, {5}); S.addTrigger(tg); }
+        { TrigDef t0; t0.uid = 32; t0.id = 3022; t0.cx = -45.0; t0.target = 8; S.addObject(32, -45.0, 0.0, 0.0, 0, {}); S.addTrigger(t0); }   // crossed on the first step
+        S.finish();
+        for (long long t = 1; t <= 260; ++t) S.step(t, (double)t);
+        tpSpawned = togSpawned = evFirst = evLater = 0;
+        for (const auto& f : S.spawnFires) { if (f.second == 30) ++tpSpawned; if (f.second == 31) ++togSpawned; }
+        for (const auto& e : S.events) { if (e.uid == 32) ++evFirst; if (e.uid == 30) ++evLater; }
+        dp::gdtrig::g_tpRespawn = s1; dp::gdtrig::g_tpResetSkip = s2;
+    };
+    int a, b, c, d;
+    run(false, false, a, b, c, d);
+    check(a == 1 && b == 1 && c == 1 && d == 1, "tprespawn / tpresetskip control: without the flags a spawned Teleport runs once and the first step's Teleport is an event");
+    run(true, false, a, b, c, d);
+    check(a == 2 && b == 1 && d == 2, "tprespawn: a Teleport without multi-trigger runs every time it is spawned, a Toggle beside it once");
+    run(false, true, a, b, c, d);
+    check(c == 0 && d == 1, "tpresetskip: the first step's Teleport gives the state no event; a later one does");
+}
+
+// --timelinealone (triggers.hpp): TrigLive::supplyOn() is what lets a layer's timelines be stepped. With the flag a level whose timeline only fires at the player (game_event.hpp g_timelineForPlayer,
+// set where cli.hpp finds such a trigger) has it on though the shadow supplies no object; neither the flag alone nor the mark alone does it.
+void timelineAloneFixture() {
+    using namespace dp;
+    const bool sFlag = g_timelineAlone, sMark = gdev::g_timelineForPlayer;
+    TrigLive live;
+    live.on = true; live.built = true; live.supplyAll = true;
+    const auto on = [&](bool flag, bool mark) { g_timelineAlone = flag; gdev::g_timelineForPlayer = mark; return live.supplyOn(); };
+    const bool none = on(false, false), flagOnly = on(true, false), markOnly = on(false, true), both = on(true, true);
+    live.on = false;
+    const bool off = on(true, true);
+    g_timelineAlone = sFlag; gdev::g_timelineForPlayer = sMark;
+    check(!none && !flagOnly && !markOnly, "timelinealone control: a built shadow that supplies nothing steps no timeline, with the flag alone or the mark alone");
+    check(both, "timelinealone: with the flag, a level whose timeline fires at the player steps its timelines though nothing is supplied");
+    check(!off, "timelinealone: not when the trigger shadow is off");
+}
+// --touchroottok (game_event.hpp): the call's touch roots join the tokens of the touch Pickups, sorted, whichever of the two is set first.
+void touchRootTokFixture() {
+    using namespace dp;
+    const std::vector<int> savedTok = gdev::g_pickTokUids; const std::set<int> savedWant = gdev::g_rootTokWant;
+    gdev::g_pickTokUids = {5, 9}; gdev::g_rootTokWant = {7, 9};
+    gdev::rootTokMerge();
+    const bool merged = gdev::g_pickTokUids == std::vector<int>({5, 7, 9});
+    gdev::rootTokMerge();
+    const bool again = gdev::g_pickTokUids == std::vector<int>({5, 7, 9});
+    gdev::g_pickTokUids = {5, 9}; gdev::g_rootTokWant.clear();
+    gdev::rootTokMerge();
+    const bool none = gdev::g_pickTokUids == std::vector<int>({5, 9});
+    gdev::g_pickTokUids.clear(); gdev::g_rootTokWant = {7};
+    gdev::rootTokMerge();
+    const bool alone = gdev::g_pickTokUids == std::vector<int>{7} && gdev::evChainOn();
+    gdev::g_pickTokUids = savedTok; gdev::g_rootTokWant = savedWant;
+    check(merged && again, "touchroottok: the roots are merged into the tokens in uid order, and merging twice changes nothing");
+    check(none, "touchroottok: no root, no change");
+    check(alone, "touchroottok: a call whose only tokens are roots has its chain on");
+}
+
+// A Timer (3614): started by a touch call in step 10, it counts float(1/240) a step from the next step on (GD: FUN_14036db30 after processCommands) and, with its stop time enabled, stops on the step whose
+// count reaches it and spawns its target group there. The custom level's Timer: stop 1.05 s, modifier 1 (252 steps). A second start with "don't override" rewrites the fields and leaves the time.
+void timerFixture() {
+    using dp::gdtrig::TrigDef;
+    using dp::gdtrig::TrigShadow;
+    const float dt = (float)(1.0 / 240.0);
+    long long need = 0; { double tm = (double)(float)0.0; const double stop = (double)(float)1.05; while (tm < stop) { tm = (double)1.0f * (double)dt + tm; ++need; } }
+    const auto build = [](TrigShadow& S, bool dontOverride) {
+        S.addObject(1, 900.0, 0.0, 0.0, 0, {9});
+        S.addObject(2, 1000.0, 0.0, 0.0, 0, {5});
+        S.addObject(4, 2000.0, 0.0, 0.0, 0, {6});
+        TrigDef tm; tm.uid = 1; tm.id = 3614; tm.touch = 1; tm.target = 5; tm.cx = 900.0; tm.tmOk = true; tm.tmItem = 629; tm.tmStop = 1.05; tm.tmStopOn = true; tm.tmMod = 1.0f; tm.tmDontOverride = dontOverride;
+        TrigDef tg; tg.uid = 2; tg.id = 1049; tg.target = 6; tg.spawn = 1; tg.togon = 0; tg.cx = 1000.0;
+        S.addTrigger(tm); S.addTrigger(tg);
+    };
+    TrigShadow S; build(S, false);
+    S.addTouchEvent(10, 1);
+    S.finish();
+    long long fired = -1;
+    for (long long t = 1; t <= 10 + need + 5; ++t) { S.step(t, 0.0); if (fired < 0) for (const auto& f : S.spawnFires) if (f.second == 2) fired = f.first; }
+    check(need == 252, "timer: 1.05 s is 252 counts of float(1/240)");
+    check(fired == 10 + need && !S.objs[2].on() && S.timerSpawns == 1 && S.timerTimeForTest(629) == (double)(float)1.05,
+          "timer: started in step 10, it stops at its stop time 252 steps later, spawns its group there and stands at the stop time");
+    TrigShadow A, B; build(A, false); build(B, true);
+    for (TrigShadow* Z : {&A, &B}) { Z->addTouchEvent(10, 1); Z->addTouchEvent(60, 1); Z->finish(); for (long long t = 1; t <= 70; ++t) Z->step(t, 0.0); }
+    check(A.timerTimeForTest(629) < B.timerTimeForTest(629) && B.timerTimeForTest(629) > 0.24 && A.timerTimeForTest(629) < 0.05,
+          "timer: a second start sets the time back to the start; with \"don't override\" it runs on");
+    // a Stop trigger on the Timer's group (FUN_140368bc0): a stop erases the timer, a pause holds it until the resume
+    const auto ctl = [&](std::vector<std::pair<long long, int>> calls, long long upto, int& spawns) {
+        TrigShadow Z; build(Z, false);
+        int u = 10;
+        for (const auto& c : calls) { Z.addObject(u, (double)c.first, 0.0, 0.0, 0, {}); TrigDef st; st.uid = u; st.id = 1616; st.target = 9; st.stopMode = c.second; st.cx = (double)c.first; Z.addTrigger(st); ++u; }   // crossed when the player's x (= the step) passes it
+        Z.addTouchEvent(10, 1);
+        Z.finish();
+        long long f = -1;
+        for (long long t = 1; t <= upto; ++t) { Z.step(t, (double)t); if (f < 0) for (const auto& q : Z.spawnFires) if (q.second == 2) f = q.first; }
+        spawns = Z.timerSpawns;
+        return f;
+    };
+    { int n0 = 0, n1 = 0;
+      const long long f0 = ctl({{100, 0}}, 10 + need + 60, n0);
+      const long long f1 = ctl({{100, 1}, {150, 2}}, 10 + need + 60, n1);
+      check(f0 < 0 && n0 == 0, "timer: a Stop of the Timer's group erases its timer (no spawn)");
+      check(f1 == 10 + need + 50 && n1 == 1, "timer: paused for 50 steps, it spawns 50 steps later"); }
+    TrigShadow N; build(N, false);
+    { TrigShadow M; M.addObject(1, 900.0, 0.0, 0.0, 0, {9}); TrigDef off; off.uid = 1; off.id = 3614; off.touch = 1; off.target = 5; M.addTrigger(off); M.setTouchEvents({}); M.finish(); check(!M.modelled(1), "timer: one whose keys the loader did not hand over is not run"); }
+}
+// --worldmerge's two refusals that no standalone call exercises: the step memo does not share a step between two groups whose parent LINES hold one timeline with different
+// camera states, and mergeWorld does not make one object of two timelines of one content whose camera watch lists differ in length. Each beside the same pair without the difference, which is shared /
+// merged (without it the refusal could be the setup's).
+void worldMergeRefusalFixtures() {
+    using dp::TrigLive;
+    using dp::gdtrig::TrigShadow;
+    const auto base = [] { TrigShadow z; z.addObject(401, 100, 100, 0, 0, {1}); z.finish(); z.step(9, 50.0); return z; };
+    const auto run = [&](int camField, size_t watchExtra, long long& shared, long long& merged, bool& sameContent, const char*& diff) {
+        const bool wmWas = dp::g_worldMerge;
+        dp::g_worldMerge = true;
+        TrigLive live;
+        live.lastT = 10; live.shareSteps = true;
+        TrigLive::Line p1, p2;
+        const auto parent = std::make_shared<TrigShadow>(base());
+        p1.sh = parent; p2.sh = parent;   // one object held by two lines, as a merge leaves it
+        if (camField == 1) p2.cam.fedRead = 1;
+        if (camField == 2) p2.cam.cenX = 123.0f;
+        const auto push = [&](uint64_t key, TrigLive::Line* par) { TrigLive::Pending p{}; p.key = key; p.x = 100.0; p.parent = par; live.pend.push_back(p); };
+        live.pend.reserve(4);
+        push(1, &p1); push(2, &p2);
+        live.stepNow(live.pend[0]); live.stepNow(live.pend[1]);
+        shared = live.sharedSteps;
+        // the merge: two children that are two objects of one content
+        TrigLive m;
+        m.lastT = 10;
+        TrigLive::Line q1, q2;
+        const auto o1 = std::make_shared<TrigShadow>(base());
+        q1.sh = o1; q2.sh = std::make_shared<TrigShadow>(*o1);
+        for (size_t i = 0; i < watchExtra; ++i) q2.sh->watchReach.push_back({9, 401});
+        sameContent = q1.sh->contentHash() == q2.sh->contentHash() && q1.sh->trackHash() == q2.sh->trackHash();
+        diff = q1.sh->worldDiff(*q2.sh);
+        m.pend.reserve(4);
+        for (uint64_t key : {1ull, 2ull}) { TrigLive::Pending p{}; p.key = key; p.stepped = true; m.pend.push_back(p); }
+        m.cur[1] = q1; m.cur[2] = q2;
+        m.mergeWorld(0, q1.sh->contentHash(), q1.sh->trackHash());
+        m.mergeWorld(1, q2.sh->contentHash(), q2.sh->trackHash());
+        merged = m.wmMerged;
+        dp::g_worldMerge = wmWas;
+    };
+    long long shared = -1, merged = -1; bool same = false; const char* diff = nullptr;
+    run(0, 0, shared, merged, same, diff);
+    check(shared == 1, "worldmerge control: two parent lines with one object and one camera state share one step");
+    check(merged == 1 && same && !diff, "worldmerge control: two timelines of one content and one watch length are merged");
+    run(1, 0, shared, merged, same, diff);
+    check(shared == 0, "worldmerge: parent lines that differ only in the camera's fed read count do not share a step");
+    run(2, 0, shared, merged, same, diff);
+    check(shared == 0, "worldmerge: parent lines that differ only in the camera centre do not share a step");
+    run(0, 1, shared, merged, same, diff);
+    check(same && merged == 0, "worldmerge: timelines of one content hash whose watch lists differ in length are not merged");
+    check(diff && std::string(diff) == "watchReach.size", "worldmerge: ...and the check's comparison names the watch length");
+}
+
+// --evorderkey's tick condition (trigshadow.hpp evTickTable, trigshadow_live.hpp evOrderDigest): an event whose chain is only fixed-offset Moves / Toggles / delayed Spawns may drop its step once the
+// window is closed; one that reaches a trigger whose effect still depends on the step (a Follow, a player-locked Move) keeps it.
+void evOrderKeyFixtures() {
+    using dp::gdtrig::TrigDef;
+    using dp::gdtrig::TrigShadow;
+    TrigShadow z;
+    z.addObject(401, 100, 100, 0, 0, {101});
+    const auto listen = [&](int uid, int ev, int group) { TrigDef e; e.uid = uid; e.id = 3604; e.target = group; e.cx = 10; e.evList = {ev}; e.evOk = true; z.addTrigger(e); };
+    const auto inGroup = [&](int group, TrigDef y) { y.spawn = 1; y.cx = 500; z.addObject(y.uid, 500, 0, 0, 0, {group}); z.addTrigger(y); };
+    listen(410, 42, 110); listen(420, 43, 120); listen(430, 44, 130); listen(440, 45, 140);
+    { TrigDef m; m.uid = 411; m.id = 901; m.target = 101; m.dur = 1.0; m.ox = 30; inGroup(110, m); }
+    { TrigDef f; f.uid = 421; f.id = 1347; f.target = 101; inGroup(120, f); }
+    { TrigDef m; m.uid = 431; m.id = 901; m.target = 101; m.dur = 1.0; m.lockPlayer = true; m.lockPX = true; inGroup(130, m); }
+    { TrigDef s; s.uid = 441; s.id = 1268; s.target = 141; s.sdelay = 0.5; inGroup(140, s); }
+    { TrigDef g; g.uid = 442; g.id = 1049; g.target = 101; inGroup(141, g); }
+    z.finish();
+    const auto table = z.evTickTable({});
+    const auto row = [&](int ev) { const auto it = table.find(ev); return it == table.end() ? TrigShadow::EvTick{false, -1.0, 0, 0} : it->second; };
+    check(row(42).fixed && row(42).window == 1.0, "evorderkey: an event that starts a fixed-offset Move is tick-free after the Move's duration");
+    check(!row(43).fixed && row(43).why == 1347, "evorderkey: an event that reaches a Follow keeps its tick");
+    check(!row(44).fixed && row(44).why == 901, "evorderkey: an event that reaches a player-locked Move keeps its tick");
+    check(row(45).fixed && row(45).window == 0.5, "evorderkey: a delayed Spawn of a Toggle is tick-free after the delay");
+    dp::TrigLive live;
+    live.evTicks = {{42, 240}, {43, -1}, {45, 120}};
+    using dp::gdev::evChainAdd;
+    const auto one = [&](long long step, int ev) { return evChainAdd(0, step, {ev}); };
+    const auto at = [&](uint64_t d, long long t) { live.evOrdMemo.clear(); return live.evOrderDigest(d, t); };
+    check(at(one(10, 42), 100) != at(one(11, 42), 100), "evorderkey: inside the window two steps of one event are two keys");
+    check(at(one(10, 42), 1000) == at(one(11, 42), 1000), "evorderkey: after the window they are one key");
+    check(at(one(10, 42), 252) != at(one(11, 42), 252), "evorderkey boundary: at the later step's window + 1 (t = 11 + 240 + 1) they are still two keys");
+    check(at(one(10, 42), 253) == at(one(11, 42), 253), "evorderkey boundary: one tick later they are one key");
+    check(at(one(10, 43), 1000) != at(one(11, 43), 1000), "evorderkey: an event that keeps its tick is two keys at any layer");
+    check(at(one(10, 99), 1000) != at(one(11, 99), 1000), "evorderkey: an event the table does not hold keeps its tick");
+    {   const uint64_t a = evChainAdd(0x1111, 10, {42}), b = evChainAdd(0x2222, 10, {42});   // (older nodes not held)
+        check(at(a, 1000) != at(b, 1000), "evorderkey: histories that differ only below the oldest node held are two keys"); }
+    const uint64_t twiceSame = evChainAdd(0, 10, {42, 42}), twiceApart = evChainAdd(one(10, 42), 20, {42}), twiceLater = evChainAdd(one(12, 42), 25, {42});
+    check(at(twiceSame, 1000) != at(twiceApart, 1000), "evorderkey: an event twice in one step is not twice in two steps (the timeline runs it once a step)");
+    check(at(twiceApart, 1000) == at(twiceLater, 1000), "evorderkey: two events in two steps are one key at other steps");
+    const uint64_t ab = evChainAdd(one(10, 42), 20, {45}), ba = evChainAdd(one(10, 45), 20, {42});
+    check(at(ab, 1000) != at(ba, 1000), "evorderkey: the order of the events stays in the key");
+    live.evOrdMemo.clear();
+    const uint64_t open = live.evOrderDigest(one(10, 42), 100), closed = live.evOrderDigest(one(10, 42), 1000);
+    check(open != closed && closed == at(one(11, 42), 1000), "evorderkey: the memo is recomputed when the window closes");
+}
+// The negative controls of --evorderkey's two claims, on the timelines themselves: inside an event's window two steps of it are two worlds (so the key must keep the step there), past the window they
+// are one world (so the key may drop it); two events in the other order are two worlds (so the key keeps the order).
+void evOrderTimelineFixtures() {
+    using dp::gdtrig::TrigDef;
+    using dp::gdtrig::TrigShadow;
+    const auto build = [] {
+        TrigShadow z;
+        z.addObject(401, 100, 100, 0, 0, {101});   // the object the Move moves
+        z.addObject(402, 900, 100, 0, 0, {102});   // the object the two Toggles switch
+        const auto listen = [&](int uid, int ev, int group) { z.addObject(uid, 10, 0, 0, 0, {}); TrigDef e; e.uid = uid; e.id = 3604; e.target = group; e.cx = 10; e.evList = {ev}; e.evOk = true; z.addTrigger(e); };
+        const auto inGroup = [&](int group, TrigDef y) { y.spawn = 1; y.cx = 500; z.addObject(y.uid, 500, 0, 0, 0, {group}); z.addTrigger(y); };
+        listen(410, 50, 150); listen(420, 51, 151); listen(430, 52, 152);
+        { TrigDef m; m.uid = 411; m.id = 901; m.target = 101; m.dur = 0.1; m.ox = 30; inGroup(150, m); }
+        { TrigDef g; g.uid = 421; g.id = 1049; g.target = 102; g.togon = 0; inGroup(151, g); }
+        { TrigDef g; g.uid = 431; g.id = 1049; g.target = 102; g.togon = 1; inGroup(152, g); }
+        z.setEventsFed();
+        z.finish();
+        return z;
+    };
+    constexpr long long kLast = 120, kWindow = 24;   // 0.1 s at 240 ticks a second
+    const auto table = build().evTickTable({});
+    check(table.count(50) && table.at(50).fixed && std::llround(table.at(50).window * 240.0) == kWindow, "evorderkey timeline: the timed Move's event is tick-free after a 24-tick window");
+    const auto compare = [&](std::vector<std::pair<long long, int>> a, std::vector<std::pair<long long, int>> b, long long& lastDiff, long long& nDiff) {
+        TrigShadow x = build(), y = build();
+        for (const auto& e : a) x.addGameEvent(e.first, e.second);
+        for (const auto& e : b) y.addGameEvent(e.first, e.second);
+        lastDiff = -1; nDiff = 0;
+        for (long long t = 1; t <= kLast; ++t) {
+            x.step(t, 50.0 + (double)t); y.step(t, 50.0 + (double)t);
+            const auto h = x.contentHash(), k = y.contentHash();
+            if (h.a != k.a || h.b != k.b) { lastDiff = t; ++nDiff; }
+        }
+        const double mx = x.objs[x.byUid.find(401)->second].x - y.objs[y.byUid.find(401)->second].x;
+        return std::make_pair(mx, x.objs[x.byUid.find(402)->second].on() != y.objs[y.byUid.find(402)->second].on());
+    };
+    long long last = 0, n = 0;
+    auto end = compare({{10, 50}}, {{12, 50}}, last, n);
+    std::printf("evorderkey timeline: steps 10 / 12 differ at %lld tick(s), the last t=%lld\n", n, last);
+    check(n > 0, "evorderkey timeline (negative control): inside the window two steps of a timed Move are two worlds");
+    check(last <= 12 + kWindow + 1 && end.first == 0.0, "evorderkey timeline: past the later step's window the two are one world");
+    end = compare({{10, 51}, {30, 52}}, {{10, 52}, {30, 51}}, last, n);
+    check(end.second && last == kLast, "evorderkey timeline (negative control): the two Toggle events in the other order stay two worlds");
+    end = compare({{10, 51}, {30, 52}}, {{14, 51}, {34, 52}}, last, n);
+    check(!end.second && last <= 34 + 1, "evorderkey timeline: the same Toggle events in the same order at other steps end as one world");
+}
+// --tapcountform's load check (trigshadow_live.hpp countFormTry): the form is taken for a Tap -> Pickup -> Count -> (Spawn Move, Spawn Toggle) chain, and refused when something else can switch the
+// toggled objects on or off after it (the state's form would overwrite that switch).
+void tapCountFormFixtures() {
+    using dp::gdtrig::TrigDef;
+    using dp::gdtrig::TrigShadow;
+    const auto taken = [](int extraId, bool extraSpawn, double extraCx, bool plainInCountGroup = false) {
+        TrigShadow z;
+        z.addObject(401, 3000, 100, 0, 0, {104});   // the switched object
+        z.addObject(402, 3100, 100, 0, 0, {103});   // the moved object
+        const auto trig = [&](TrigDef d, std::vector<int> groups) { z.addObject(d.uid, d.cx, 0, 0, 0, groups); z.addTrigger(d); };
+        { TrigDef p; p.uid = 411; p.id = 1817; p.cx = 900; p.spawn = 1; p.pkItem = 10; trig(p, {101}); }
+        { TrigDef c; c.uid = 412; c.id = 1611; c.cx = 900; c.target = 102; c.cntItem = 10; c.cntCount = 4; trig(c, {}); }
+        { TrigDef m; m.uid = 413; m.id = 901; m.cx = 900; m.spawn = 1; m.target = 103; m.dur = 0.5; m.oy = 24; trig(m, {102}); }
+        { TrigDef g; g.uid = 414; g.id = 1049; g.cx = 900; g.spawn = 1; g.target = 104; g.togon = 1; trig(g, {102}); }
+        if (extraId) { TrigDef e; e.uid = 415; e.id = extraId; e.cx = extraCx; e.spawn = extraSpawn; e.target = 104; trig(e, {}); }
+        if (plainInCountGroup) z.addObject(416, 3200, 100, 0, 0, {102});
+        z.finish();
+        std::map<int, const TrigDef*> tdOf;
+        for (const TrigDef& d : z.triggers()) tdOf[d.uid] = &d;
+        dp::gdtrig::TogTap tp; tp.uid = 410; tp.target = 101; tp.cx = 1000; tp.chain = true; tp.slot = 0; tp.cap = 4;
+        dp::gdtrig::g_countForms.clear();
+        dp::TrigLive live;
+        live.countFormTry(tp, z, tdOf, 4);
+        const bool r = tp.countForm && dp::gdtrig::g_countForms.size() == 1;
+        dp::gdtrig::g_countForms.clear();
+        return r;
+    };
+    check(taken(0, false, 0), "tapcountform control: the Count chain is taken as a form");
+    check(taken(1049, false, 500), "tapcountform control: a Toggle crossed before the Tap leaves it taken");
+    check(!taken(1049, false, 2000), "tapcountform: a Toggle crossed after the Tap on the switched object refuses the form");
+    check(!taken(1049, true, 500), "tapcountform: a spawned Toggle on the switched object refuses the form");
+    check(!taken(1594, false, 2000), "tapcountform: a Toggle Block on the switched object refuses the form");
+    check(!taken(1811, false, 2000), "tapcountform: an Instant Count on the switched object's group refuses the form");
+    check(!taken(0, false, 0, true), "tapcountform: an object the Count itself switches (in its target group) refuses the form");
+}
+
+// --evorderkey's window over every path of a chain: two Spawns of other delays reach one Move group -- in either order of the objects the window ends where the later path's Move ends;
+// a Spawn back into its own path is a loop and keeps the tick.
+void evTickPathFixtures() {
+    using dp::gdtrig::TrigDef;
+    using dp::gdtrig::TrigShadow;
+    const auto table = [](bool slowFirst, bool loop) {
+        TrigShadow z;
+        z.addObject(401, 100, 100, 0, 0, {101});
+        const auto inGroup = [&](int group, TrigDef y) { y.spawn = 1; y.cx = 500; z.addObject(y.uid, 500, 0, 0, 0, {group}); z.addTrigger(y); };
+        { TrigDef e; e.uid = 410; e.id = 3604; e.target = 110; e.cx = 10; e.evList = {42}; e.evOk = true; z.addObject(410, 10, 0, 0, 0, {}); z.addTrigger(e); }
+        TrigDef fast; fast.uid = slowFirst ? 412 : 411; fast.id = 1268; fast.target = 120; fast.sdelay = 0.0;
+        TrigDef slow; slow.uid = slowFirst ? 411 : 412; slow.id = 1268; slow.target = 120; slow.sdelay = 1.0;
+        if (slowFirst) { inGroup(110, slow); inGroup(110, fast); } else { inGroup(110, fast); inGroup(110, slow); }
+        { TrigDef m; m.uid = 421; m.id = 901; m.target = 101; m.dur = 0.5; m.ox = 30; inGroup(120, m); }
+        if (loop) { TrigDef back; back.uid = 422; back.id = 1268; back.target = 110; back.sdelay = 0.25; inGroup(120, back); }
+        z.finish();
+        const auto r = z.evTickTable({});
+        const auto it = r.find(42);
+        return it == r.end() ? TrigShadow::EvTick{false, -1.0, 0, 0} : it->second;
+    };
+    for (const bool slowFirst : {false, true}) {
+        const auto e = table(slowFirst, false);
+        check(e.fixed && e.window == 1.5, slowFirst ? "evorderkey paths: the slow path first: the window ends with the later Move (1.5 s)" : "evorderkey paths: the fast path first: the window still ends with the later Move (1.5 s)");
+    }
+    check(!table(false, true).fixed, "evorderkey paths: a Spawn loop keeps the tick");
+}
+
+// --evorderkey is per call: a call that was given --no-evorderkey leaves the next call of the process on the default (cliMainOnce resets before it reads the flags).
+void evOrderKeyResetFixture() {
+    dp::gdev::g_evOrderKey = false;   // as --no-evorderkey leaves it
+    dp::resetInvocationState();
+    check(dp::gdev::g_evOrderKey, "evorderkey: the next call of the process starts with it on again");
+}
+
+// --evorderkey: a group whose parent line was told the same events at other steps is told only what comes after them (calib_p2event: told again, the events ran twice).
+void evOrderToldFixture() {
+    using dp::gdev::evChainAdd;
+    dp::gdev::evChainReset();
+    const uint64_t told = evChainAdd(evChainAdd(0, 10, {42}), 20, {45});
+    const uint64_t mine = evChainAdd(evChainAdd(evChainAdd(0, 11, {42}), 25, {45}), 40, {42});
+    auto live = std::make_unique<dp::TrigLive>();
+    live->evTicks = {{42, 0}, {45, 0}}; live->lastT = 1000;
+    std::vector<dp::gdev::EvNode> c;
+    check(!dp::TrigLive::evChain(mine, told, c) && c.size() == 3, "evorderkey told: the other steps' chain is not on this one");
+    check(live->dropToldInOrder(c, told) && c.size() == 1 && c[0].step == 40, "evorderkey told: only the event beyond the told ones is left");
+    {   live->evTicks = {{42, 0}, {45, -1}};   // 45 keeps its step
+        std::vector<dp::gdev::EvNode> k; dp::TrigLive::evChain(mine, told, k);
+        check(!live->dropToldInOrder(k, told) && k.size() == 3, "evorderkey told (negative control): a step the key keeps differs: not the same events"); }
+    live->evTicks = {{42, 0}, {45, 0}};
+    const uint64_t other = evChainAdd(evChainAdd(0, 10, {45}), 20, {42});
+    std::vector<dp::gdev::EvNode> d;
+    dp::TrigLive::evChain(mine, other, d);
+    live->dropToldInOrder(d, other);
+    check(d.size() == 3, "evorderkey told (negative control): another order drops nothing");
+    dp::gdev::evChainReset();
+}
+
+// --recleadsmove's guard: an x track dates a first change past its end only after 31 rows (30 steps) of one forward speed (level_loader.hpp xTrackConstantForward).
+// --anchortogglemove: an object anchored on its Move reads its switches from the recording's end UNSHIFTED. Recording ends t100, the Move is re-timed +20, a Toggle after the recording switches it on at t110: it is picked up only on the unshifted clock.
+void tgMvOnTailFixtures() {
+    std::vector<dp::OnEvent> ev(1); ev[0].at = 110; ev[0].on = 1; ev[0].delay = 0.0;
+    const dp::TouchMask none{};
+    const bool unshifted = dp::resolveOnAfter(false, dp::tailOnAfter(100, true, 20), ev.data(), ev.size(), none, nullptr, 115);
+    const bool shifted = dp::resolveOnAfter(false, dp::tailOnAfter(100, false, 20), ev.data(), ev.size(), none, nullptr, 115);
+    check(dp::tailOnAfter(100, true, 20) == 100 && dp::tailOnAfter(100, false, 20) == 120, "tgmv on tail: the unshifted clock keeps the recording's end, the shifted one adds the Move's shift");
+    check(unshifted, "tgmv on tail: a Toggle at t110 after a recording ending t100 is picked up on the unshifted clock (Move shift +20)");
+    check(!shifted, "tgmv on tail: ...and dropped on the shifted one (the old reading, kept for every other object)");
+}
+void recLeadsGuardFixtures() {
+    using Tr = std::vector<std::pair<int, double>>;
+    auto lin = [](int rows, double v, int breakAt = -1, double v2 = 0.0) {
+        Tr t; double x = 100.0;
+        for (int i = 0; i < rows; ++i) { t.push_back({1000 + i, x}); x += (breakAt >= 0 && i >= breakAt) ? v2 : v; }
+        return t;
+    };
+    check(!dp::xTrackConstantForward(lin(2, 1.95)), "recleadsmove guard: a 2-row forward track does not extrapolate");
+    check(!dp::xTrackConstantForward(lin(30, 1.95)), "recleadsmove guard: 30 rows (29 steps) do not extrapolate");
+    check(dp::xTrackConstantForward(lin(31, 1.95)), "recleadsmove guard: 31 rows at one forward speed extrapolate");
+    check(dp::xTrackConstantForward(lin(10617, 1.95)), "recleadsmove guard: a 10617-row constant track (a custom level's anchor) extrapolates");
+    check(!dp::xTrackConstantForward(lin(40, 1.95, 20, 2.6)), "recleadsmove guard: a speed change inside the last 30 steps does not extrapolate");
+    check(dp::xTrackConstantForward(lin(60, 1.95, 5, 1.95)), "recleadsmove guard: the same speed all along extrapolates");
+    {   Tr t = lin(60, 1.3); for (size_t i = 40; i < t.size(); ++i) t[i].second = t[39].second + (double)(i - 39) * 1.95;
+        check(!dp::xTrackConstantForward(t), "recleadsmove guard: a speed change 20 steps before the end does not extrapolate"); }
+    {   Tr t = lin(60, 1.3); for (size_t i = 10; i < t.size(); ++i) t[i].second = t[9].second + (double)(i - 9) * 1.95;
+        check(dp::xTrackConstantForward(t), "recleadsmove guard: a speed change more than 30 steps before the end is outside the stretch asked about"); }
+    check(!dp::xTrackConstantForward(lin(40, -1.95)), "recleadsmove guard: a track running backward does not extrapolate");
+}
 int main(int argc, char** argv) {    if (argc > 2 && !std::strcmp(argv[1], "--tog-corpus")) return togCorpus(argc, argv);
     if (argc > 2 && !std::strcmp(argv[1], "--groups-corpus")) return groupsCorpus(argc, argv);
     if (argc > 3 && !std::strcmp(argv[1], "--groups-inc")) return groupsIncReal(argc, argv);
+    evOrderKeyFixtures();
+    evOrderTimelineFixtures();
+    tapCountFormFixtures();
+    evTickPathFixtures();
+    evOrderKeyResetFixture();
+    evOrderToldFixture();
     formulaRecProvenance();
     slamBoxIdentity();
     rotBoostDontSlide();
+    tpWalkReversedFixtures();
     runLifecycle();
     groupsParser();
     groupsDifferential();
@@ -2214,8 +3096,9 @@ int main(int argc, char** argv) {    if (argc > 2 && !std::strcmp(argv[1], "--to
     worldPartsFixtures();
     orbProducerFixtures();
     togStateFixtures();
-    supplyCameraFixtures();
+    evControlFixtures(); crossPendFixtures(); supplyCameraFixtures();
     eventTriggerFixtures();
+    fixedRandomFixtures();
     eventChainFixtures();
     moveToAnyMemberFixtures();
     tapToggleSpawnFixtures();
@@ -2234,6 +3117,26 @@ int main(int argc, char** argv) {    if (argc > 2 && !std::strcmp(argv[1], "--to
     cowPagesFixtures();
     fireReadFixtures();
     preStepHashFixtures();
+    worldMergeRefusalFixtures();
+    buttonPhaseSpawnFixture();
+    orbTokenFixture();
+    portalDashEventFixture();
+    timerFixture();
+    chanDirPlainFixture();
+    tpRespawnResetFixture();
+    touchRootTokFixture();
+    timelineAloneFixture();
+    followTouchBoxFixture();
+    followKeyFixture();
+    gravLateFixture();
+    tapByPlayerFixtures();
+    levelFlagsFixtures();
+    rotSpawnOnlyFixtures();
+    bandHoldFixture();
+    tickRateFixture();
+    touchQuietAreaFixtures();
+    recLeadsGuardFixtures();
+    tgMvOnTailFixtures();
     std::printf(g_fail ? "FAILED\n" : "all ok\n");
     return g_fail;
 }

@@ -1,5 +1,6 @@
 #pragma once
 // Audio control and fast-mode predicates shared by the hooks.
+#include "mod/tickrate.hpp"
 #include "mod/repair.hpp"
 
 using namespace p1;
@@ -122,7 +123,7 @@ inline unsigned songOffsetMs() {
     const double s = (double)pl->m_levelSettings->m_songOffset;
     return s > 0.0 ? (unsigned)std::llround(s * 1000.0) : 0u;
 }
-inline unsigned songPosMs() { return (unsigned)((double)g_tick * (1000.0 / 240.0)) + songOffsetMs(); }
+inline unsigned songPosMs() { return (unsigned)((double)g_tick * (1000.0 / tickrate::kTicksPerSecond)) + songOffsetMs(); }
 
 inline FMOD::ChannelGroup* musicGroup() {
     auto* fe = FMODAudioEngine::sharedEngine();

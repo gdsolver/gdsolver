@@ -179,7 +179,38 @@ inline long long g_ppStepNs = 0, g_ppSerialGroups = 0;   // wall time of the ste
 inline std::atomic<long long> g_ppKidSeg[5] = {};
 inline std::atomic<long long> g_ppKidStepped{0};
 inline long long g_ppSlGcNs = 0;
+// --phaseprof: prepareGroup's own clock, entry to exit (wall ns, summed over the calls and threads) and the calls. The sub-buckets above run from one mark to the next, so what lies between two
+// marks (a walk's step, say) lands in whichever bucket comes next; this one is the function's seconds and nothing else.
+inline std::atomic<long long> g_ppPrepNs{0}, g_ppPrepCalls{0};
+// ...and its parts, each from the call's entry (or the part before it) to the mark inside prepareGroup that names it, so nothing outside the function is in any of them: 4 seek, 5 applyTriggers, 6 near,
+// 7 other windows, 8 touch+coins+follow, 9 veto+solidorder (the same names as g_ppSub, which run from the last mark anywhere).
+inline std::atomic<long long> g_ppPrepPartNs[10] = {};
+struct PpPrepClock {
+    std::chrono::steady_clock::time_point t0, last;
+    bool on = g_phaseProf;
+    PpPrepClock() { if (on) t0 = last = std::chrono::steady_clock::now(); }
+    void mark(int k) { if (!on) return; const auto n = std::chrono::steady_clock::now(); g_ppPrepPartNs[k] += std::chrono::duration_cast<std::chrono::nanoseconds>(n - last).count(); last = n; }
+    ~PpPrepClock() { if (on) { g_ppPrepNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(); ++g_ppPrepCalls; } }
+};
 inline std::chrono::steady_clock::time_point g_ppSubLast;
+// --phaseprof: the setup bucket cut into the stretches of the layer loop that make it, each from the later of the last ppMark and the last of these marks, so their sum is the bucket (print only).
+inline constexpr int kPpStretch = 11;
+inline double g_ppStretch[kPpStretch] = {};
+inline std::chrono::steady_clock::time_point g_ppStretchLast, g_ppAnyMark;
+// --phaseprof: the dupbatch pre-pass (the largest of the stretches above on a heavy custom) cut into its parts (search_dp.hpp), and how many timelines were hashed (print only).
+// --phaseprof: the copies of the objects as they stood before a step (TrigLive::supPre, a page table), by where they are made: 0 view(), 1 activate(), 2 a memo hit, 3 the memo's store, 4 the step's
+// assignNear, 5 the drop of the layer's views (print only).
+inline double g_ppPreCopy[6] = {};
+struct PpClock { double* sum; std::chrono::steady_clock::time_point t0; explicit PpClock(double* s) : sum(s) { if (sum) t0 = std::chrono::steady_clock::now(); } ~PpClock() { if (sum) *sum += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } };
+inline double g_ppPre[6] = {};
+inline long long g_ppPreHashed = 0, g_ppPreGroups = 0;
+inline void ppStretch(int k) {
+    if (!g_phaseProf) return;
+    const auto n = std::chrono::steady_clock::now();
+    const auto base = g_ppStretchLast > g_ppAnyMark ? g_ppStretchLast : g_ppAnyMark;
+    g_ppStretch[k] += std::chrono::duration<double>(n - base).count();
+    g_ppStretchLast = n;
+}
 inline void ppSubMark(int b) {
     if (!g_phaseProf) return;
     const auto n = std::chrono::steady_clock::now();
@@ -396,6 +427,7 @@ struct SearchOutcome {
     // PlainElsewhere::ready, cli.hpp). A change to the ladder can show from these that what
     // it chose did not move, call by call.
     std::string ladder;
+    std::string mixed;   // --touchretimemixed: what it read in this call, one line (dynamics.hpp mixedSummary), for the mod to relay
     std::string camy;   // --camy: the call's camera counters, one line (cam_y_obs.hpp camySummary), for the mod to relay (dp's printf does not reach result.txt)
     std::string shstep;   // --shadowstep: the call's tick counts (eligible / stepped / declined by cause), one line (shadow_step.hpp shadowStepSummary), for the mod to relay; observation only
     // This call wrote its plan file (--out), and the trace beside it. An early return and a

@@ -343,10 +343,12 @@ solver's command line:
 |---|---|---|
 | the model's rules (`leveldp`) | every measured ramp, dual, portal and kill rule. The 0.4.0 clean-up removed 276 switches, so the rules older than it mostly have no off arm (a few keep one); a rule added since keeps a `--no-` spelling until the rule is folded into the default and the switch removed (`dp/removed_flags.txt` lists every removed spelling: 850 at v0.7.0, 1,654 now) | the older ones: `--no-airpress`, `--no-anchorride`; the newer: `--no-<flag>`, e.g. `--no-teleporttrig`, `--no-stopjump`, `--no-tptouch`, `--no-reversetrig` |
 | the search (`leveldp`) | `--ladderprefix`, `--rejoinprobe 5`, `--statecross`, `--crossbehind`, `--incanchor`, `--rlbound 1500` | `--no-ladderprefix`, `--rejoinprobe 0`, `--no-statecross`, `--no-crossbehind`, `--no-incanchor`, `--rlbound 0` |
-| the repair loop | `cpflight=600`, `cpcarryparts=2`, `dplearnresets=1`, `dpmodelreanchor=3`, `dpcapenvrepeat=3`, `dpmissedportalrepeat=3`, `dpspeedfirst`, `camrand`, `vtime` (not given: the fast loop's dt while it runs), `offboardfree`, `offboardband`, `voidband`, `cpfollowsection`, `cpdisabled`, `cpfollowfloats`, `cprotnode`, `cppersistguard`, `dpseedpickups`, `snapnodesync`, `obbnolatch` | `cpflight=0`, `cpcarryparts=31`, `dplearnresets=-1`, `vtime=0`, the others `=0` |
+| the trigger shadow (`leveldp`) | `--tslgroupsig` (built again for every call), `--shadowloadcache`, `--tslkeeplayers`, `--worldmerge`, `--preshare`, `--grouppar`, `--replaykeep`, `--togquiet`, `--touchplayerobb`, `--p2gravboth`, `--tapmoveron`, `--ringlivesize`, `--recleadsmove`, `--anchortogglemove`, `--dashringrot`. The shadow's step memo is off (`--stepmemo` turns it on) | `--no-<flag>` for each (`--noplaceturned` is on and has no `--no-` spelling) |
+| the repair loop | `cpflight=600`, `cpcarryparts=2`, `dplearnresets=1`, `dpmodelreanchor=3`, `dpcapenvrepeat=3`, `dpmissedportalrepeat=3`, `dpspeedfirst`, `camrand`, `vtime` (not given: the fast loop's dt while it runs), `offboardfree`, `offboardband`, `voidband`, `cpfollowsection`, `cpdisabled`, `cpfollowfloats`, `cprotnode`, `cppersistguard`, `dpseedpickups`, `snapnodesync`, `obbnolatch`, `offboardstand`, `stallproof`, `dpevraised`, `dpevpre`, `dpneedgmod`, `orbalias3643`, `attemptpreludeauto` | `cpflight=0`, `cpcarryparts=31`, `dplearnresets=-1`, `vtime=0`, the others `=0` |
 | coins ([COINS.md](COINS.md)) | `dpcoinwin=60,2,700`, `coinapproachreach`, `coinmissearly`, `routeprereq` | `=0` |
 | the section solver ([SECTION_SOLVE.md](SECTION_SOLVE.md)) | `dpsectierfirst`, `dpsecstate`, `dpsecrecaway`, `secsnapem`, `secjbkeep`, `secheaddash`, `secheadaccel`, `secgracedash`, `secrungcoinoff`, `secbookfirst`, `secredoreach`, `secwsnapauto`, `secwsnapgate`, `sectionhooklazy` | `=0` |
-| the level slice ([LEVEL_SLICE.md](LEVEL_SLICE.md)) | `slicetriggers`, `sliceuids`, `slicekeepgroups`, `slicenotouch`, `slicefirstref`, `slicegiveupcopy` | `=0` |
+| the level slice ([LEVEL_SLICE.md](LEVEL_SLICE.md)) | `slicetriggers`, `sliceuids`, `slicekeepgroups`, `slicenotouch`, `slicefirstref`, `slicegiveupcopy`, `slicealiasgroups` | `=0` |
+| solving a large level in pieces (see the changelog) | `stageautogate=42000`: a slice that keeps that many objects or more is cut into four pieces | `stageautogate=0` |
 | the seek bar ([RUNNING.md](RUNNING.md)) | `seekcp=600` (a checkpoint every 600 ticks of a replay), `seekblind` (a seek runs screen-off up to the nearest one) | `=0` |
 
 A switch the clean-up removed is refused by name: `leveldp` stops with "<spelling> was
@@ -358,7 +360,7 @@ section searches run on checkpoints again (see
 [SECTION_SOLVE.md](SECTION_SOLVE.md#4-the-search)); `attemptone`, `attemptcount=k` and
 `persistworld=k` pin what an attempt-dependent level reads
 ([CUSTOM_LEVELS.md](CUSTOM_LEVELS.md)); `takeover=<tick>` hands the plan to a person
-([TAKEOVER.md](TAKEOVER.md)); `dpsearch=beam|montecarlo` swaps the search; and `areaenv=1`
+([TAKEOVER.md](TAKEOVER.md)); `dpsearch=beam|montecarlo` swaps the search (the settings page's Search picks it, so a player never writes the key); `attemptprelude=1` plays every flight as the second attempt of a session whose first was empty (the loop turns it on by itself for a level whose first two deaths come on tick 2 or earlier, `attemptpreludeauto`); and `areaenv=1`
 treats where the game's random numbers can put an Area Move's objects as deadly (on
 until v0.5.0; the seeds are fixed while the mod drives, so the recording holds this
 game's positions). What each key does, and what it was measured on, is in its comment

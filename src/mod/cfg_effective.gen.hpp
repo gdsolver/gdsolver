@@ -79,10 +79,17 @@ inline std::string modCfg() {
     put(s, "voidband", g_cfg.voidBand);
     put(s, "voidcredit", g_cfg.voidCredit);
     put(s, "skydeath", g_cfg.skyDeath);
+    put(s, "skydeathkeep", g_cfg.skyDeathKeep);
     put(s, "wallkeyself", g_cfg.wallKeySelf);
+    put(s, "repeatonly", g_cfg.repeatOnly);
+    put(s, "repeatgrow", g_cfg.repeatGrow);
+    put(s, "stallfixed", g_cfg.stallFixed);
+    put(s, "stallproofcheck", g_cfg.stallProofCheck);
+    put(s, "stallproof", g_cfg.stallProof);
     put(s, "dpsecfirst", g_cfg.dpSecFirst);
     put(s, "stallbound", g_cfg.stallBound);
     put(s, "uishow", g_cfg.uiShow);
+    put(s, "uiresume", g_cfg.uiResume);
     put(s, "f10auto", itermap::g_f10Auto);
     put(s, "panelmouse", itermap::g_panelMouseAuto);
     put(s, "dpspeedfirst", g_cfg.dpSpeedFirst);
@@ -115,6 +122,7 @@ inline std::string modCfg() {
     put(s, "cpflightnodewatch", g_cfg.cpFlightNodeWatch);
     put(s, "slicenotouch", g_cfg.sliceNoTouch);
     put(s, "slicetriggers", g_cfg.sliceTriggers);
+    put(s, "slicealiasgroups", g_cfg.sliceAliasGroups);
     put(s, "slicekeepgroups", g_cfg.sliceKeepGroups);
     put(s, "sliceuids", g_cfg.sliceUids);
     put(s, "slicefirstref", g_cfg.sliceFirstRef);
@@ -133,6 +141,7 @@ inline std::string modCfg() {
     put(s, "secp2extras", secsolve::g_p2Extras);
     put(s, "secdriftwhere", g_cfg.secDriftWhere);
     put(s, "dpcaptiers", g_cfg.dpCapTiers);
+    put(s, "dpbandwin", g_cfg.dpBandWin);
     put(s, "dpsectierfirst", g_cfg.dpSecTierFirst);
     put(s, "dpsecmaxback", g_cfg.dpSecMaxBack);
     put(s, "sectrail", secsolve::g_trailClear);
@@ -209,6 +218,7 @@ inline std::string modCfg() {
     put(s, "endpurge", g_endPurge);
     put(s, "endburn", g_endzoneBurnOn);
     put(s, "syncprobe", g_syncProbe);
+    put(s, "endprof", g_endProf);
     put(s, "itermap", itermap::g_mapPref);
     put(s, "trigtrace", g_trigTrace);
     put(s, "gatetrace", solver::g_gateX1);
@@ -381,6 +391,10 @@ inline std::string modCfg() {
     put(s, "input", g_cfg.inputs);
     put(s, "callverify", callverify::g_on);
     put(s, "dpshadowstep", g_cfg.dpShadowStep);
+    put(s, "dpcamfloor", g_cfg.dpCamFloor);
+    put(s, "dpevraised", g_cfg.dpEvRaised);
+    put(s, "dpevpre", g_cfg.dpEvPre);
+    put(s, "xtrackcampos", g_cfg.xtrackCamPos);
     put(s, "dpselftest", g_cfg.dpSelfTest);
     put(s, "dpsolve", g_cfg.dpSolve);
     put(s, "dphorizon", g_cfg.dpHorizon);
@@ -394,6 +408,7 @@ inline std::string modCfg() {
     put(s, "dprejoinfull", g_cfg.dpRejoinFull);
     put(s, "offboardfree", g_cfg.offBoardFree);
     put(s, "offboardband", g_cfg.offBoardBand);
+    put(s, "offboardstand", g_cfg.offBoardStand);
     put(s, "dpmaxiters", g_cfg.dpMaxIters);
     put(s, "dpcapenvrepeat", g_cfg.dpCapEnvRepeat);
     put(s, "dpmissedportalrepeat", g_cfg.dpMissedPortalRepeat);
@@ -423,6 +438,8 @@ inline std::string modCfg() {
     put(s, "dpseccaptiers", g_cfg.dpSecCapTiers);
     put(s, "dpsecstate", g_cfg.dpSecState);
     put(s, "dpneedspeed", g_cfg.dpNeedSpeed);
+    put(s, "dpneedgmod", g_cfg.dpNeedGmod);
+    put(s, "orbalias3643", solver::g_aliasOrb3643);
     put(s, "dpsecsolved", g_cfg.dpSecSolved);
     put(s, "dpsecrecaway", g_cfg.dpSecRecAway);
     put(s, "dpsecreuse", g_cfg.dpSecReuse);
@@ -430,6 +447,7 @@ inline std::string modCfg() {
     put(s, "dpsecboxwait", g_cfg.dpSecBoxWait);
     put(s, "dpsecrungprior", g_cfg.dpSecRungPrior);
     put(s, "dpsecwallbudget", g_cfg.dpSecWallBudget);
+    put(s, "dpsecexhaustskip", g_cfg.dpSecExhaustSkip);
     put(s, "dpunseenfirst", g_cfg.dpUnseenFirst);
     put(s, "dpseedpickups", g_cfg.dpSeedPickups);
     put(s, "dpseedrings", g_cfg.dpSeedRings);
@@ -445,6 +463,10 @@ inline std::string modCfg() {
     put(s, "stagecuts", g_cfg.stageCuts);
     put(s, "stagecutcheck", g_cfg.stageCutCheck);
     put(s, "stagecutwindow", g_cfg.stageCutWindow);
+    put(s, "stageauto", g_cfg.stageAuto);
+    put(s, "stageautoobjs", g_cfg.stageAutoObjs);
+    put(s, "stageautometric", g_cfg.stageAutoMetric);
+    put(s, "stageautogate", g_cfg.stageAutoGate);
     put(s, "stagebreak", g_cfg.stageBreak);
     put(s, "slicegiveupcopy", g_cfg.sliceGiveUpCopy);
     put(s, "slicecount", g_cfg.sliceCount);
@@ -463,6 +485,7 @@ inline std::string modCfg() {
     put(s, "dpbandtrack", g_cfg.dpBandTrack);
     put(s, "dprotseed", g_cfg.dpRotSeed);
     put(s, "dprotseedanchor", g_cfg.dpRotSeedAnchor);
+    put(s, "dprotseedhead", g_cfg.dpRotSeedHead);
     put(s, "dpsnapshot", g_cfg.dpSnapshot);
     put(s, "dpcheck", g_cfg.dpCheck);
     put(s, "dpcheckobs", g_cfg.dpCheckObs);
@@ -481,6 +504,7 @@ inline std::string modCfg() {
     put(s, "dpphaseprof", g_cfg.dpPhaseProf);
     put(s, "memcensus", g_cfg.memCensus);
     put(s, "dpmodelreanchor", g_cfg.dpModelReanchor);
+    put(s, "dpmrhorizon", g_cfg.dpMrHorizon);
     put(s, "dpwatchfired", g_cfg.dpWatchFired);
     put(s, "dpfingerprint", g_cfg.dpFingerprint);
     put(s, "dptouchseednow", g_cfg.dpTouchSeedNow);
@@ -490,6 +514,8 @@ inline std::string modCfg() {
     put(s, "rngfresh", g_rngFresh);
     put(s, "rngfix", g_rngFix);
     put(s, "rngearly", g_rngEarlySeed);
+    put(s, "attemptprelude", g_attemptPrelude);
+    put(s, "attemptpreludeauto", g_attemptPreludeAuto);
     put(s, "attemptone", g_attemptOne);
     put(s, "attemptcount", g_attemptCount);
     put(s, "rotdbg", g_rotDbg0, g_rotDbg1);
@@ -611,6 +637,7 @@ inline void snapshotGlobals() {
     snapOne(g_endPurge);
     snapOne(g_endzoneBurnOn);
     snapOne(g_syncProbe);
+    snapOne(g_endProf);
     snapOne(itermap::g_mapPref);
     snapOne(g_trigTrace);
     snapOne(solver::g_gateX1);
@@ -701,12 +728,15 @@ inline void snapshotGlobals() {
     snapOne(g_uiSession);
     snapOne(g_uiMode);
     snapOne(callverify::g_on);
+    snapOne(solver::g_aliasOrb3643);
     snapOne(solver::g_exportDigits);
     snapOne(g_pressT0);
     snapOne(g_pressT1);
     snapOne(g_rngFresh);
     snapOne(g_rngFix);
     snapOne(g_rngEarlySeed);
+    snapOne(g_attemptPrelude);
+    snapOne(g_attemptPreludeAuto);
     snapOne(g_attemptOne);
     snapOne(g_attemptCount);
     snapOne(g_rotDbg0);

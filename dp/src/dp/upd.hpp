@@ -35,7 +35,7 @@ inline void updateTimeMod(Mem& P, float speed) {
     if (setHead) { P.put<uint64_t>(0x7c8, c7c8); P.put<uint64_t>(0x7d0, c7d0); }
     P.put<uint64_t>(0x7c0, c7c0);
     // (FUN_1404ff700, the particle rates, is visual and not ported.) A ball that is not locked or dashing starts its rotation over at the new speed: the stake fields are cleared and runBallRotation(1.0)
-    // sets the spin again (0x4ff6c5); a speed portal passed in the air as a ball gives +0x728 = 750.0 at the next step (wtcap w_145755012_3430 t=3524).
+    // sets the spin again (0x4ff6c5); a speed portal passed in the air as a ball gives +0x728 = 750.0 at the next step (wtcap w_<custom>_3430 t=3524).
     if (P.u8(po::ModeBall) && P.u8(0xa32) == 0 && P.u8(0x9ec) == 0) {
         P.put<uint16_t>(0x730, 0);
         P.u8(0x670, 0);
@@ -200,7 +200,7 @@ inline void updateRotation(Mem& P, float dt) {
 // PlayerObject::startDashing(ring) 0x4f3b20 (the sprite, particle and sound calls are left out), and the part of 0x4f43c0 that turns the player. A dash ring (type 0x25 / 0x26) calls it from ringJump.
 // The dash vector is read from the ring's rotation: a = -rot (flipped by 180 for a flipX ring, which is the vtable +0x4f8 byte -- assumed, no window has one), brought into (-180, 180], turned by the
 // player's sideways / leftward frame, mirrored into (-90, 90] and clamped to +-70; +0x580 keeps that angle, +0x570 / +0x578 the slope |tan| / -tan of it (read from the disassembly; the decompile
-// loses the float arguments). The platformer arm (FUN_1404eb320, the ring's +0x748 speed) is counted as not ported. Checked on w_128992032_710 t=834: 570 = 0.398151, 578 = -0.398151, 580 = -21.71, rot 21.71.
+// loses the float arguments). The platformer arm (FUN_1404eb320, the ring's +0x748 speed) is counted as not ported. Checked on w_<custom>_710 t=834: 570 = 0.398151, 578 = -0.398151, 580 = -21.71, rot 21.71.
 inline void startDashing(Ctx& c, const GObj* ring) {
     Mem& P = c.P;
     if (P.u8(0x9ec)) return;
@@ -244,23 +244,17 @@ inline void startDashing(Ctx& c, const GObj* ring) {
         ang9 = x9;
         P.f64(0x580, (double)ang9);
     }
-    // 0x4f43c0: the player's rotation follows the dash angle
-    {
-        float r = (float)((double)(P.u8(0x9cb) ? 90 : 0) - P.f64(0x580));
-        if (P.u8(0x9ca)) r += 180.0f;
-        setRot(P, r);
-    }
+    setDashBodyRotation(P);
     P.f32(0xa34, 0.0f);
     P.f32(0xa38, 0.0f);
 }
 // PlayerObject::stopDashing 0x4f4850, the byte work: the dash flag and its start time go, the ring is forgotten, a ball starts its rotation over. For a cube / robot-less mode the player is turned to
-// the rotation of its child sprite (vtable +0x160 with the +0x168 of +0x740; the sprite was zeroed by startDashing's 0x4f43c0, so 0 here -- NOT checked: w_128992032_710 t=844 shows 16.0 where this gives 0).
+// the signed rotation of its child sprite (GD Win 2.2091 RVAs 0x4f4cc7..0x4f4d49).
 // The platformer arm (the carried speed) is counted as not ported.
 inline void stopDashing(Ctx& c) {
     Mem& P = c.P;
     if (!P.u8(0x9ec)) return;
-    float childRot = c.dashRot ? *c.dashRot : 0.0f;
-    if (c.dashRot && P.u8(po::Upside)) childRot = -childRot;   // the action turns the other way under flipped gravity (w_112089660 t=3874: -128.000229, w_136107503 t=12250: -160.000275; upright: +16.0000305, +288.000549)   // the first child sprite's angle (selfshadow.hpp's count of the frames the dash has run; 0 when the caller does not count)
+    const float childRot = c.dashRot ? *c.dashRot : 0.0f;
     P.u8(0x9ec, 0);
     P.put<uint64_t>(0xa18, 0);
     if (P.u8(po::Platformer)) { ++c.unsupported; ++c.unsupportedBy[2008]; }

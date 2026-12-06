@@ -19,6 +19,7 @@ inline uint64_t worldKeyOf(const State& s, bool withCamera = true, bool withTog 
     uint64_t h = 0x574f524c44ULL;
     for (int k = 0; k < (kTouchBits + 63) / 64; ++k) h = camMix(h, s.trig.word(k));
     for (int i = 0; i < kTouchBits; ++i) h = camMix(h, s.fireB[i]);
+    if (const uint32_t bt = s.trigBtn & (uint32_t)s.trig.word(0)) h = camMix(h, 0x42544e00000000ULL | bt);   // the calls made in the button phase (State::trigBtn): another timeline than the same calls made by the pass; nothing is mixed in for a state with none
     h = camMix(h, (uint64_t)s.coins | ((uint64_t)s.taps << 8) | ((uint64_t)s.items << 16) | ((uint64_t)s.tapsX[0] << 32) | ((uint64_t)s.tapsX[1] << 40) | ((uint64_t)s.tapsX[2] << 48));
     h = camMix(h, s.rotSpent);
     h = camMix(h, (uint64_t)s.rotChan | ((uint64_t)s.rotRev << 8));

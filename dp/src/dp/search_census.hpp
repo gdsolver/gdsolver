@@ -65,6 +65,10 @@ inline bool g_gridGroundPress = false;
 // 12272 / 14865, all in robot sections where the model dies on the same tick as GD): a robot stands on the ground for hundreds of ticks and every one of them then takes a press child, which a cube's brief ground
 // contact does not; the layers grow and the cap drops lineages. The jumps the census needed (lv11 t=1075 and 2101, lv22 t=261) are cube jumps.
 inline bool g_gridGroundPressCube = false;
+// --gridringpress (off): the grid does not lock the button of a state whose next ticks' arc meets a ring (an orb): a press on a ring is a GD jump on whichever tick the body touches it, and
+// --inputgrid 2 can make it on even ticks only. Two custom levels (t10413 and t3570): the user's route presses the ring on an odd tick, every even-tick press leads to a state that dies 600 ticks later.
+inline bool g_gridRingPress = false;
+inline std::atomic<long long> g_gridRingFreed{0};   // --gridringpress: children stepped on a tick the grid would have locked, freed by a ring in reach (printed on the capladder line)
 //   --wavepulse K  --minpulse for the WAVE only (State::mode 4 at the tick the button would change): a wave
 //                  that has just pressed or let go keeps that level for at least K ticks. The user's
 //                  wave-behaviour option (Avoid glitches, third choice): a hand cannot toggle every 1-3

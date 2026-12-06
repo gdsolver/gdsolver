@@ -1,0 +1,110 @@
+[
+ {
+  "x0": 300.0,
+  "x1": 1200.0,
+  "mode": "cube",
+  "group": 200,
+  "speed": 0.05,
+  "delay": 0.0,
+  "offset": 0,
+  "vmax": 0.0,
+  "dur": 0.5,
+  "trig_x": 540.0,
+  "marks": [
+   [
+    480.0,
+    300.0
+   ],
+   [
+    450.0,
+    60.0
+   ]
+  ],
+  "portal": null,
+  "portal_x": null,
+  "portal_y": null,
+  "presses": [
+   [
+    4,
+    3
+   ],
+   [
+    12,
+    3
+   ]
+  ],
+  "t_pad": 416
+ },
+ {
+  "x0": 1200.0,
+  "x1": 2100.0,
+  "mode": "cube",
+  "group": 201,
+  "speed": 0.2,
+  "delay": 0.0,
+  "offset": 0,
+  "vmax": 0.0,
+  "dur": 0.1,
+  "trig_x": 1440.0,
+  "marks": [
+   [
+    1380.0,
+    300.0
+   ],
+   [
+    1350.0,
+    60.0
+   ]
+  ],
+  "portal": null,
+  "portal_x": null,
+  "portal_y": null,
+  "presses": [
+   [
+    4,
+    3
+   ],
+   [
+    12,
+    3
+   ]
+  ],
+  "t_pad": 1110
+ },
+ {
+  "x0": 2100.0,
+  "x1": 3000.0,
+  "mode": "cube",
+  "group": 202,
+  "speed": 1.0,
+  "delay": 0.0,
+  "offset": 0,
+  "vmax": 0.0,
+  "dur": 0.05,
+  "trig_x": 2340.0,
+  "marks": [
+   [
+    2280.0,
+    300.0
+   ],
+   [
+    2250.0,
+    60.0
+   ]
+  ],
+  "portal": null,
+  "portal_x": null,
+  "portal_y": null,
+  "presses": [
+   [
+    4,
+    3
+   ],
+   [
+    12,
+    3
+   ]
+  ],
+  "t_pad": 1803
+ }
+]

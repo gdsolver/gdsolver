@@ -63,6 +63,56 @@ class JudgeClear(unittest.TestCase):
         self.assertEqual(out, "cleared")
         self.assertEqual((notes["seq_prelude"], notes["cleared_attempt"]), (2, 4))
 
+    def test_a_prelude_solve_is_judged_without_the_pin(self):
+        # the log says the solve ran with attemptprelude (cfg or by itself): the replay takes the game's own attempt handling
+        self.text += "attemptprelude: on by itself: the level's first two deaths were on tick 1 or earlier\n"
+        fp = Calls(1)
+        out, notes = self.judge(make_kit(self.tmp / "p", persist=True), fp=fp, extra_cfg=["attemptauto=1", "attemptprelude=1", "dpfoo=1"])
+        self.assertEqual((out, notes["seq_prelude"], notes["judged_without_pin"]), ("cleared", 1, True))
+        self.assertEqual(fp.args[3]["extra_cfg"], ["dpfoo=1", "attemptauto=0"])
+
+    def test_switched_on_then_undone_is_judged_with_the_run_cfg(self):
+        # auto on -> undone -> finished under the pin: not a prelude solve, the replay keeps the run's own cfg
+        self.text += ("attemptprelude: on by itself: the level's first two deaths were on tick 1 or earlier\n"
+                      "attemptprelude: automatic switch undone: the level still dies on tick 1\n")
+        fp = Calls(0)
+        out, notes = self.judge(make_kit(self.tmp / "u", persist=True), fp=fp, extra_cfg=["attemptauto=1", "dpfoo=1"])
+        self.assertEqual(fp.args[3]["extra_cfg"], ["attemptauto=1", "dpfoo=1"])
+        self.assertNotIn("judged_without_pin", notes)
+
+    def test_switched_on_undone_and_on_again_is_judged_without_the_pin(self):
+        self.text += ("attemptprelude: on by itself: a\nattemptprelude: automatic switch undone: b\nattemptprelude: on by itself: c\n")
+        fp = Calls(1)
+        out, notes = self.judge(make_kit(self.tmp / "v", persist=True), fp=fp, extra_cfg=["dpfoo=1"])
+        self.assertEqual(fp.args[3]["extra_cfg"], ["dpfoo=1", "attemptauto=0"])
+
+    def test_cfg_prelude_stays_on_after_an_undo_line(self):
+        # cfg attemptprelude=1 is the baseline an undo returns to: still a prelude solve
+        self.text += "attemptprelude: automatic switch undone: x\n"
+        fp = Calls(1)
+        self.judge(make_kit(self.tmp / "w", persist=True), fp=fp, extra_cfg=["attemptprelude=1", "dpfoo=1"])
+        self.assertEqual(fp.args[3]["extra_cfg"], ["dpfoo=1", "attemptauto=0"])
+
+    def test_a_manual_pin_in_the_cfg_does_not_survive_a_no_pin_replay(self):
+        # attemptone / attemptcount / attemptauto in the cfg would keep the replay on a count or a pin the player never meets
+        self.text += "attemptprelude: on by itself: the level's first two deaths were on tick 1 or earlier\n"
+        fp = Calls(1)
+        self.judge(make_kit(self.tmp / "m", persist=True), fp=fp,
+                   extra_cfg=["attemptone=1", "attemptcount=1", "AttemptAuto=1", "attemptpreludeauto=1", "dpfoo=1"])
+        self.assertEqual(fp.args[3]["extra_cfg"], ["dpfoo=1", "attemptauto=0"])
+
+    def test_prelude_final_state(self):
+        f = attempt_dep.prelude_final_state
+        self.assertFalse(f("complete: x\n"))
+        self.assertTrue(f("attemptprelude: on by itself: x\n"))
+        self.assertTrue(f("attemptprelude: the kept items\n", ["attemptprelude=1"]))
+        self.assertFalse(f("", ["attemptprelude=0"]))
+    def test_a_solve_without_the_line_keeps_the_run_cfg(self):
+        fp = Calls(0)
+        out, notes = self.judge(make_kit(self.tmp / "q", persist=True), fp=fp, extra_cfg=["dpfoo=1"])
+        self.assertEqual(fp.args[3]["extra_cfg"], ["dpfoo=1"])
+        self.assertNotIn("judged_without_pin", notes)
+
     def test_dependent_without_a_clearing_prelude_is_mid_session_only(self):
         out, notes = self.judge(make_kit(self.tmp / "c", attempt_read=True), fp=Calls(None))
         self.assertEqual(out, "mid_session_only")

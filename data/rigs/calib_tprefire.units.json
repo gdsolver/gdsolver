@@ -1,0 +1,32 @@
+[
+ {
+  "unit": 0,
+  "multi": false,
+  "spawn_x": [
+   600.0,
+   1200.0
+  ],
+  "teleport_to_y": 300.0,
+  "move_dy": 30.0,
+  "gravity": 0.5,
+  "reset_x": [
+   900.0,
+   1500.0
+  ]
+ },
+ {
+  "unit": 1,
+  "multi": true,
+  "spawn_x": [
+   2400.0,
+   3000.0
+  ],
+  "teleport_to_y": 300.0,
+  "move_dy": 30.0,
+  "gravity": 0.5,
+  "reset_x": [
+   2700.0,
+   3300.0
+  ]
+ }
+]

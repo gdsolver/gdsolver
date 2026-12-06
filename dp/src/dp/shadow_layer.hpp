@@ -98,10 +98,10 @@ struct ShadowLayer {
         }
     }
     // a mode portal of player 1 (collisionCheckObjects cases 5, 6, 0x10, 0x13, 0x1a, 0x1b, 0x21, 0x29 on a fresh contact): playerWillSwitchMode
-    void modePortal(int type, int uid, float startY, bool free, bool noSnapByte) {
+    void modePortal(int type, int uid, float startY, bool free, bool noSnapByte, bool bandHold = false) {
         freeMode = free; noSnap = noSnapByte;
         lastPortalUid = uid; lastPortalY = startY; lastPortalKnown = true;
-        updateDualGround(type, startY, true);
+        if (!bandHold) updateDualGround(type, startY, true);   // --bandholdportal (bands.hpp): a Static Camera holds the band
     }
     // a dual portal (0x17 on / 0x18 off): toggleDualMode
     void dualPortal(bool on, float startY, bool free, bool noSnapByte, int p1ModeType) {

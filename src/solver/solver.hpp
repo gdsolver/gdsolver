@@ -1,7 +1,14 @@
 #pragma once
+#include <atomic>
+#include <array>
 #include <charconv>
 #include <cmath>
+#include <iomanip>
+#include <limits>
 #include <sstream>
+#include <unordered_map>
+
+#include "lend_groups.hpp"
 
 namespace solver {
 
@@ -81,6 +88,9 @@ struct TickInfo {
 struct Poi { float x; float y; int id = 0; bool dash = false; int uid = -1; float hw = 0.f; };
 inline std::vector<Poi> g_pois;
 inline bool g_poisBuilt = false;
+// cfg `orbalias3643` (on by default; 0 = off): the level tables (objrects.txt, triggers.txt) name an object 3643 as 1594. GD's id 3643 is a touch object of type 36 that acts as a Toggle Orb does (measured: it fires on a press made inside it, the press's own tick (a custom level: the press at t4845 fires it at t4845, a press at t4827 at t4829), and its Activate Group switches the group on and spawns it -- the group's spawn-triggered Toggle fires on the same tick), and the model has the rules of that object under 1594 only.
+inline bool g_aliasOrb3643 = true;
+inline int dpObjId(GameObject* o) { return (g_aliasOrb3643 && o->m_objectID == 3643) ? 1594 : (int)o->m_objectID; }
 // Latch to report dual entry only once (diagnostics)
 inline bool g_dualSeen = false;
 // In dual mode both bodies can die at the same time; latch so one run's death
@@ -431,7 +441,7 @@ inline void writeObjRectsTo(Out& rf, GJBaseGameLayer* l) {
           "editvel,vmodx,vmody,ovrvel,force,free,touch,spawn,chan,axis,exstat,rev,"
     // - tpfm,tpf,tpang,tprmod,tprmin,tprmax: the velocity a teleport (type 28, the trigger 3022,
     //   the orb 3027) gives the player after the move -- the static or redirected force and the
-    //   direction it takes; see where they are computed. 0 on every other object.
+    //   direction it takes, or Redirect Dash; see where they are computed. 0 on every other object.
           "nocol,multiact,nomultiact,gmod,gpl,dontslide,"
           "tpfm,tpf,tpang,tprmod,tprmin,tprmax,"
     // - optudg: the Options trigger's (id 2899) m_unlinkDualGravity (property 160), On=1 / Off=-1 /
@@ -456,22 +466,74 @@ inline void writeObjRectsTo(Out& rf, GJBaseGameLayer* l) {
           "pcctl,scx,scy,"
     // - posx,posy: GameObject::m_positionX / m_positionY (doubles at +0x3b8 / +0x3c0), the position GJBaseGameLayer::addToSection files the object
     //   in its section cell by (the rect centre cx,cy can stand up to a few px off it: a pad turned 90 degrees has its centre 2 px to one side, so two pads
-    //   on one spot straddle a 100 px cell edge in the rect and not in the game). Appended at the END; a reader that knows the name reads them.
+    //   on one spot straddle a 100 px cell edge in the rect and not in the game). These two columns use round-trip
+    //   precision, not exportdigits: getRealPosition (0x294cd6..0x294cf0) rounds the actual doubles to float only at the call.
           "posx,posy,"
     // - claim: a spawn / toggle orb's Claim Touch (RingObject::m_claimTouch, +0x740, property 445). Appended at the END; 0 on every other row.
           "claim,"
     // - sscx,sscy: GameObject::m_startScaleX / m_startScaleY, the scale the level string gave the object (the game's +0x3dc / +0x3e0). scx / scy (+0x488 / +0x48c) are the scale the object holds NOW, and a
     //   call's objrects is written at a reset, where an object a Scale trigger had resized may stand as the previous attempt left it: a custom level uid 16076 reads scx 0.019068 in a call's dump against 0.227
     //   at the level's start. The dp trigger timeline's osx / osy is the ratio to the level-string scale, so scx / sscx is the ratio the dump already holds. Appended at the END.
-          "sscx,sscy\n";
+          "sscx,sscy,"
+    // - outerob: GameObject::m_shouldUseOuterOb (+0x2e8), which damagingObjectsInRect (2.2091 0x318bd1) reads after getObjectRect.
+          "outerob,"
+    // - spidersecx,spidersecy: the actual non-effect cell, not one rebuilt from the rounded position.
+    //   staticObjectsInRect (2.2091 0x3183b4..0x318403) and damagingObjectsInRect (0x318850..0x318894)
+    //   visit the slots below the live count. -1 is not filed (e.g. addUIObject, 0x32ecf9); -2 is not captured.
+    // - spiderfixedslot: a slot in the cell's plain, ungrouped terrain prefix; -1 if the slot can change.
+    // - slopelockx: rotateGameplayObject (2.2091 0x4ef815 / 0x4ef8bd) drops the X shift if m_tempOffsetXRelated is set.
+    // - slopecachedoffset,slopeboxdx,slopeboxdy: getBoxOffset returns the raw custom offset if it compares equal
+    //   to zero (0x29e702; CCPoint::equals, libcocos2d.dll 0xc930),
+    //   or the saved parent-space offset outside the editor when +0x2d4 is clear (0x29e74e..0x29e80b).
+    // - rectx,recty: the stored CCRect origin, which the 2.2091 static query passes to intersectsRect
+    //   at 0x318456..0x318472. Reversing the centre calculation can round a different endpoint.
+    // - spideruidetached: addUIObject sets the UI flag and outer section to -1 (2.2091 0x32ed0c..0x32ed19).
+          "spidersecx,spidersecy,spiderfixedslot,slopelockx,slopecachedoffset,slopeboxdx,slopeboxdy,rectx,recty,spideruidetached,"
+    // - boxdx,boxdy: GameObject::getBoxOffset(), what the game adds to the object's position (posx, posy) to place its box (cx, cy). It does not turn with the object, so whatever turns or scales a group about a
+    //   centre turns the positions and adds this back (the dp trigger timeline). Appended at the END; a reader of an older dump takes 0.
+          "boxdx,boxdy\n";
     // PlayLayer's anti-cheat spike (id 8, created last, at 0,105) sits in m_objects but never
     // collides: GD only hands it to destroyPlayer as a check (hooks_playlayer.cpp). Written out,
     // the model read it as a hazard on the spawn point and a ship or ball start died on tick 2
     // (two custom levels).
     PlayLayer* const pl = typeinfo_cast<PlayLayer*>(l);
     GameObject* const anticheat = pl ? pl->m_anticheatSpike : nullptr;
+    const bool editorBoxOffset = GameManager::sharedState()->m_editorEnabled;
+    const cocos2d::CCPoint zeroBoxOffset(0.0f, 0.0f);
+    // addToSection appends (0x32f9c3); removeObjectFromSection swaps the last live slot into the hole
+    // (0x32fbce..0x32fbec). Thus changes after a fixed prefix cannot exchange any of its slots.
+    // addToGroups (0x32bbc0) registers no groups when the count is zero; group moves (0x3368d0) can refile their members.
+    const auto fixedTerrain = [l, anticheat](const GameObject* o) {
+        if (!o || o == anticheat || o == l->m_endPortal || o == l->m_player1CollisionBlock
+            || o == l->m_player2CollisionBlock || o->m_classType != GameObjectClassType::Game || o->m_groupCount != 0) return false;
+        const auto type = o->m_objectType;
+        // Glass (customSetup 2.2091 0x290997) stays in its slot when destroyObject hides it (0x31d52a..0x31d575).
+        return type == GameObjectType::Solid || type == GameObjectType::Hazard || type == GameObjectType::Slope
+            || (type == GameObjectType::Breakable && o->m_objectID == 143);
+    };
+    std::unordered_map<const std::vector<GameObject*>*, int> spiderPrefixes;
+    const auto spiderCell = [&](const GameObject* obj) -> std::array<int, 3> {
+        const int x = obj->m_outerSectionIndex, y = obj->m_middleSectionIndex;
+        const int slot = obj->m_innerSectionIndex;   // addToSection 0x32f9c3 writes the non-effect slot (+0x274)
+        if (x < 0 || y < 0 || slot < 0 || (size_t)x >= l->m_nonEffectObjects.size()) return {-1, -1, -1};
+        const auto* col = l->m_nonEffectObjects[x];
+        if (!col || (size_t)y >= col->size()) return {-1, -1, -1};
+        const auto* cell = (*col)[y];
+        if (!cell) return {-1, -1, -1};
+        const int count = (*l->m_nonEffectObjectsSizes[x])[y];
+        if (slot >= count || (*cell)[slot] != obj) return {-1, -1, -1};
+        if (!fixedTerrain(obj)) return {x, y, -1};
+        auto [it, inserted] = spiderPrefixes.try_emplace(cell, 0);
+        int& prefix = it->second;
+        if (inserted) while (prefix < count && fixedTerrain((*cell)[prefix])) ++prefix;
+        return {x, y, slot < prefix ? slot : -1};
+    };
     for (auto* obj : CCArrayExt<GameObject*>(l->m_objects)) {
         if (!obj || obj == anticheat) continue;
+        const int type = (int)obj->m_objectType;
+        const auto [spiderSecX, spiderSecY, spiderFixedSlot] = !obj->m_hasExtendedCollision
+            && (type == 0 || type == 2 || type == 21 || type == 25 || type == 47)
+            ? spiderCell(obj) : std::array<int, 3>{-2, -2, -1};
         auto r = obj->getObjectRect();
         double sy0 = 0.0, sy1 = 0.0;
         int shz = 0, sdir = 0, sup = 0;
@@ -540,6 +602,7 @@ inline void writeObjRectsTo(Out& rf, GJBaseGameLayer* l) {
             // The velocity teleportPlayer gives after the move (0x2103e7..0x2105c8):
             // tpfm bit 0 m_staticForceEnabled (345), bit 1 m_staticForceAdditive (443),
             // bit 2 m_redirectForceEnabled (347, which wins over the static force);
+            // bit 3 m_redirectDash (591), bit 4 marks its angle as coming from the entry itself.
             // tpf m_staticForce (346); tprmod / tprmin / tprmax the redirect's
             // m_redirectForceMod / Min / Max, passed to PlayerObject::redirectPlayerForce
             // (0x39fc60). tpang is the direction both use, in degrees, computed in float as
@@ -549,6 +612,7 @@ inline void writeObjRectsTo(Out& rf, GJBaseGameLayer* l) {
             // 0) - its rotation (0x2103ba). A random exit (several members) takes member 0.
             tpfm = (tp->m_staticForceEnabled ? 1 : 0) | (tp->m_staticForceAdditive ? 2 : 0)
                    | (tp->m_redirectForceEnabled ? 4 : 0);
+            if (tp->m_redirectDash) tpfm |= exitObj ? 8 : 24;
             tpf = tp->m_staticForce;
             tprmod = tp->m_redirectForceMod;
             tprmin = tp->m_redirectForceMin;
@@ -682,7 +746,15 @@ inline void writeObjRectsTo(Out& rf, GJBaseGameLayer* l) {
             pcctl = (pc->m_stopJump ? 1 : 0) | (pc->m_stopMove ? 2 : 0) | (pc->m_stopRotation ? 4 : 0)
                     | (pc->m_stopSlide ? 8 : 0) | (pc->m_targetPlayer1 ? 16 : 0) | (pc->m_targetPlayer2 ? 32 : 0);
         }
-        rf << obj->m_objectID << "," << (int)obj->m_objectType << ","
+        const bool rawSlopeOffset = type == 25 && obj->m_customBoxOffset.equals(zeroBoxOffset);
+        const bool useSlopeCache = type == 25 && !rawSlopeOffset && !editorBoxOffset && !obj->m_boxOffsetCalculated;
+        const auto& slopeOffset = rawSlopeOffset ? obj->m_customBoxOffset : useSlopeCache ? obj->m_boxOffset : zeroBoxOffset;
+        char posX[32], posY[32], rectX[32], rectY[32];
+        *std::to_chars(posX, posX + sizeof(posX) - 1, obj->m_positionX).ptr = '\0';
+        *std::to_chars(posY, posY + sizeof(posY) - 1, obj->m_positionY).ptr = '\0';
+        *std::to_chars(rectX, rectX + sizeof(rectX) - 1, r.origin.x).ptr = '\0';
+        *std::to_chars(rectY, rectY + sizeof(rectY) - 1, r.origin.y).ptr = '\0';
+        rf << dpObjId(obj) << "," << type << ","
            << (r.origin.x + r.size.width * 0.5f) << ","
            << (r.origin.y + r.size.height * 0.5f) << ","
            << r.size.width << "," << r.size.height << ","
@@ -716,9 +788,17 @@ inline void writeObjRectsTo(Out& rf, GJBaseGameLayer* l) {
            // give both scales when the turn is a multiple of 45 degrees (the two bound equations coincide), so a pad stretched along
            // one axis only was rebuilt with the uniform factor. Appended at the END; a reader that knows the name reads them.
            << "," << obj->m_scaleX << "," << obj->m_scaleY
-           << "," << obj->m_positionX << "," << obj->m_positionY
+           << "," << static_cast<const char*>(posX) << "," << static_cast<const char*>(posY)
            << "," << claim
            << "," << obj->m_startScaleX << "," << obj->m_startScaleY
+           << "," << (obj->m_shouldUseOuterOb ? 1 : 0)
+           << "," << spiderSecX << "," << spiderSecY << "," << spiderFixedSlot
+           << "," << (type == 25 && obj->m_tempOffsetXRelated ? 1 : 0)
+           << "," << (rawSlopeOffset || useSlopeCache ? 1 : 0)
+           << "," << slopeOffset.x << "," << slopeOffset.y
+           << "," << static_cast<const char*>(rectX) << "," << static_cast<const char*>(rectY)
+           << "," << (obj->m_isUIObject && obj->m_outerSectionIndex < 0 ? 1 : 0)
+           << "," << obj->getBoxOffset().x << "," << obj->getBoxOffset().y
            << "\n";
     }
 }
@@ -796,13 +876,15 @@ inline void writeStopDump(GJBaseGameLayer* l) {
 //    group measured from (m_targetModCenterID when set, else the target group), ctr for the centre group.
 //  - the Item trigger columns (ItemTriggerGameObject: Item Edit 3619, Item Compare 3620): item modes, mods, result types, tolerance, rounding, signs; -1 / 0 on any other row. For an Item Compare the
 //    true / false groups are target / center.
-inline void writeTrigExt(GJBaseGameLayer* l) {
+// With `coll` (the run's dp arguments hold --collevent): the rows end in two more columns, cpp (m_followCPP, property 201: a Collision trigger between the players) and onexit (m_triggerOnExit, property 93), and
+// collblocks.txt is written beside it: `uid,blockid` of every Collision Block (object id 1816; the block ID is m_itemID, property 80).
+inline void writeTrigExt(GJBaseGameLayer* l, bool coll = false) {
     static GJBaseGameLayer* s_done = nullptr;
     if (s_done == l) return;
     s_done = l;
 #if GEODE_COMP_GD_VERSION >= 22090
     std::ofstream tf(std::string(DATA_DIR) + "/trigext.txt", std::ios::trunc);
-    tf << "uid,id,cx,cy,ord,chan,spawn,touch,target,center,tp1,tp2,mva,ctr,item1,item2,i1mode,i2mode,tgtmode,mod1,mod2,res1,res2,res3,tol,rnd1,rnd2,sgn1,sgn2,actgrp,itemraw,tfscx,tfscy,tf450,tf451,tfonlymove,tfdivx,tfdivy,tfrelrot,tfrelscale,flxmod,flymod,arprio,aru7d8,arrange,aru7fc,arch,aruse,varidx\n";
+    tf << "uid,id,cx,cy,ord,chan,spawn,touch,target,center,tp1,tp2,mva,ctr,item1,item2,i1mode,i2mode,tgtmode,mod1,mod2,res1,res2,res3,tol,rnd1,rnd2,sgn1,sgn2,actgrp,itemraw,tfscx,tfscy,tf450,tf451,tfonlymove,tfdivx,tfdivy,tfrelrot,tfrelscale,flxmod,flymod,arprio,aru7d8,arrange,aru7fc,arch,aruse,varidx" << (coll ? ",cpp,onexit" : "") << "\n";
     auto mainObj = [&](int g) -> int {   // tryGetMainObject: the registered parent first, else the group's only member
         if (g <= 0) return 0;
         GameObject* m = nullptr;
@@ -813,7 +895,19 @@ inline void writeTrigExt(GJBaseGameLayer* l) {
             if (auto* gr = l->getGroup(g); gr && gr->count() == 1) m = static_cast<GameObject*>(gr->objectAtIndex(0));
         return m ? m->m_uniqueID : -1;
     };
+    if (coll) {
+        std::ofstream cf(std::string(DATA_DIR) + "/collblocks.txt", std::ios::trunc);
+        cf << "uid,blockid\n";
+        for (auto* obj : CCArrayExt<GameObject*>(l->m_objects))
+            if (obj && obj->m_objectID == 1816)
+                if (auto* cb = geode::cast::typeinfo_cast<EffectGameObject*>(obj)) cf << obj->m_uniqueID << "," << cb->m_itemID << "\n";
+    }
     long long n = 0, nE = 0;
+    // Only a level with an Edit Area writes areaedit.txt: an earlier level's is removed, or the shadow reads it as this level's.
+    {
+        std::error_code ec;
+        std::filesystem::remove(std::string(DATA_DIR) + "/areaedit.txt", ec);
+    }
     std::ofstream af;   // areaedit.txt, opened by the first Edit Area trigger
     for (auto* obj : CCArrayExt<GameObject*>(l->m_objects)) {
         if (!obj) continue;
@@ -821,7 +915,7 @@ inline void writeTrigExt(GJBaseGameLayer* l) {
         if (e) ++nE;
         if (!e || !obj->m_isTrigger) continue;
         auto tr = obj->getObjectRect();
-        tf << obj->m_uniqueID << "," << obj->m_objectID << "," << (tr.origin.x + tr.size.width * 0.5f) << "," << (tr.origin.y + tr.size.height * 0.5f) << ","
+        tf << obj->m_uniqueID << "," << dpObjId(obj) << "," << (tr.origin.x + tr.size.width * 0.5f) << "," << (tr.origin.y + tr.size.height * 0.5f) << ","
            << e->m_ordValue << "," << e->m_channelValue << "," << (e->m_isSpawnTriggered ? 1 : 0) << "," << (e->m_isTouchTriggered ? 1 : 0) << ","
            << e->m_targetGroupID << "," << e->m_centerGroupID << "," << (e->m_targetPlayer1 ? 1 : 0) << "," << (e->m_targetPlayer2 ? 1 : 0) << ",";
         const int ga = e->m_targetModCenterID > 0 ? e->m_targetModCenterID : e->m_targetGroupID;
@@ -862,6 +956,7 @@ inline void writeTrigExt(GJBaseGameLayer* l) {
         else
             tf << ",-,-,-,-,-,-";
         tf << "," << obj->m_varianceIndex;
+        if (coll) tf << "," << (e->m_followCPP ? 1 : 0) << "," << (e->m_triggerOnExit ? 1 : 0);
         tf << "\n";
         ++n;
         if (obj->m_objectID >= 3011 && obj->m_objectID <= 3015) {   // Edit Area (3011..3015): triggerAreaEffect 0x32fe50 -> EnterEffectInstance::loadTransitions 0x209ae0 reads these words
@@ -901,7 +996,7 @@ inline void writeAreaTargets(GJBaseGameLayer* l) {
     // An Area trigger whose instance has a target-group index (EnterEffectInstance +0xc0, from the layer's key -> (index, count) map) is run by processAreaMoveGroupAction in two calls: the
     // objects that have no parent (array [index - 1]) and the parents (array [index]), each parent carrying along the children its dictionary (array [index + 1], keyed by the parent's
     // m_uniqueID) lists. The arrays are the layer's m_targetGroupsArray, filled when the level opens. Rows: `T trig key id` for every Area trigger (key = its entry in the map),
-    // `M key index count` for the map, `A i uid ...` for a CCArray element, `D i parent:kid,kid ...` (one token per parent) for a CCDictionary element. Windows 2.209 only (these offsets are that build's).
+    // `M key index count` for the map, `A i uid ...` for a CCArray element, `D i parent:kid,kid ...` (one token per parent) for a CCDictionary element. The raw trigger and object flags still use Windows 2.209 offsets.
 #ifdef GEODE_IS_WINDOWS
     {
         std::ofstream tf(std::string(DATA_DIR) + "/areatargets.txt", std::ios::trunc);
@@ -913,12 +1008,11 @@ inline void writeAreaTargets(GJBaseGameLayer* l) {
             const unsigned key = ((unsigned)(unsigned char)ob[0x739] + ((unsigned)(unsigned char)ob[0x738] + 10u) * 10u) * 1000000u + (unsigned)*reinterpret_cast<int*>(ob + 0x5c8);
             tf << "T " << obj->m_uniqueID << " " << key << " " << obj->m_objectID << "\n";
         }
-        {   // ...and that map itself (std::unordered_map at the layer + 0x1060: its list head at +0x1068, a node = next, prev, key, index, count)
-            char* lay = reinterpret_cast<char*>(l);
-            char* head = *reinterpret_cast<char**>(lay + 0x1068);
-            long long guard = 0;
-            for (char* n = head ? *reinterpret_cast<char**>(head) : nullptr; n && n != head && guard < 100000; n = *reinterpret_cast<char**>(n), ++guard)
-                tf << "M " << *reinterpret_cast<unsigned*>(n + 0x10) << " " << *reinterpret_cast<int*>(n + 0x14) << " " << *reinterpret_cast<int*>(n + 0x18) << "\n";
+        // GD Win 2.2091: m_targetGroups at +0x1060; keep the unsigned key and the dump's row limit.
+        size_t mapRows = 0;
+        for (const auto& [key, range] : l->m_targetGroups) {
+            if (mapRows++ == 100000) break;
+            tf << "M " << static_cast<unsigned>(key) << " " << range.first << " " << range.second << "\n";
         }
         {   // the three bytes of an object that processAreaMoveGroupAction / moveAreaObject read: +0x2c8 (an x displacement is dropped), +0x520 (a child is not moved), +0x305 (the section range is skipped)
             std::string lx = "X", lk = "K", lp = "P";
@@ -931,7 +1025,7 @@ inline void writeAreaTargets(GJBaseGameLayer* l) {
             }
             tf << lx << "\n" << lk << "\n" << lp << "\n";
         }
-        auto* arr = *reinterpret_cast<cocos2d::CCArray**>(reinterpret_cast<char*>(l) + gdoff::kLayerTargetGroupsArray);
+        auto* arr = l->m_targetGroupsArray;
         tf << "# targetGroupsArray " << (arr ? (int)arr->count() : -1) << " elements\n";
         for (unsigned i = 0; arr && i < arr->count(); ++i) {
             cocos2d::CCObject* o = arr->objectAtIndex(i);
@@ -962,6 +1056,49 @@ inline void writeAreaTargets(GJBaseGameLayer* l) {
         }
     }
 #endif
+}
+
+// ---- levelflags.txt: the 2.2 changes flag of the level and of its players -------------
+// GJBaseGameLayer::resetLevelVariables is what puts the layer's byte and, from it, the players' PlayerObject::m_enable22Changes (+0xc4d in 2.209) in, so the file
+// is written after a reset has returned: before the first one every byte read here is still the 0 it was constructed with (seen in the game: a level with
+// kA40=0 had 1 on both players while a file written from inside the reset hook, ahead of the reset, said 0).
+// The player's value is what ringJump tests before a spawn orb spends the press (dp --hsp22); it is not the level's flag (the official lv22 is forced).
+// Its own file and not a line of levelsettings.txt, which dp hashes into the input signature; dp reads it only by --levelflags, which the loop names on
+// every call while the file is good (repair.hpp baseArgs).
+// spawnGroupBySource is the layer's own byte, which GJBaseGameLayer::spawnGroup (2.2091 RVA 0x3223fb) tests: with it set, the stamp that stops a group
+// being spawned twice in a tick also holds the Spawn trigger that asks. dp's trigger shadow takes that line from the same argument.
+// g_levelFlagsWritten: the file on disk is known to describe the layer that was last reset -- read back, it holds that layer's values. Cleared when a
+// layer is built and while the file is being replaced, and left cleared when the replacement fails. The solver is given the file only while it is set
+// (repair.hpp baseArgs), so an older layer's values never stand in; a solve started from inside a layer's first reset waits for it (repair.hpp spawn).
+inline std::atomic<bool> g_levelFlagsWritten{false};
+inline bool g_layerWasReset = false;   // a reset of this layer has returned (cleared when a layer is built; main thread only)
+inline std::string levelFlagsOnDisk(const std::string& path) {
+    std::ostringstream s;
+    if (std::ifstream in(path); in) s << in.rdbuf();
+    return s.str();
+}
+inline void writeLevelFlags(GJBaseGameLayer* l) {
+    const int ls22 = l->m_levelSettings ? (l->m_levelSettings->m_enable22Changes ? 1 : 0) : -1;
+    const int p22a = l->m_player1 ? (l->m_player1->m_enable22Changes ? 1 : 0) : -1;
+    const int p22b = l->m_player2 ? (l->m_player2->m_enable22Changes ? 1 : 0) : -1;
+    std::ostringstream body;
+    body << "enable22Changes=" << ls22 << "\nplayer1Enable22Changes=" << p22a << "\nplayer2Enable22Changes=" << p22b
+         << "\nspawnGroupBySource=" << (l->m_enable22Changes ? 1 : 0) << "\n";
+    // Rewritten only when the contents change: dp's trigger shadow takes the file's size and write time as part of what it was built from.
+    const std::string path = std::string(DATA_DIR) + "/levelflags.txt";
+    if (levelFlagsOnDisk(path) != body.str()) {
+        g_levelFlagsWritten = false;
+        std::ofstream(path, std::ios::trunc) << body.str();   // (the temporary is closed, and so flushed, at the end of this statement)
+        if (levelFlagsOnDisk(path) != body.str()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            writeResult(std::string("levelflags: WRITE FAILED - the file does not hold this layer's values and is not given to the solver")
+                        + (ec ? " (it could not be removed either)" : ""));
+            return;
+        }
+        log::info("levelflags: enable22Changes={} player1={} player2={} spawnGroupBySource={}", ls22, p22a, p22b, (int)l->m_enable22Changes);
+    }
+    g_levelFlagsWritten = true;
 }
 
 // Extract orb POIs etc. from the level's live memory (m_objects).
@@ -1390,11 +1527,14 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
               //   movemodx/movemody: a Move's m_moveModX / m_moveModY (EffectGameObject): the multiplier on the player's (or camera's) step when the Move is locked
               //               to it -- 1 by default, but a level can set any value (a custom level's parallax thorns use -0.07: the group moves 7% of the player's
               //               step the other way). Written on every row; 1 where it is not set. Read by dp's lock machinery.
+              //   tplayer:    a Touch trigger's m_touchPlayerMode (property 198: 0 both, 1 player 1, 2 player 2), the column after advp
+              //   resetremap: a Spawn trigger's m_resetRemap (property 581: 1 = its own remap replaces the one it was called with), -1 on any other row; the
+              //               last column, after tplayer. Read by dp's trigger shadow.
               //   advp:       an Advanced Follow trigger's (AdvancedFollowTriggerObject, 3016) own save string, GD's writing of the properties it parsed from the level:
               //               "key=value|key=value" over every key it writes (position and layer included), '-' on any other row. Which of those keys the trigger sets decides
               //               what it follows (138 = Target Player 1, 306 = X only, 307 = Y only, 71 = a group, 200 = Player 2, ...), and none of them is a column above.
               //               Read only by dp's Advanced Follow model; a dump without the column leaves it with nothing to act on.
-              "sponly,fyspd,fydel,fyoff,fymax,lockcamx,lockcamy,events,evextra,ctrobj,movemodx,movemody,advp\n";
+              "sponly,fyspd,fydel,fyoff,fymax,lockcamx,lockcamy,events,evextra,ctrobj,movemodx,movemody,advp,tplayer,resetremap,srange\n";
         // uid → groups it belongs to. One object can belong to several groups,
         // so the mapping is many-to-many
         std::ofstream gf(std::string(DATA_DIR) + "/objgroups.txt", std::ios::trunc);
@@ -1423,12 +1563,18 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
             break;
         }
         long long nTrig = 0, nGrp = 0;
+        bool hasOrderedSpawn = false;
+        std::array<bool, 10000> seenGroup{};
         for (auto* obj : CCArrayExt<GameObject*>(l->m_objects)) {
             if (!obj) continue;
             if (obj->m_groupCount > 0 && obj->m_groups) {
                 gf << obj->m_uniqueID;
                 const int ng = std::min((int)obj->m_groupCount, 10);
-                for (int i = 0; i < ng; ++i) gf << " " << (int)(*obj->m_groups)[i];
+                for (int i = 0; i < ng; ++i) {
+                    const int group = (*obj->m_groups)[i];
+                    gf << " " << group;
+                    if (group >= 0 && group < (int)seenGroup.size()) seenGroup[group] = true;
+                }
                 gf << "\n";
                 ++nGrp;
             }
@@ -1469,12 +1615,16 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
             if (!e || e->m_targetGroupID == 0) continue;
             auto tr = obj->getObjectRect();
             // A Spawn's delay is SpawnTriggerGameObject::m_spawnDelay (property 63, +0x780), the float
-            // SpawnTriggerGameObject::triggerObject (0x4b91f0) schedules the group by (plus a draw within
-            // m_delayRange, property 556, which is not dumped). EffectGameObject::m_spawnTriggerDelay is another
+            // SpawnTriggerGameObject::triggerObject (2.2091 RVA 0x65a240) schedules the group by (plus a draw within
+            // m_delayRange, property 556, dumped as srange). EffectGameObject::m_spawnTriggerDelay is another
             // field: it read 0 on every Spawn of the cov126 kits (14,736 rows; the level strings give 5,726 of
             // them a delay) and on all 141 of lv22's (34 with one).
-            float sdelay = e->m_spawnTriggerDelay;
-            if (auto* sp = geode::cast::typeinfo_cast<SpawnTriggerGameObject*>(obj)) sdelay = sp->m_spawnDelay;
+            auto* spawn = geode::cast::typeinfo_cast<SpawnTriggerGameObject*>(obj);
+            if (spawn && spawn->m_spawnOrdered) hasOrderedSpawn = true;
+            const float sdelay = spawn ? spawn->m_spawnDelay : e->m_spawnTriggerDelay;
+            const float srange = spawn ? spawn->m_delayRange : 0.f;
+            const int oldPrecision = (int)tf.precision();
+            const int delayPrecision = srange != 0.f ? std::numeric_limits<float>::max_digits10 : oldPrecision;
             tf << obj->m_uniqueID << "," << obj->m_objectID << ","
                << (tr.origin.x + tr.size.width * 0.5f) << ","
                << (tr.origin.y + tr.size.height * 0.5f) << ","
@@ -1500,7 +1650,7 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
                << (e->m_spawnOrdered ? 1 : 0) << ","
                << e->m_times360 << ","
                << (e->m_lockObjectRotation ? 1 : 0) << ","
-               << sdelay << ","
+               << std::setprecision(delayPrecision) << sdelay << std::setprecision(oldPrecision) << ","
                << (e->m_useMoveTarget ? 1 : 0) << ","
                << (int)e->m_moveTargetMode << ","
                << e->m_targetModCenterID << ","
@@ -1519,8 +1669,8 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
                << (obj->m_objectID == 1049 ? (e->m_activateGroup ? 1 : 0) : -1) << ",";
             {
                 std::string rm;
-                if (auto* sp = geode::cast::typeinfo_cast<SpawnTriggerGameObject*>(obj)) {
-                    for (auto const& c : sp->m_remapObjects) {
+                if (spawn) {
+                    for (auto const& c : spawn->m_remapObjects) {
                         if (!rm.empty()) rm += ";";
                         rm += std::to_string(c.m_groupID) + ":"
                             + std::to_string(c.m_oldGroupID) + ":"
@@ -1594,6 +1744,7 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
                     }
                     std::string advp = "-";
                     if (auto* af = geode::cast::typeinfo_cast<AdvancedFollowTriggerObject*>(obj)) {
+                        const LentGroups lent(obj, [](const std::string& s) { writeResult(s); });   // (GD reads ten words of m_groups: lend_groups.hpp)
                         const std::string ss = af->getSaveString(l);
                         advp.clear();
                         for (size_t p = 0; p < ss.size();) {
@@ -1604,12 +1755,11 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
                             if (!advp.empty()) advp += "|";
                             std::string val = ss.substr(c1 + 1, c2 - c1 - 1);
                             // Key 57 (the groups): GD's save string writes more than the object has -- the real groups at both ends and, between them, words that change from one flight to the next
-                            // (666.32370.9457.27136.501.666 and 666.488.666 for the one trigger of c146917834, whose m_groups holds 666), which put a different triggers.txt in every flight and so a different input signature in dp. The object's
+                            // (666.32370.9457.27136.501.666 and 666.488.666 for the one trigger of c<custom>, whose m_groups holds 666), which put a different triggers.txt in every flight and so a different input signature in dp. The object's
                             // own groups (m_groupCount of them, as objgroups.txt reads them) are the value.
                             if (ss.compare(p, c1 - p, "57") == 0 && c1 - p == 2) {
                                 val.clear();
-                                if (obj->m_groups)
-                                    for (int gi = 0; gi < std::min((int)obj->m_groupCount, 10); ++gi) val += (val.empty() ? "" : ".") + std::to_string((int)(*obj->m_groups)[gi]);
+                                for (int gi = 0; gi < std::min((int)obj->m_groupCount, 10); ++gi) val += (val.empty() ? "" : ".") + std::to_string((int)lent.words[gi]);
                                 if (val.empty()) val = "-";
                             }
                             advp += ss.substr(p, c1 - p) + "=" + val;
@@ -1617,10 +1767,36 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
                         }
                         if (advp.empty()) advp = "-";
                     }
-                    tf << "," << ctr << "," << e->m_moveModX << "," << e->m_moveModY << "," << advp << "\n";
+                    // (a non-empty advp ends in '|': a reader that takes the rest of the line as advp then sees one more empty pair, not a changed value)
+                    tf << "," << ctr << "," << e->m_moveModX << "," << e->m_moveModY << "," << advp << (advp != "-" ? "|" : "") << "," << (int)e->m_touchPlayerMode
+                       << "," << (spawn ? (int)spawn->m_resetRemap : -1)
+                       << "," << std::setprecision(delayPrecision) << srange << std::setprecision(oldPrecision) << "\n";
                 }
             }
             ++nTrig;
+        }
+        if (hasOrderedSpawn) {
+            // GD Win 2.2091 sortGroups (0x32bf80) qsorts selected group arrays by int(getPosition().x).
+            // Record the actual array order, including ties and groups reached through remaps.
+            gf << std::setprecision(std::numeric_limits<float>::max_digits10);
+            for (int group = 0; group < (int)seenGroup.size(); ++group) {
+                if (!seenGroup[group]) continue;
+                gf << "#spawnorder " << group;
+                if (auto* objects = l->getGroup(group)) {
+                    for (auto* obj : CCArrayExt<GameObject*>(objects)) {
+                        if (!obj) break;
+                        // spawnObjectsInOrder (0x3225fc..0x32263b) picks its X anchor before spawnObject checks m_isSpawnTriggered.
+                        bool eligible = false;
+                        if (obj->m_classType == GameObjectClassType::Effect) eligible = obj->isSpawnableTrigger();
+                        else if (obj->m_objectID == 2065) {
+                            if (auto* animated = geode::cast::typeinfo_cast<EnhancedGameObject*>(obj))
+                                eligible = animated->m_animateOnTrigger;
+                        }
+                        if (eligible) gf << ' ' << obj->m_uniqueID << ' ' << obj->getPosition().x;
+                    }
+                }
+                gf << '\n';
+            }
         }
         log::info("triggers: {} triggers with a target, {} grouped objects, "
                   "{} pickups", nTrig, nGrp, nItem);
@@ -1784,18 +1960,6 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
         log::info("levelsettings: fixRadiusCollision={} platformer={} "
                   "reverse={}", (int)ls->m_fixRadiusCollision,
                   (int)ls->m_platformerMode, (int)ls->m_reverseGameplay);
-    }
-    // ---- levelflags.txt: the 2.2 changes flag of the level and of its players -------------
-    // PlayerObject::m_enable22Changes (+0xc4d in 2.209) is what ringJump tests before a spawn orb spends the press (dp --hsp22): the player's value is
-    // NOT a function of the level's (the official lv22 is 0 on a level whose own flag is 0; one custom level is 1 on a level whose flag is 0), so it is
-    // read from the player. Its own file and not a line of levelsettings.txt, which dp hashes into the input signature; dp reads it only with --levelflags,
-    // which the loop names whenever the shadow of the press bytes is on (it is, unless the run's dparg says --no-hsshadow; repair.hpp hsShadowOn).
-    {
-        const int ls22 = l->m_levelSettings ? (l->m_levelSettings->m_enable22Changes ? 1 : 0) : -1;
-        const int p22a = l->m_player1 ? (l->m_player1->m_enable22Changes ? 1 : 0) : -1;
-        const int p22b = l->m_player2 ? (l->m_player2->m_enable22Changes ? 1 : 0) : -1;
-        std::ofstream ff(std::string(DATA_DIR) + "/levelflags.txt", std::ios::trunc);
-        ff << "enable22Changes=" << ls22 << "\nplayer1Enable22Changes=" << p22a << "\nplayer2Enable22Changes=" << p22b << "\n";
     }
 }
 

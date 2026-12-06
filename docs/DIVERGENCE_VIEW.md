@@ -23,15 +23,15 @@ python py/divergence_view.py ... --out view.html --serve
 
 ## Watching a whole level
 
-Give it the whole run instead of a window: `--t0 1 --t1 <the last tick>`, a GD `dump.csv` (or the
-`data/gdref/lv<N>.csv` reference) and the model's trace of the same plan from tick 0. A window longer
+Give it the whole run instead of a window: `--t0 1 --t1 <the last tick>`, a GD `dump.csv` (a worker's dump of the run)
+and the model's trace of the same plan from tick 0. A window longer
 than 1,500 ticks is treated as a run to watch: it opens on its first tick, at real time (1x is 240
 ticks a second), with the camera further out; a shorter one opens slowly on the first tick a model
 parts at. `--start` and `--speed` override both, and the page's speed menu goes from 0.02x to 8x.
 The side panel shows x against the furthest x any worldline reaches, and the time in seconds.
 
 ```bash
-python py/divergence_view.py --objrects data/objrects_lv14.txt --gd data/gdref/lv14.csv \
+python py/divergence_view.py --objrects <the level's objrects.txt> --gd <a worker's dump.csv> \
     --model "model=lv14_whole.trace.csv" --plan data/solution_lv14_dp.txt \
     --t0 1 --t1 20802 --out lv14.html --serve
 ```
@@ -41,7 +41,7 @@ side files (`--triggers` / `--objgroups` / `--obb` / `--groups`, whichever the l
 `py/fidelity_diff.py`'s `model_replay(..., whole_run=True)` assembles exactly that and leaves the
 argv beside the trace. A trace that ends before GD's does is marked on the page (`MODEL ENDS`).
 
-A whole level is a few MB of page (lv14 with 3,655 objects and 20,802 ticks of two worldlines: 2 MB)
+A whole level is a few MB of page (lv14 with 3,655 objects and 20,802 ticks of two worldlines: 2 MB, as measured when this page was written and not measured again since)
 and plays at well over 100 frames a second on a laptop: the timeline is drawn once and the cursor
 over it, and only the stretch of path near the playhead is stroked.
 
@@ -150,7 +150,7 @@ Per tick the rule is the one the model uses: the row at the tick or the last one
 
 The two files are keyed by the same tick. The model's `trace.csv` is what `leveldp --out X` writes
 (`X.trace.csv`); `py/quick_regress.py --tmp DIR` leaves one per section. GD's side is a worker's
-`dump.csv` or the reference in `data/gdref/lv<N>.csv`. Nothing keeps a worker's dump for you: copy it
+`dump.csv`. Nothing keeps a worker's dump for you: copy it
 somewhere before the next run on that worker overwrites it.
 
 ## Limits

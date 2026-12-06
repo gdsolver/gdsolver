@@ -14,10 +14,13 @@
 //   2. checkSpawnObjects walks the channel's array from its saved index, in (int(x), uid) order, and fires each trigger while the player's x has reached its x -- it stops at the first one
 //      that has not been reached, so the ones behind it wait (trigfire.csv against the dump's x: all but 1 of 3,411 calls).
 // Not here (the objects they act on are `uncovered`): Area Move / Rotate / Scale, camera-locked and player-locked Moves, Follow, keyframes, Spawn / Touch / Count chains, a Rotate whose centre moves.
+#include "dp/tickrate.hpp"
 #include "dp/shared_const.hpp"
 #include "dp/guard_hit.hpp"
+#include <functional>
 #include <memory>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -35,6 +38,31 @@ namespace gdtrig {
 // --trigshadowrandlog FILE (observation only, default off): every draw a Random / Advanced Random makes in the REPLAY of a parentless timeline (the steps along the game's own x track, trigshadow_live.hpp replayInto) is appended to FILE as
 // `step,uid,id,r15,group,rng,candidates` (r15 = the 15-bit number the draw used, group = the group it spawned, rng = the LCG state after the draw). Read against the game's own record, it says whether the shadow's branches are the game's.
 inline std::string g_randLogFile;
+// --areacentrecover (off): an Area Move / Scale the shadow runs about an object (special 0) whose centre object is not covered puts the objects it works on out of coverage too: their place follows from the
+// centre's. Without the flag only the objects' own groups are looked at, and such an object can be supplied ([M] one flight of a custom level, with its groups let into the supply by another switch: 876 of
+// some 37,000 rows off the game's by more than 0.07 px, up to 56 px, in the stretches where the game moved them along x).
+inline bool g_areaCentreCover = false;
+// --touchownoff (off): a touch call (fireTouch / fireTouchLate) does not run a trigger whose own object is switched off -- a Toggle switched one of its groups off (ObjState::counter < 0). The spawn path (spawnObject) and the rotation queue already pass over such a trigger;
+// the touch path did not look. A GD flight of a custom level (the touch triggers of a group a Toggle switches off at tick 0, and nothing switches it on): the game fired none of the 34 touch triggers of that group, the model fired them as if the group were on.
+inline bool g_touchOwnOff = false;
+inline bool g_touchCallLog = false;   // --touchcalllog (observation only, off): one line per touch call the timeline is asked to run: "touchcall: step=T uid=U skipped=0|1"
+inline std::atomic<long long> g_touchOwnOffSkipped{0};   // the touch calls it passed over (printed with the shadow step summary; observation)
+// --shadowparticle (off): a Spawn Particle trigger (3608) moves nothing and starts nothing. Without the flag it counts as a trigger the shadow does not run that works on its target and centre groups, and as an
+// activator of its target group. [R] 2.2091: EffectGameObject::triggerObject (base+0x647bf0, case 0xe18) draws random numbers, reads its own or the centre object's place and calls spawnParticleTrigger
+// (base+0x349ad0), which makes a particle from each Particle object (2065) of the target group: the new particle takes the place, angle and scale; on the template object it calls updateBlendMode,
+// colorForMode, claimCustomParticle, manualUpdateObjectColors and setVisible (vtable +0x150, 0x295d10), none of which writes a place. (Its draws are counted apart: countOtherDraws.)
+inline bool g_shadowParticle = false;
+// --noopeditcover (off): an Area Move that displaces nothing as loaded, but that an Edit Area (3011..3015) of the level can reach (by a group of the Area's trigger, or by its effect id), is not taken for one
+// that does nothing: it counts as an Area the shadow does not run, so the objects it works on are out of coverage. [M] one flight of a custom level: an Edit Area gave such an Area a distance, and the objects
+// it works on moved up to 56 px where the shadow held them still (they reach the supply there only with a switch that is not on by default).
+inline bool g_noopEditCover = false;
+// --collevent (off): the Collision triggers (1815) whose block A is player 1 ("P1") are run. GD (22091) copies the player's place, rotation and size into a proxy object at updateCollisionBlocks and checks it against
+// the Collision Blocks (1816); objectsCollided runs the registered actions when a pair starts to overlap, postCollisionCheck the "trigger on exit" ones when it stops, and a pair already overlapping when its
+// trigger registers runs nothing until it has stopped and started again (that last point is from the code, not observed). Here the states look: shadow_step.hpp collLook puts a token on the evgate chain and the
+// timeline runs the actions registered by then (playerContact). Checked in the game: the call falls on the first / first-no-longer overlapping tick of a 30 x size square turned by the player's rotation
+// (robot and ball, long blocks' x faces). Not checked: mini, wave, turned blocks, a block toggled off during a contact, and whether the spawned effect reaches an Area of the same step. P2 and player-to-player
+// triggers are not run. Without the flag they are read as before.
+inline bool g_collEvent = false;
 inline bool g_randLogReplay = false;
 inline std::atomic<long long> g_vertWaitsY{0};   // crossings of a vertical channel that waited for a world y the step did not have (checkSpawnObjects; trigshadow_live.hpp supplyPrint says it)
 
@@ -86,7 +114,26 @@ inline float eased(float x, int kind, float rate) {
 }
 
 // A trigger as triggers.txt has it (only the columns the shadow reads)
-struct TrigDef {
+// --ordkeyedx (off): an ordered Spawn whose group's triggers carry a channel or an order value and stand at more than one x is run like any other ordered Spawn, in x order. The rule below left it out
+// because the order of such a group's array was not read. The rig calib_ordkeyed: two members 30 px apart, a channel on either, order values 1 / 2 and 2 / 1, either placed first -- in all five forms
+// the game runs the member at the smaller x on the Spawn's tick and the other 23 ticks later, which is the delay this file already gives ((x - the leftmost x) / 311.58 s). A custom level's start: an
+// ordered Spawn fired at tick 0 whose group holds two Teleport triggers 30 px apart, one with a channel; the game fires the second at tick 23 and the model, with the Spawn left out, never moved.
+// Members at ONE x get the same delay, so their order does not change when they start; which of them runs first on that tick is measured once only (calib_gravtwo unit 3: the one placed second).
+inline bool g_ordKeyedX = false;
+// --chandirplain (on by default; --no-chandirplain is the off arm): a channel's crossing list takes its direction from the first PLAIN Rotate Gameplay trigger (2900: not touch-, not spawn-triggered) that switches to it. The game's
+// LevelTools::sortChannelOrderObjects (2.2091, 0x468200) walks the layer's trigger array, which holds no touch / spawn trigger (PlayLayer::addObject), so one of those never names a channel's direction. The
+// rig calib_chandir: a channel named first by a touch 2900 turned 180 degrees runs ascending, one named first by a plain 2900 turned 180 degrees descending. A custom level: a touch 2900 turned 180
+// degrees switches to channel 2 and a spawned one really does, at the start; with the touch one read the list ran from the far end and the Item Compare behind the start waited 1985 steps for its turn.
+// (The game reads the direction off the object's own orientation, FUN_140299560, not the ground-direction key the dump's `gnddir` is; the two agree where the editor's arrow was turned with the object.)
+inline bool g_chanDirPlain = true;
+// --tprespawn (on by default; --no-tprespawn is the off arm): a spawn-triggered Teleport trigger (3022) runs every time it is spawned, multi-trigger or not. The rig calib_tprefire: a group of a Teleport, a Move and a Gravity trigger without
+// multi-trigger, spawned twice 600 px apart -- the Teleport runs both times, the other two once; with multi-trigger all three run twice. A custom level: its start spawns a group three times and an ordered
+// Spawn once more 23 ticks later; the Teleport that moves the body is that fourth fire.
+inline bool g_tpRespawn = true;
+// --tpresetskip (on by default; --no-tpresetskip is the off arm): a Teleport trigger fired on the timeline's first step moves nobody. That step is the game's tick 0: PlayLayer::resetLevel calls checkSpawnObjects (2.2091, 0x51954a) before it puts
+// the player at the start, so what the triggers behind the start did to the player's place is overwritten. Measured twice: calib_chanhead (a crossing Teleport at x=-45 fires at tick 0 and the body stays on
+// the floor) and a custom level (three spawned Teleport fires at tick 0, the body at y 105 -> 99 until the one 23 ticks on).
+inline bool g_tpResetSkip = true;struct TrigDef {
     int uid = 0, id = 0, target = 0, center = 0, chan = 0, touch = 0, spawn = 0, togon = -1, ease = 0, t360 = 0;
     int actgrpCol = -1;   // a touch 1594's own "Activate Group" column (triggers.txt actgrp): 1 switches its target group on (and spawns it), 0 off; -1 = not read
     bool spawnOnly = false;   // a touch 1594 with m_isSpawnOnly (triggers.txt sponly = 1): its press SPAWNS the target group and switches nothing (triggers.hpp TrigRow::sponly); its Activate Group column is not what it does
@@ -97,12 +144,19 @@ struct TrigDef {
     bool lockPX = false, lockPY = false;        // ...which axis of the player (m_lockToPlayerX / Y)
     double modX = 1.0, modY = 1.0;              // the lock's multiplier (m_moveModX / Y; 0 means 1)
     bool lockrot = false;
+    bool followOk = false; double fMx = 0.0, fMy = 0.0;   // a Follow (1347) the shadow runs (--shadowfollowtrig): its X / Y Mod as trigext.txt has them (flxmod / flymod; 0 is 0, unlike a lock's)
     double tw = 0;   // a Time Warp trigger's factor (EffectGameObject::m_timeWarpTimeMod, objrects.txt `tw`)
     bool areaStopOk = false;   // an Area Stop (3024) and the dump has the Areas' effect ids
     bool areaOk = false;   // an Area Move (3006) whose areas.txt row is one the shadow runs (see AreaDef)
     bool editOk = false;   // an Edit Area (3011..3015) whose areaedit.txt row changes only fields of an Area Move the shadow keeps (see AreaEdit)
     double sdelay = 0;     // a Spawn trigger's delay in seconds (m_spawnDelay)
+    float srange = 0.f;   // Spawn property 556 (m_delayRange)
+    bool srangeUnknown = false;   // a level reports range draws but this archived row has no range
     bool sord = false, remap = false, silent = false;   // a spawn-order index (not read), a group remap, m_isSilent: a Spawn the shadow runs has none of them
+    // a Timer (3614, TimerTriggerGameObject; the level string's keys, read by the loader): the item it counts on (80, +0x6a0), the start and stop times (467 / 473, +0x740 / +0x748), "stop time enabled" (474, +0x750),
+    // "don't override" (468, +0x751), "ignore time warp" (469, +0x752), the time modifier (470, +0x754), "start paused" (471, +0x758). tmOk: the shadow runs it (trigshadow_load.hpp: the keys are had and nothing
+    // the shadow does not run reads, writes or steers that timer).
+    bool tmOk = false; int tmItem = 0; double tmStart = 0, tmStop = 0; bool tmStopOn = false, tmDontOverride = false, tmIgnoreTW = false, tmStartPaused = false; float tmMod = 1.0f;
     bool sordd = false;    // the Spawn is ordered: the triggers of its group are spawned one after the other, by their x (FUN_140322560)
     // an Item Compare (3620, ItemTriggerGameObject; trigext.txt): the shadow runs it when every value it reads is one the shadow has (itemCmp)
     bool itemCmp = false; int i1mode = 0, i2mode = 0, item1 = 0, item2 = 0, res1 = 0, res2 = 0, res3 = 0, rnd1 = 0, rnd2 = 0, sgn1 = 0, sgn2 = 0; float mod1 = 0, mod2 = 0, tol = 0;
@@ -116,6 +170,7 @@ struct TrigDef {
     double dirDist = 0.0;   // m_directionModeDistance (key 396): a Move with a distance is in the game's Direction mode, a displacement the shadow does not compute (kindRuns: not run)
     bool mvtgt = false, dynmode = false; int mvaxis = 0, tmodctr = 0;   // a Move in the target mode (m_useMoveTarget), the dynamic one, which axis (m_moveTargetMode: 1 x, 2 y), the centre-modifier group (m_targetModCenterID)
     std::vector<std::pair<int, int>> remapTo;   // a Spawn's group remap (triggers.txt `remap`, source:source:target:flag; entries by ';'): a trigger it spawns acts on the target group in place of the source one
+    int resetRemap = -1;   // Spawn property 581; -1 means an old dump did not record the flag
     std::string raw;   // a trigger that moves the player (Teleport 3022): its objrects.txt columns, as `name=value` text, for whoever reads the event
     double gmod = 1.0; int gpl = 0;   // a Gravity trigger (2066): the value it sets (objrects.txt gmod) and the player it is for (gpl)
     int optp1 = 0, optp2 = 0, optudg = 0;   // an Options trigger (2899): disable (1) / enable (-1) player 1's / 2's controls, unlink dual gravity (objrects.txt)
@@ -126,6 +181,7 @@ struct TrigDef {
     // a Collision trigger (1815; trigext.txt item1 / item2 / actgrp, a collision-block list from collblocks.txt): blocks A and B, whether it activates (toggles on and spawns) or deactivates its group `target`.
     // collOk: the dump has the block ids and the shadow's collision model is on (see TrigShadow::collisionModel)
     int collA = 0, collB = 0; bool collActivate = false, collOk = false;
+    bool collPlayer = false, collOnExit = false;   // --collevent: block A is player 1 (collA = 10000); the trigger's "trigger on exit" (trigext.txt onexit)
     bool remapOk = false;   // a Spawn with a group remap that the shadow's own chain runs, handing the keys down the call (TrigShadow::curRemap_)
     // a Sequence trigger (3607, SequenceTriggerGameObject::triggerObject 0x655c50; the string's keys 435 / 436 / 437 / 438 / 439 / 505, tools: dp/src/dp/trigshadow_load.hpp parseSequences): each call spawns the next group of its list
     // (group, count: the group is spawned for `count` calls), `seqMode` (+0x7dc) says what happens after the last (0 stop, 1 loop, 2 stay on the last), `seqMinInt` (+0x7d8) is the least time between two calls that count,
@@ -134,6 +190,7 @@ struct TrigDef {
     // a Random (1912, EffectGameObject::triggerObject case 0x778: one draw of the trigger LCG, `chance` (key 10, +0x5bc) < r / 32767 * 100 spawns the centre group (+0x5cc), else the target group (+0x5c8)) or an Advanced Random
     // (2068, RandTriggerGameObject::triggerObject 0x4b41e0: one draw, the first entry of seqTargets (group, weight) whose running weight reaches roundf(r / 32767 * the weights' sum) is spawned): run when randOk (TrigShadow::rng_)
     bool randOk = false; double randChance = 0.0;
+    bool randFixed = false;   // a Random (1912) whose side its chance decides on every draw, run where the stream is not: no number is drawn (markRandom)
     // a Transform trigger (2067) that only scales (GJBaseGameLayer::triggerTransformCommand 0x327220; the string's keys 150 / 151 scale, 153 / 154 divide, 152 only move, 156 relative scale; parseTransforms in trigshadow_load.hpp):
     // each step the target group's offset from the centre object is multiplied by (the scale reached this step) / (the one of the step before), where the scale is (S - 1) * eased share + 1
     // a Count (1611, 0x65c2b0: registers an entry on an item) or an Instant Count (1811: compares the item's number at once): the item, the count it waits for / compares with, the Instant Count's mode (0 equal, 1 more than, 2 less than),
@@ -145,13 +202,13 @@ struct TrigDef {
     // (event, evKey = extra ID 1 * 10000 + extra ID 2); a game event raised with that key (TrigShadow::raiseEvent, gameEventTriggered 0x33ac80) spawns the target group. Run when the list is read and the extra IDs are 0 / 0
     // (a listener with an extra ID filters on a material / player the shadow is not told), and only in a timeline that is fed its events (TrigShadow::setEventsFed)
     bool evOk = false; std::vector<int> evList; int evKey = 0;
-    int rgSwarm = 0, rgSwch = -1, rgDir = 0; bool rgChanOnly = false;   // a Rotate Gameplay trigger (2900): it switches the active channel (m_changeChannel) to rgSwch (rotgameplay.txt) and, unless it is channel-only, turns the player to the direction rgDir (objrects gnddir: 1 up, 2 down, 3 left, 4 right)
+    int rgSwarm = 0, rgSwch = -1, rgDir = 0, rgSortDir = 0; bool rgChanOnly = false;   // a Rotate Gameplay trigger (2900): it switches the active channel (m_changeChannel) to rgSwch (rotgameplay.txt) and, unless it is channel-only, turns the player to the direction rgDir (objrects gnddir: 1 up, 2 down, 3 left, 4 right)
 };
 
 // An Area Move as areas.txt has it (the columns the shadow reads). Run only for a shape whose every term is a constant: the horizontal or vertical direction (dirType 1 / 2) in the x / y mode,
 // no variation (lenV, offV, moveXV, moveYV all 0), one ease for both sides (eOut 0), the centre a player (special -1), an object (special 0 + centre uid) or a point of the screen
 // (special -3 .. -11, the camera: see Cam; NOT run yet, see below), no `relative`.
-// Screen-centred Areas: stepAreas can read a Cam (camL = camx / zoom, camW = window width / zoom from the dump), but the centre it gives is not the game's: on c136796102 (zoom 1.1) the game's
+// Screen-centred Areas: stepAreas can read a Cam (camL = camx / zoom, camW = window width / zoom from the dump), but the centre it gives is not the game's: on c<custom> (zoom 1.1) the game's
 // centre is ~9.8 px further right than camL + W/2 with W = 320 * 2490 / 1401, i.e. the game's area code reads a camera position (+0x410) that dump.camx / zoom does not reproduce
 // (a window width of ~590.1 fits one Area). Until the harness hands the shadow that camera position, such Areas stay uncovered (tools/trig_replay.cpp does not arm them).
 struct AreaDef {
@@ -213,6 +270,11 @@ struct ObjState {
     IntSpan groups;   // a view into TrigShadow::groupStore_ (shared_const.hpp: IntSpan, and its lifetime)
 };
 
+// The objects a Scale / Transform has moved (TrigShadow::sclMoved) are kept only where a caller asks (tools/trig_replay.cpp prints their number): a set of a node each, copied with every timeline
+// of the search and dropped with it, and read by nothing else (72% of a timeline's copy on one heavy call, T221).
+inline bool g_collectSclMoved = false;
+struct OrderedSpawnMember { int uid; float x; };   // CCNode X in the native group snapshot, not the hitbox centre
+
 class TrigShadow {
 public:
     CowPages<ObjState> objs;   // read with objs[i], written with objs.mut(i): a copy of the shadow shares the pages no step has written since (shared_const.hpp)
@@ -226,14 +288,44 @@ public:
     bool controlsDisabled[2] = {false, false};   // from the Options triggers (player 1's byte +0xa33)
     struct Event { long long step; int uid, id; std::string raw; };
     std::vector<std::pair<long long, int>> spawnReach;   // (step, trigger uid) of every spawn-triggered trigger the shadow does NOT run that its spawn chain reached (a report; the camera triggers' fire ticks)
+    // --shadowcamfire: (step, uid) of every call of a watched object by the spawn chain; watch_ = uid -> key 87 (without it the object is spawned once)
+    std::vector<std::pair<long long, int>> watchReach;
+    SharedConst<std::unordered_map<int, bool>> watch_;
+    std::set<int> watchOnce_;
+    void watchSpawn(int uid, bool multi) { watch_.mut()[uid] = multi; }
+    // The offset from an object's position to the centre of its box (GameObject::getBoxOffset), by object index; only the objects where it is not 0. ObjState::x / y are box centres; GD turns and scales positions
+    // (processRotationActions 0x334450 and the scale pass 0x335280 read m_positionX / Y of the member and of the centre object) and the offset does not turn with the object (getObjectRect, updateOrientedBox).
+    SharedConst<std::unordered_map<size_t, std::pair<double, double>>> boxOff_;
+    void setBoxOffset(int uid, double dx, double dy) {
+        if (dx == 0.0 && dy == 0.0) return;
+        const auto it = byUid.find(uid);
+        if (it != byUid.end()) boxOff_.mut()[it->second] = {dx, dy};
+    }
+    std::pair<double, double> boxOffsetOf(size_t i) const {
+        if (boxOff_->empty()) return {0.0, 0.0};
+        const auto it = boxOff_->find(i);
+        return it == boxOff_->end() ? std::pair<double, double>{0.0, 0.0} : it->second;
+    }
     std::vector<std::pair<long long, int>> spawnFires;   // (step, trigger uid) of every spawn-triggered trigger the shadow's own spawn chain fired
+    long long timerSpawns = 0;   // the groups a timer's stop spawned (a report)
+    size_t timersHeld() const { return timers_.size(); }
+    double timerTimeForTest(int item) const { const auto it = timers_.find(item); return it == timers_.end() ? -1.0 : it->second.time; }
     std::vector<Event> events;   // fired triggers that act on the player (Teleport), in firing order
-    struct GravChange { long long step; int player; double value; int uid; };
+    struct GravChange { long long step; int player; double value; int uid; bool late = false; };   // late: fired by a touch call of the step's own pass (touchCall_: a Toggle Orb the body fired, a touch trigger), at once: the game has the value before the next update's move
     std::vector<GravChange> gravChanges;
     struct CtrlChange { long long step; int player; bool disabled; };
     std::vector<CtrlChange> ctrlChanges;
     bool playerHidden = false;
     std::vector<std::pair<long long, bool>> hiddenChanges;   // (step it fired in, hidden afterwards)
+    // T221 (print only): how many elements the containers a copy of this shadow has to duplicate hold, by group: 0 events + gravChanges + ctrlChanges + hiddenChanges (the public histories), 1 spawnFires + spawnReach,
+    // 2 the step-keyed maps (evAt_, gtogAt_, touchAt_, itemAt_, spawnAt_) counted by their entries, 3 pending_ + cmds_ + evListen_, 4 the keyed tables (areaDefs_, areaEdits_, areaTrans_, areaEO_, seq_, itemCount_, countReg_, groupBit).
+    void copyCensus(long long* v) const {
+        v[0] = (long long)(events.size() + gravChanges.size() + ctrlChanges.size() + hiddenChanges.size());
+        v[1] = (long long)(spawnFires.size() + spawnReach.size());
+        v[2] = (long long)(evAt_.size() + gtogAt_.size() + touchAt_.size() + itemAt_.size() + spawnAt_.size());
+        v[3] = (long long)(pending_.size() + cmds_.size() + evListen_.size());
+        v[4] = (long long)(areaDefs_.size() + areaEdits_.size() + areaTrans_.size() + areaEO_.size() + seq_.size() + itemCount_.size() + countReg_.size() + groupBit.size());
+    }
 
     // ---- loading -------------------------------------------------------------------------------------------------------------------------------
     // `rank` = the object's place in the level's own object order (objgroups.txt's line): the first member of a group (tryGetObject, a Rotate's centre) is the lowest rank, whatever order the objects were added in
@@ -247,6 +339,7 @@ public:
         objs.push_back(o);
     }
     void setGroupBit(int g, bool on) { groupBit[g] = on; }
+    void setOrderedSpawnMembers(int g, std::vector<OrderedSpawnMember> list) { orderedSpawnMembers_.mut()[g] = std::move(list); }
     // (dptest) an item's number written as a Pickup would write it, and an item put in / taken out of the persistent set as an Item Persist would
     void setItemForTest(int item, int n) { updateCountForItem(item, n); }
     void setPersistForTest(int item, bool on) { if (on) persistItems_.insert(item); else persistItems_.erase(item); }
@@ -255,13 +348,37 @@ public:
         const auto it = byUid.find(uid);
         if (it != byUid.end()) objs.mut(it->second).noOwnRot = (type == 0 || type == 21 || type == 25);
     }
-    // a Random (1912) the loader found in the level string: its chance (key 10) and the order to run it (before finish())
-    void markRandom(int uid, double chance) { for (TrigDef& t : trigs_.mut()) if (t.uid == uid && t.id == 1912) { t.randOk = true; t.randChance = chance; } }
+    // a Random (1912) the loader found in the level string: its chance (key 10) and the order to run it (before finish()). `fixedOnly` (the trigger LCG is not run: --trigshadowopts random off, or the level has draws the shadow
+    // does not make): only a Random whose side does not depend on the number drawn is run. [R] 22091 EffectGameObject::triggerObject (base+0x647bf0), case 0x778: the seed steps, then the group is the false one (key 71) when
+    // chance < ((seed >> 16) & 0x7fff) / 32767.0f * 100.0f, else the true one (key 51); the right side is at most 100, so a chance of 100 or more takes the true group on every draw, and a chance below 0 the false one. A chance
+    // of 0 is not one of these: the draw 0 gives 0 < 0, false, the true group.
+    void markRandom(int uid, double chance, bool fixedOnly = false) {
+        const bool fixed = (float)chance >= 100.0f || (float)chance < 0.0f;
+        if (fixedOnly && !fixed) return;
+        for (TrigDef& t : trigs_.mut()) if (t.uid == uid && t.id == 1912) { t.randOk = true; t.randChance = chance; t.randFixed = fixedOnly; }
+    }
+    void enableSpawnDelayRng() {
+        spawnDelayRng_ = true;
+        for (TrigDef& t : trigs_.mut()) if (t.id == 1268 && t.srange != 0.f) t.randOk = true;
+    }
+    void disableTriggerRng() {
+        spawnDelayRng_ = drawOnFollow = rngPinFirst_ = false;
+        for (TrigDef& t : trigs_.mut()) if (isTriggerRngDraw(t)) {
+            t.randOk = false;
+            modelled_.erase(t.uid);
+        }
+    }
     void addTrigger(const TrigDef& t) { trigs_.push_back(t); if (!t.remapTo.empty()) anyRemap_ = true; }
     // (the live path, before finish()) the touch Toggle Blocks (1594) the caller's own touch table keeps as boxes -- one that switches its group on when the button is down inside it, or off -- as the Events it hands over
     // fire them: uid -> 1 (on) / 0 (off). Only these are run (togon is what kindRuns asks for); a 1594 the caller does not keep as a box is never given an Event, so running it would leave its group where it started.
     // A value 2 = a box the caller keeps whose way the caller does not know (the activators / --boxoff (removed) tests left it out because its group holds a chain they do not follow): the trigger's own Activate Group column
     // decides, and the shadow runs the chain (toggleGroupTriggered switches the group on and spawns it, as GD's 1594 does).
+    // a Timer (3614) the loader found the keys of and may run (before finish(): kindRuns asks tmOk)
+    void setTimer(int uid, int item, double start, double stop, bool stopOn, bool dontOverride, bool ignoreTW, bool startPaused, float mod) {
+        for (TrigDef& t : trigs_.mut()) if (t.id == 3614 && t.uid == uid) {
+            t.tmOk = true; t.tmItem = item; t.tmStart = start; t.tmStop = stop; t.tmStopOn = stopOn; t.tmDontOverride = dontOverride; t.tmIgnoreTW = ignoreTW; t.tmStartPaused = startPaused; t.tmMod = mod;
+        }
+    }
     void setToggleBoxes(const std::map<int, int>& boxes) {
         for (TrigDef& t : trigs_.mut()) if (t.id == 1594 && t.touch) {
             const auto it = boxes.find(t.uid);
@@ -285,10 +402,11 @@ public:
     static bool kindRuns(const TrigDef& t, bool touchFed = false, bool recordComplete = false, bool chanModel = false, bool evFed = false) {
         // the game's record (trigfire.csv) is made at EffectGameObject::triggerObject: a Spawn (1268) and a Stop (1616) have their own override and are never in it (0 of 571,155 rows), so a touch-triggered one has no event to be fired from
         // (a record made with the hooks of the overriding classes -- a `via` column -- holds them: recordComplete)
-        if ((t.touch && (!touchFed || (!recordComplete && (t.id == 1268 || t.id == 1616)))) || (t.chan != 0 && !t.spawn && !chanModel)) return false;   // a channel only gates the crossing array: spawnObject 0x3227a0 has no channel test, and the record fires spawn-triggered channelled triggers (Stop 71702 of c145493833)
+        if ((t.touch && (!touchFed || (!recordComplete && (t.id == 1268 || t.id == 1616)))) || (t.chan != 0 && !t.spawn && !chanModel)) return false;   // a channel only gates the crossing array: spawnObject 0x3227a0 has no channel test, and the record fires spawn-triggered channelled triggers (Stop 71702 of c<custom>)
         switch (t.id) {
             case 901: return (!t.lockCam || t.camLockOk) && t.dirDist == 0.0 && (t.center == 0 || (t.mvtgt && !t.dynmode));   // a centre group on a Move is the Move-To's destination (moveToOf); the dynamic one follows the objects every step: not run
             case 1049: return true;
+            case 1347: return t.followOk;
             case 1594: return t.touch && t.togon >= 0;   // a Pickup (collectible) trigger: on a touch of its own object it switches its target group on / off (togon = its Activate Group column)
             case 1346: return !t.lockCam && !t.lockPlayer;
             case 1935: case 1612: case 1613: case 2899: case 2900: case 2066: case 3022: case 1616: return true;
@@ -297,7 +415,8 @@ public:
             case 3024: return t.areaStopOk;
             case 1815: return t.collOk;    // a Collision trigger: registered when it fires, checked every step (stepCollisions)
             case 3620: return t.itemCmp;   // trigger objects whose Item Compare reads a value the shadow does not have are left to the record (not vouched for)   // needs the Areas' effect ids (areafx.txt)
-            case 1268: return (!t.remap || t.remapOk) && !t.sord && !t.silent;
+            case 1268: return spawnDelayKnown(t) && (!t.remap || t.remapOk) && !t.sord && !t.silent;
+            case 3614: return t.tmOk;
             case 3607: return t.seqOk;
             case 3604: return evFed && t.evOk;
             case 1912: case 2068: return t.randOk;
@@ -325,16 +444,24 @@ public:
     void addTouchEvent(long long step, int uid, bool late = false) { touchAt_[step].push_back(uid); touchFed_ = true; if (late) lateAt_.insert({step, uid}); }   // late: the call was made in the button phase (a Toggle Orb's push), after the collision pass   // one call at a time, for a caller that decides the touches while it steps (trig_replay --selftouch)
     // A touch call learned AFTER the step it belongs to has run (the live search sees a call in the state the pass produced, one layer later): the fire() that fireTouch(t) makes inside step t, made at once, with
     // the step's own tick and x still in curTick_ / curPx_. The command it starts then has its first (zero) step in the next step, as it has when the call is fed in time.
-    void fireTouchLate(int uid) {
+    // `button`: the call was made in the button phase (see fireTouch): the step's updateSpawnTriggers ran before it in the game, so a Spawn it queued does not take that step's dt.
+    void fireTouchLate(int uid, bool button = false) {
         if (!touchFed_) return;
         const auto ti = trigByUid_.find(uid);
         if (ti == trigByUid_.end()) return;
         const TrigDef x = trigs_[ti->second];
         if (!x.touch || !modelled_.count(x.uid)) return;
+        if (g_touchCallLog) { const auto bl = byUid.find(x.uid); std::printf("touchcall: step=%lld uid=%d own_on=%d skipped=%d late=1\n", curTick_, x.uid, (bl != byUid.end() && objs[bl->second].on()) ? 1 : 0, (g_touchOwnOff && bl != byUid.end() && !objs[bl->second].on()) ? 1 : 0); }
+        if (g_touchOwnOff) { const auto bo = byUid.find(x.uid); if (bo != byUid.end() && !objs[bo->second].on()) { g_touchOwnOffSkipped.fetch_add(1, std::memory_order_relaxed); return; } }   // --touchownoff
         const size_t had = pendLen_;
+        curLate_ = button;
+        touchCall_ = true;
         fire(x);
+        touchCall_ = false;
+        curLate_ = false;
+        if (button) return;
         // The call belongs to step curTick_, whose delayed spawns have already counted down (updateSpawns runs after the crossed triggers fired, spawnPhase 2). A Spawn this call queued would have counted
-        // that step's dt in the game (a touch trigger fires before the step's updateSpawnTriggers), so it takes it now: without it an ordered spawn's delay ran one step long (c127327304 Spawn 608: Move 610
+        // that step's dt in the game (a touch trigger fires before the step's updateSpawnTriggers), so it takes it now: without it an ordered spawn's delay ran one step long (c<custom> Spawn 608: Move 610
         // started one step late, the touch-fired group 5 orders its Moves by x / 311.58 s).
         if (spawnPhase == 2 && pendLen_ > had) updateSpawns(had);
     }
@@ -353,7 +480,7 @@ public:
             for (size_t i = 0; i < n; ++i) {
                 if (evListen_[i].ev != ev || evListen_[i].key != key) continue;
                 const EvListener L = evListen_[i];
-                const int keepSp = curSpawnUid_; const RemapKeys keepR = curRemap_;
+                const int keepSp = curSpawnUid_; const SpawnRemap keepR = curRemap_;
                 curSpawnUid_ = L.trigUid; curRemap_ = L.remap;
                 spawnGroup(L.target, false, 0.0);
                 curRemap_ = keepR; curSpawnUid_ = keepSp;
@@ -371,6 +498,15 @@ public:
     }
     void endEventStep() { evDone_.clear(); }   // a caller that raises the events of several steps one after another (TrigLive::feedEvents): each step's (event, key) stamps are its own
     long long eventsRaised = 0;   // the listener calls made (a report)
+    // --collevent: player 1's contact with the blocks of ID `blockId` started (enter) or ended. addPlayerContact files one under a step the timeline has not run (applied at that step's end); playerContactLate applies
+    // one after its step has run, a Spawn it queued counting that step's dt, as raiseEventLate does.
+    void addPlayerContact(long long step, int blockId, bool enter) { collAt_[step].push_back({blockId, enter}); }
+    void playerContactLate(int blockId, bool enter) {
+        const size_t had = pendLen_;
+        playerContact(blockId, enter);
+        if (spawnPhase == 2 && pendLen_ > had) updateSpawns(had);
+    }
+    long long contactCalls = 0;   // the actions run by a contact (a report)
     void setMultiMap(const std::unordered_map<int, bool>& m) { multiMap_ = m; }
     void setAreaEffectIds(const std::unordered_map<int, int>& m) { areaFx_ = m; }
     // every Edit Area row of areaedit.txt (also the ones the shadow does not run): uid -> (target, useEffect); useEffect = `target` is an Area effect id (EnterEffectInstance), not a group
@@ -397,6 +533,7 @@ public:
     // button phase of the tick, its toggleGroupTriggered before the next step's updateSpawns / commands), which is where the timeline is between two steps, so it is made now, with nothing to catch up on.
     void toggleGroupLate(int group, bool on, int uid) {
         if (!gtogFed_) return;
+        SpawnPhaseScope phase(spawnDedupePhase_, SpawnPhase::NextHead);
         toggleGroupTriggered(group, on, uid);
         ++groupToggleFed;
     }
@@ -424,14 +561,38 @@ public:
     // leaves the coverage like a Pulse does
     std::unordered_set<int> noopUids_;
     void addNoopTrigger(int uid) { noopUids_.insert(uid); }
+    long long contactUncovered = 0;   // (--collevent)
+    std::vector<std::pair<int, int>> noopIndex_;   // (--noopeditcover) the noop Areas with their target-group index
+    void noteNoopIndex(int uid, int index) { noopIndex_.push_back({uid, index}); }
+    void takeEditedNoops() {   // (--noopeditcover; before anything reads noopUids_ in finish)
+        long long n = 0;
+        for (const auto& na : noopIndex_) {
+            const auto bi = byUid.find(na.first);
+            if (!noopUids_.count(na.first) || bi == byUid.end()) continue;
+            bool hit = false;
+            for (const TrigDef& t : trigs_) {
+                if (t.id < 3011 || t.id > 3015) continue;
+                const auto* ei = editInfoOf(t);
+                if (ei && ei->second) { const auto fx = areaFx_.find(na.first); hit = hit || (fx != areaFx_.end() && (fx->second == ei->first || ei->first <= 0)); }
+                else for (int g : objs[bi->second].groups) hit = hit || g == t.target;
+            }
+            if (!hit) continue;
+            noopUids_.erase(na.first); addUncoveredArea(na.first, na.second); ++n;
+        }
+        std::printf("trigshadow: --noopeditcover: %lld Area(s) without a displacement that an Edit Area can reach, taken as not run\n", n);
+    }
     bool ignT(const TrigDef& t) const { return ign(t.id) || (!noopUids_.empty() && noopUids_.count(t.uid) > 0); }
 
     static bool namesGroup(const TrigDef& y, int g) { for (const auto& e : y.seqTargets) if (e.first == g) return true; return false; }   // a Sequence names the groups of its list
+    // does activator y name group g (the group it starts, or for the ids that have them its centre group / its list)?
+    static bool activates(const TrigDef& y, int g) { return g == y.target || ((y.id == 3620 || y.id == 3609 || y.id == 1912) && g == y.center) || ((y.id == 3607 || y.id == 2068) && namesGroup(y, g)); }
+    static bool isActivator(int id) { static const std::set<int> k = {3620, 1268, 1611, 1811, 1815, 1817, 1912, 2068, 3604, 3607, 3608, 3609, 3614, 3615, 1595, 1594, 1598, 1614, 3640, 3643}; return k.count(id) > 0 && !(g_shadowParticle && id == 3608); }
     // the triggers the shadow runs, and the groups it cannot vouch for (anything else a trigger acts on)
     void finish() {
         if (!multiMap_.empty()) for (TrigDef& x : trigs_) { const auto mi = multiMap_.find(x.uid); if (mi != multiMap_.end()) x.multi = mi->second; }
         for (auto& kv : members)
             std::stable_sort(kv.second.begin(), kv.second.end(), [&](size_t a, size_t b) { return objs[a].rank < objs[b].rank; });
+        if (g_noopEditCover) takeEditedNoops();
         // what the shadow runs: the crossed triggers of a known kind, then the spawn-triggered ones whose every activator (a Spawn / Count / Collision ... naming a group the trigger is in) is itself run
         for (size_t i = 0; i < trigs_.size(); ++i) trigByUid_.mut()[trigs_[i].uid] = i;
         if (spawnModel) {
@@ -440,15 +601,36 @@ public:
             for (const TrigDef& t : trigs_) if (kindRuns(t) && !t.spawn && t.id != 1268) modelled_.insert(t.uid);
         }
         if (gtogFed_) for (const TrigDef& t : trigs_) if (t.id == 1595 && (gtogTaps_.empty() || gtogTaps_.count(t.uid))) modelled_.insert(t.uid);   // its on / off calls are handed over (addGroupToggleEvent)
-        for (const TrigDef& t : trigs_)   // an ordered Spawn is run only when the group it spawns keeps the level's order (no order value, no channel on the triggers in it)
-            if (t.id == 1268 && t.sordd && modelled_.count(t.uid)) {
-                const auto m = members.find(t.target);
-                if (m != members.end())
-                    for (size_t i : m->second) {
-                        const auto ti = trigByUid_.find(objs[i].uid);
-                        if (ti != trigByUid_.end() && (trigs_[ti->second].ord != 0 || trigs_[ti->second].chan != 0)) { modelled_.erase(t.uid); break; }
-                    }
+        // An ordered Spawn is run only when the order of the group it spawns is known. GJBaseGameLayer::spawnGroup (0x322370) hands the group's array as it stands to the ordered body (FUN_140322560), which
+        // has no channel or order test: the first spawnable trigger of the array runs at once and gives x0, each later one waits (x - x0) / 311.58 s, at once when that is not positive. What the array's
+        // order is when the triggers carry an order value or a channel is not read (LevelTools::sortChannelOrderObjects sorts trigger lists by them; whether a group's array follows is open), so such a
+        // group is run only when the order cannot matter to the delays: every trigger in it stands at one x, and then every delay is zero, as in a plain Spawn (a custom level's chain to a Teleport:
+        // an ordered Spawn of three channel-5 triggers at one x).
+        auto checkOrderedGroup = [&](const TrigDef& t, int g) {   // (g: the Spawn's group, or one a remap key turns it into)
+            if (!t.sordd || !modelledT(t)) return;
+            const auto m = members.find(g);
+            if (m == members.end()) return;
+            bool keyed = false, oneX = true, have = false; double x0 = 0.0;
+            for (size_t i : m->second) {
+                const auto ti = trigByUid_.find(objs[i].uid);
+                if (ti == trigByUid_.end()) continue;
+                const TrigDef& gt = trigs_[ti->second];
+                if (gt.ord != 0 || gt.chan != 0) keyed = true;
+                if (!have) { x0 = gt.cx; have = true; } else if (gt.cx != x0) oneX = false;
             }
+            if (keyed && !oneX && !g_ordKeyedX) modelled_.erase(t.uid);   // --ordkeyedx: the order is x whatever the keys say
+        };
+        std::map<int, std::set<int>> remappedSpawners;
+        for (const TrigDef& sp : trigs_) {
+            if (sp.id != 1268) continue;
+            checkOrderedGroup(sp, sp.target);
+            if (sp.remapTo.empty()) continue;
+            forSpawnRemap(sp, [&](const TrigDef& t, int g, bool centre) {
+                if (centre || t.id != 1268 || !t.spawn) return;
+                remappedSpawners[g].insert(t.uid);
+                checkOrderedGroup(t, g);
+            });
+        }
         for (const TrigDef& t : trigs_)   // a Stop by control ID is not run; a pause / resume of a group that holds an Area trigger is not run either (an Area instance's pause is not ported)
             if (t.id == 1616 && modelled_.count(t.uid)) {
                 bool bad = t.stopCtrl;
@@ -464,7 +646,6 @@ public:
             }
         if (unknownActivators)   // an activator (Advanced Random, Random, Sequence ...) the trigger dump does not list may spawn any group: no spawn-triggered trigger is vouched for
             for (const TrigDef& x : trigs_) if (x.spawn) modelled_.erase(x.uid);
-        static const std::set<int> kActivators = {3620, 1268, 1611, 1811, 1815, 1817, 1912, 2068, 3604, 3607, 3608, 3609, 3614, 3615, 1595, 1594, 1598, 1614, 3640, 3643};
         for (bool changed = true; changed;) {
             changed = false;
             for (const TrigDef& x : trigs_) {
@@ -472,15 +653,35 @@ public:
                 const auto bi = byUid.find(x.uid);
                 bool ok = bi != byUid.end();   // a trigger in no group (the shadow only keeps grouped objects) is never spawned by anything: nothing can fire it, so nothing is waited for
                 if (!ok) continue;
+                for (int g : objs[bi->second].groups) {
+                    const auto it = remappedSpawners.find(g);
+                    if (it == remappedSpawners.end()) continue;
+                    for (int uid : it->second)
+                        if (!modelled(uid)) { ok = false; spawnBlockers_.mut()[x.uid].insert(1268); break; }
+                    if (!ok) break;
+                }
                 if (ok)
                     for (const TrigDef& y : trigs_) {
-                        if (!kActivators.count(y.id) || modelled_.count(y.uid)) continue;
-                        for (int g : objs[bi->second].groups) if (g == y.target || ((y.id == 3620 || y.id == 3609 || y.id == 1912) && g == y.center) || ((y.id == 3607 || y.id == 2068) && namesGroup(y, g))) { ok = false; spawnBlockers_.mut()[x.uid].insert(y.id); break; }
+                        if (!isActivator(y.id) || modelled_.count(y.uid)) continue;
+                        for (int g : objs[bi->second].groups) if (activates(y, g)) { ok = false; spawnBlockers_.mut()[x.uid].insert(y.id); break; }
                         if (!ok) break;
                     }
                 if (!ok) { modelled_.erase(x.uid); changed = true; }
             }
+            if (spawnDelayRng_) {
+                // Missing even one trigger draw changes all later sampled delays.
+                bool missingDraw = spawnFedOn_ && spawnFedMode_ == 2;
+                for (const TrigDef& t : trigs_)
+                    if (isTriggerRngDraw(t) && !modelledT(t)) { missingDraw = true; break; }
+                if (missingDraw) {
+                    std::printf("random: a trigger RNG call is not covered; using no predicted RNG draws\n");
+                    disableTriggerRng();
+                    changed = true;
+                }
+            }
         }
+        // Native update (RVA 0x340cf5 before 0x341334): run the queue before a crossing can enqueue a new delay.
+        if (spawnDelayRng_) spawnPhase = 0;
         if (spawnFedOn_) {   // why each spawn-triggered trigger the shadow cannot run is waited for in vain (before it is handed to the record): the activators it cannot run, a report
             auto actName = [](const TrigDef& y) -> std::string {
                 switch (y.id) {
@@ -496,15 +697,18 @@ public:
                 const auto bi = byUid.find(x.uid);
                 if (bi != byUid.end())
                     for (const TrigDef& y : trigs_) {
-                        if (!kActivators.count(y.id) || modelled_.count(y.uid)) continue;
+                        if (!isActivator(y.id) || modelled_.count(y.uid)) continue;
                         for (int g : objs[bi->second].groups) if (g == y.target || ((y.id == 3607 || y.id == 2068) && namesGroup(y, g))) { r.insert(actName(y)); break; }
                     }
+                const auto blockers = spawnBlockers_.find(x.uid);
+                if (blockers != spawnBlockers_.end() && blockers->second.count(1268) && r.empty()) r.insert("remap");
                 if (r.empty()) r.insert("other");
             }
         }
         if (spawnFedOn_)   // the triggers the shadow cannot wait for are fired from the record; a Spawn whose own start the shadow does not run only starts triggers that are fired from the record too
             for (const TrigDef& t : trigs_) {
                 if (t.chan != 0 && !chanModel_) continue;   // (a spawn-triggered trigger of any channel runs: spawnObject has no channel test, and a Rotate Gameplay among them is what switches the channel back)
+                if (t.id == 1268 && !spawnDelayKnown(t)) continue;   // the recorded call tick does not give its sampled delay
                 if (t.spawn) {
                     // (a Stop is not in the record: a spawn-triggered one is run only when its activators are run)
                     if ((t.id == 1268 || (kindRuns(t, true, recordComplete_, chanModel_, evFed_) && (recordComplete_ || t.id != 1616))) && (spawnFedMode_ == 2 || !modelled_.count(t.uid) || (t.id == 901 && t.mvtgt))) { fedSpawn_.insert(t.uid); modelled_.insert(t.uid); }   // (a Move-To reads where the player is when it fires: the step of the record, not the shadow's own chain's)
@@ -544,7 +748,7 @@ public:
                 }
             }
         }
-        for (const TrigDef& t : trigs_) if (!ign(t.id) && modelled_.count(t.uid) && (t.id == 901 || t.id == 1346 || t.id == 1049 || t.id == 1594 || t.id == 2067 || t.id == 1611 || t.id == 1811 || t.id == 3006 || t.id == 3008 || (gtogFed_ && t.id == 1595))) { if (t.target) modelledTargets_.insert(t.target); if (t.center) modelledTargets_.insert(t.center); }
+        for (const TrigDef& t : trigs_) if (!ign(t.id) && modelled_.count(t.uid) && (t.id == 901 || t.id == 1346 || t.id == 1347 || t.id == 1049 || t.id == 1594 || t.id == 2067 || t.id == 1611 || t.id == 1811 || t.id == 3006 || t.id == 3008 || (gtogFed_ && t.id == 1595))) { if (t.target) modelledTargets_.insert(t.target); if (t.center) modelledTargets_.insert(t.center); }
         std::set<int> other;
         for (const TrigDef& t : trigs_) {
             if (ignT(t)) continue;
@@ -563,35 +767,18 @@ public:
                 for (const auto& kv : areaDefs_) { const auto fx = areaFx_.find(kv.first); if (fx == areaFx_.end() || fx->second == t.target) other.insert(kv.second.target); }
                 continue;
             }
+            if (seenToFire(t)) { lateTrig_.mut().insert(t.uid); continue; }
             other.insert(t.target);
             // a Follow (1347) only READS its leader group (key 71, `center`): the objects of that group are not what the trigger moves. a custom level group 108 (603 objects, a Transform about the main object 23385 the
             // shadow runs) was "not covered" because a Follow of group 681 names it as its leader, so its Transform was not supplied and the blocks it scales stood still: window 5000 left the game at 5274.
             if (t.center && t.id != 1347) other.insert(t.center);
         }
-        // a Spawn with a group remap hands the triggers it spawns other groups than the ones the table names: a trigger that is not run, in what such a Spawn spawns, acts on the NEW group of the key that names its target
-        // or centre (the table only holds the old one, so the new group would pass for covered). The keys of the Spawns met on the way (a nested Spawn) count as well: a superset, never less.
+        // Do not vouch for a remapped target or centre of a trigger the shadow cannot run.
         for (const TrigDef& sp : trigs_) {
             if (sp.id != 1268 || sp.remapTo.empty()) continue;
-            RemapKeys keys = sp.remapTo;
-            std::set<int> seenG;
-            std::vector<int> work{sp.target};
-            std::vector<const TrigDef*> unrun;
-            while (!work.empty()) {
-                const int g = work.back();
-                work.pop_back();
-                if (!seenG.insert(g).second) continue;
-                const auto m = members.find(g);
-                if (m == members.end()) continue;
-                for (size_t oi : m->second) {
-                    const auto ti = trigByUid_.find(objs[oi].uid);
-                    if (ti == trigByUid_.end()) continue;
-                    const TrigDef& y = trigs_[ti->second];
-                    if (y.id == 1268) { work.push_back(y.target); keys.insert(keys.end(), y.remapTo.begin(), y.remapTo.end()); }
-                    if (!ignT(y) && !modelledT(y)) unrun.push_back(&y);
-                }
-            }
-            for (const TrigDef* y : unrun)
-                for (const auto& kv : keys) if ((y->target == kv.first && y->target) || (y->center == kv.first && y->center)) other.insert(kv.second);
+            forSpawnRemap(sp, [&](const TrigDef& t, int g, bool) {
+                if (!ignT(t) && !modelledT(t)) other.insert(g);
+            });
         }
         // a trigger that is not run and acts on the group an Area Move trigger sits in (an Edit Area, a Pause / Resume, a Stop that is not plain ...) changes what that Area does to its objects:
         // those objects are not vouched for either. A plain Stop is run (fire() ends the Area); a Toggle of the group is read from the Area trigger's own counter.
@@ -612,11 +799,64 @@ public:
             for (const auto& ua : uncoveredAreas_) {
                 if (ua.second < 1) continue;
                 curUa = ua.first;
+                { const auto ti = trigByUid_.find(ua.first);
+                  if (ti != trigByUid_.end() && seenToFire(trigs_[ti->second])) {
+                      std::vector<int>& v = lateAreaObjs_.mut()[ua.first];
+                      for (int ai : {ua.second - 1, ua.second}) { const auto ar = areaArrays_.find(ai); if (ar != areaArrays_.end()) v.insert(v.end(), ar->second.begin(), ar->second.end()); }
+                      const auto dk = areaDicts_.find(ua.second + 1);
+                      if (dk != areaDicts_.end()) for (const auto& kv : dk->second) v.insert(v.end(), kv.second.begin(), kv.second.end());
+                      lateTrig_.mut().insert(ua.first);
+                      continue;
+                  } }
                 for (int ai : {ua.second - 1, ua.second}) { const auto ar = areaArrays_.find(ai); if (ar != areaArrays_.end()) for (int u : ar->second) addUid(u); }
                 const auto dk = areaDicts_.find(ua.second + 1);
                 if (dk != areaDicts_.end()) for (const auto& kv : dk->second) for (int kid : kv.second) addUid(kid);
             }
         }
+        // a Follow moves its target by its leader's movement: with a leader the shadow cannot vouch for, the target is not vouched for either (a chain of Follows: until nothing changes)
+        for (bool more = true; more;) {
+            more = false;
+            for (const TrigDef& t : trigs_) {
+                size_t li = 0;
+                if (t.id != 1347 || !modelledT(t) || other.count(t.target) || !centreIndex(t.center, t.ctrCol, t.ctrObj, li)) continue;
+                bool bad = !uncoveredObjs_.empty() && uncoveredObjs_.count(objs[li].uid) > 0;
+                for (int g : objs[li].groups) bad = bad || other.count(g) > 0;
+                if (bad) { other.insert(t.target); more = true; }
+            }
+            if (g_collEvent) {   // a P1 Collision trigger reads its blocks' places: with a block the shadow cannot vouch for, the trigger's target is not vouched for
+                for (const TrigDef& t : trigs_) {
+                    if (t.id != 1815 || !t.collPlayer || !modelledT(t) || other.count(t.target)) continue;
+                    bool bad = false;
+                    for (const CollBlock& b : collBlocks) {
+                        if (b.blockId != t.collB) continue;
+                        const auto bi = byUid.find(b.uid);
+                        if (bi == byUid.end()) continue;
+                        bad = bad || (!uncoveredObjs_.empty() && uncoveredObjs_.count(b.uid) > 0);
+                        for (int g : objs[bi->second].groups) bad = bad || other.count(g) > 0;
+                    }
+                    if (bad) { other.insert(t.target); ++contactUncovered; more = true; }
+                }
+            }
+            if (g_areaCentreCover) {   // (in the same fixed point: an object taken out here may be another Area's centre or a Follow's leader)
+                for (const auto& kv : areaDefs_) {
+                    const AreaDef& a = kv.second;
+                    if (a.special != 0 || !modelled_.count(kv.first)) continue;
+                    const auto cm = members.find(a.center);
+                    if (cm == members.end() || cm->second.empty()) continue;
+                    const size_t c = cm->second.front();
+                    bool bad = !uncoveredObjs_.empty() && uncoveredObjs_.count(objs[c].uid) > 0;
+                    for (int g : objs[c].groups) bad = bad || other.count(g) > 0;
+                    if (!bad) continue;
+                    auto addUid = [&](int uid) { if (uncoveredObjs_.insert(uid).second) { uncoveredObjBy_.emplace(uid, kv.first); ++areaCentreTaken; more = true; } };
+                    if (a.index < 1) { const auto m = members.find(a.target); if (m != members.end()) for (size_t i : m->second) addUid(objs[i].uid); continue; }
+                    for (int ai : {a.index - 1, a.index}) { const auto ar = areaArrays_.find(ai); if (ar != areaArrays_.end()) for (int u : ar->second) addUid(u); }
+                    const auto dk = areaDicts_.find(a.index + 1);
+                    if (dk != areaDicts_.end()) for (const auto& pk : dk->second) for (int u : pk.second) addUid(u);
+                }
+            }
+        }
+        if (g_collEvent && contactUncovered) std::printf("trigshadow: --collevent: %lld P1 Collision trigger(s) with a block out of coverage: their target group is too (what that group goes on to spawn is not followed)\n", contactUncovered);
+        if (g_areaCentreCover) std::printf("trigshadow: --areacentrecover: %lld object(s) out of coverage through an Area's uncovered centre object\n", areaCentreTaken);
         other_ = other;
         for (int g : other) uncoveredGroups_.insert(g);
         // the array: unchannelled triggers that are not touch / spawn, (int(x), uid)
@@ -625,9 +865,9 @@ public:
         // LevelTools::sortChannelOrderObjects: each channel's direction is the one of the FIRST (uid order) 2900 that switches to it; the bucket is sorted by ord, then the axis coordinate cut to an int, then uid
         std::map<int, std::pair<int, int>> chanDir;   // channel -> (uid, direction) of the first switcher
         for (const TrigDef& y : trigs_)
-            if (y.id == 2900 && y.rgSwarm && y.rgSwch >= 0) {
+            if (y.id == 2900 && y.rgSwarm && y.rgSwch >= 0 && !(g_chanDirPlain && (y.touch || y.spawn))) {   // --chandirplain: only a plain one is in the game's array
                 const auto di = chanDir.find(y.rgSwch);
-                if (di == chanDir.end() || y.uid < di->second.first) chanDir[y.rgSwch] = std::make_pair(y.uid, y.rgDir);
+                if (di == chanDir.end() || y.uid < di->second.first) chanDir[y.rgSwch] = std::make_pair(y.uid, g_chanDirPlain && y.rgSortDir ? y.rgSortDir : y.rgDir);   // (--chandirplain: the object's own orientation, as the game reads it; the ground direction where the dump has no rotation)
             }
         for (auto& kv : chanQ_) {
             const auto di = chanDir.find(kv.first);
@@ -642,6 +882,22 @@ public:
         }
     }
     const std::vector<TrigDef>& triggers() const { return trigs_; }
+    // --hazrandomunknown (constants.hpp): the uids of the objects in the target group of a Toggle that switches OFF (togon != 1), spawn-triggered, that the shadow does not run because a Random / Advanced Random that names its group is not run.
+    std::vector<int> randomOffUids() const {
+        std::set<int> gs;
+        for (const TrigDef& x : trigs_) {
+            if (x.id != 1049 || !x.spawn || x.togon == 1 || modelled_.count(x.uid)) continue;
+            const auto b = spawnBlockers_.find(x.uid);
+            if (b == spawnBlockers_.end() || !(b->second.count(1912) || b->second.count(2068))) continue;
+            gs.insert(x.target);
+        }
+        std::vector<int> r;
+        for (int g : gs) {
+            const auto m = members.find(g);
+            if (m != members.end()) for (size_t i : m->second) r.push_back(objs[i].uid);
+        }
+        return r;
+    }
     // a channel's crossing triggers in the order checkSpawnObjects reads them (trigshadow_live.hpp crossBuild: the x-crossing split of a layer's groups)
     const std::vector<size_t>* chanQueue(int chan) const { const auto qi = chanQ_.find(chan); return qi == chanQ_.end() ? nullptr : &qi->second; }
     size_t chanCursor(int chan) const { const auto ci = chanIdx_.find(chan); return ci == chanIdx_.end() ? 0 : ci->second; }   // how many of them this timeline has passed
@@ -798,7 +1054,7 @@ public:
         if (bi == byUid.end()) return r;
         if (unknownActivators) r.insert(-1);
         for (const TrigDef& y : trigs_) {
-            if (!kAct.count(y.id) || modelled_.count(y.uid)) continue;
+            if (!kAct.count(y.id) || modelled_.count(y.uid) || (g_shadowParticle && y.id == 3608)) continue;
             for (int g : objs[bi->second].groups) if (g == y.target || ((y.id == 3620 || y.id == 3609 || y.id == 1912) && g == y.center) || ((y.id == 3607 || y.id == 2068) && namesGroup(y, g))) { r.insert(y.id); break; }   // the same rule as finish()'s blocker loop
         }
         return r;
@@ -851,6 +1107,53 @@ public:
     // a partly covered group (supply): may the covered members of group g be supplied while some other member is not? Yes when no group h of a covered member that also holds an uncovered member
     // is read AS A WHOLE by a trigger the shadow runs: a Rotate / Scale / Area Rotate / Area Scale about its own group's centre (the centre of the members, the uncovered ones included, which the shadow does
     // not place), or any trigger that names h as its centre group (a Move-To destination, a Follow leader, a Transform's anchor). A plain Move / Toggle moves each member by the same offset whatever the others do.
+    bool supplyCentre = false;   // --trigsupplycentre
+    bool timeCover = false;   // --shadowtimecover
+    SharedConst<std::set<int>> lateTrig_;                              // unrun triggers whose firing the shadow sees
+    SharedConst<std::unordered_map<int, std::vector<int>>> lateAreaObjs_;   // an unrun Area of those: the objects its target-group arrays reach
+    long long lateFired = 0;
+    long long areaCentreTaken = 0;   // --areacentrecover
+    size_t lateCount() const { return lateTrig_.size(); }
+    bool seenToFire(const TrigDef& t) const {
+        if (!timeCover || t.touch || fedSpawn_.count(t.uid)) return false;
+        if (t.spawn) return spawnSeen(t.uid);
+        return (t.chan == 0 || chanModel_) && byUid.count(t.uid);
+    }
+    // does the shadow's spawn chain see every call of spawn-triggered object uid, run or not (call after finish() has settled modelled_)? Every activator that names a group it is in is run, and no activator that is
+    // not run remaps groups (it may reach any). (spawnBlockers_ lists blockers of the triggers of a kind the shadow runs only, so it cannot answer this for the others.)
+    bool spawnSeen(int uid) const {
+        const auto bi = byUid.find(uid);
+        if (unknownActivators || !spawnModel || bi == byUid.end() || fedSpawn_.count(uid)) return false;
+        for (const TrigDef& y : trigs_) {
+            if (!isActivator(y.id) || modelled_.count(y.uid)) continue;
+            if (y.remap) return false;
+            for (int g : objs[bi->second].groups) if (activates(y, g)) return false;
+        }
+        return true;
+    }
+    void lateFire(const TrigDef& t) {   // the unrun trigger has fired in this timeline: what it works on is no longer the game's from here on
+        ++lateFired;
+        const auto ai = lateAreaObjs_.find(t.uid);
+        if (ai != lateAreaObjs_.end()) for (int u : ai->second) { const auto bi = byUid.find(u); if (bi != byUid.end()) setBlind(bi->second); }
+        for (int g : {t.target, t.id == 1347 ? 0 : t.center}) {
+            if (!g) continue;
+            const auto m = members.find(g);
+            if (m != members.end()) for (size_t i : m->second) setBlind(i);
+        }
+    }
+    // does a Rotate / Scale / Area of target group t.target need that whole group? Not about an outside centre object the shadow places; an Area with no centre group of its own (the player's / the screen's point) reads none
+    bool readsWhole(const TrigDef& t) const {
+        int centre = t.center; bool ctrCol = t.ctrCol; int ctrObj = t.ctrObj;
+        if (t.id == 3006 || t.id == 3008) {
+            const auto ai = areaDefs_.find(t.uid);
+            if (ai == areaDefs_.end() || ai->second.index >= 1) return true;
+            if (ai->second.special != 0) return false;
+            centre = ai->second.center; ctrCol = false;
+        } else if (t.id != 1346 && t.id != 2067) return true;
+        size_t ci = 0;
+        if (centre <= 0 || centre == t.target || !centreIndex(centre, ctrCol, ctrObj, ci)) return true;
+        return !coveredObject(ci);
+    }
     bool partialSupplyOk(int g, int* via = nullptr) const {
         const auto mi = members.find(g);
         if (mi == members.end()) return false;
@@ -866,7 +1169,8 @@ public:
                 if (!hasUncovered) continue;
                 for (const TrigDef& t : trigs_) {
                     if (!modelled_.count(t.uid)) continue;
-                    const bool wholeReader = t.target == h && (t.id == 1346 || t.id == 2067 || t.id == 3006 || t.id == 3007 || t.id == 3008);
+                    bool wholeReader = t.target == h && (t.id == 1346 || t.id == 2067 || t.id == 3006 || t.id == 3007 || t.id == 3008);
+                    if (wholeReader && supplyCentre && !readsWhole(t)) wholeReader = false;
                     if (wholeReader || (t.center == h && t.center != 0)) { if (via) *via = h; return false; }
                 }
                 // A Move-To (a Move with m_useMoveTarget, id 901) reads the position of its target group as a whole (the offset is the destination's place minus the group's own, sampled when it fires:
@@ -891,44 +1195,27 @@ public:
     // switches: the supply hands over the group's on/off as well as its place (dynamics.hpp g_supplyOnHook), for an object the recording knows nothing about.
     std::set<int> moverTargetGroups() const {
         std::set<int> r;
-        const auto mover = [](int id) { return id == 901 || id == 1346 || id == 2067 || id == 3006 || id == 3008 || id == 1049 || id == 1594; };   // 1594: only a touch Toggle Block the live path told the shadow to run (setToggleBoxes) is modelled
+        const auto mover = [](int id) { return id == 901 || id == 1346 || id == 1347 || id == 2067 || id == 3006 || id == 3008 || id == 1049 || id == 1594; };   // 1594: only a touch Toggle Block the live path told the shadow to run (setToggleBoxes) is modelled
         for (const TrigDef& t : trigs_) if (t.target && modelled_.count(t.uid) && mover(t.id)) r.insert(t.target);
-        // a Spawn with a group remap run in the shadow's own chain moves the NEW group of the key that names a spawned Move / Rotate / Scale's target (lv22: Spawn 17647 remap 100:100:443:0 over the
-        // chain of group 436 = Move target 100 -> group 443). The keys of the nested Spawns met on the way count as well (a superset, never less: the tests that follow decide per group).
+        // Include remapped Move / Rotate / Scale targets (lv22: Spawn 17647 remaps Move target 100 to 443).
         for (const TrigDef& sp : trigs_) {
             if (sp.id != 1268 || !sp.remapOk || sp.remapTo.empty()) continue;
-            RemapKeys keys = sp.remapTo;
-            std::set<int> seenG;
-            std::vector<int> work{sp.target};
-            std::vector<const TrigDef*> moved;
-            while (!work.empty()) {
-                const int g = work.back();
-                work.pop_back();
-                if (!seenG.insert(g).second) continue;
-                const auto m = members.find(g);
-                if (m == members.end()) continue;
-                for (size_t oi : m->second) {
-                    const auto ti = trigByUid_.find(objs[oi].uid);
-                    if (ti == trigByUid_.end()) continue;
-                    const TrigDef& y = trigs_[ti->second];
-                    if (y.id == 1268) { work.push_back(y.target); keys.insert(keys.end(), y.remapTo.begin(), y.remapTo.end()); }
-                    if (y.target && modelled_.count(y.uid) && mover(y.id)) moved.push_back(&y);
-                }
-            }
-            for (const TrigDef* y : moved)
-                for (const auto& kv : keys) if (y->target == kv.first) r.insert(kv.second);
+            forSpawnRemap(sp, [&](const TrigDef& t, int g, bool centre) {
+                if (!centre && modelledT(t) && mover(t.id)) r.insert(g);
+            });
         }
         return r;
     }
 
     // ---- one step -----------------------------------------------------------------------------------------------------------------------------
     // `t` = the dump tick this step ends at; `px` = the player's x after the step's update. Call with t = 1, 2, 3, ... in order.
-    // `py` = the player's y (a vertical Area's centre). areaPhase: 1 = the areas run before the triggers fire, so an Area fired in step c first acts in step c+1 (measured: c145493833 0 of 19,001 objects differ; with 0 they differ from the step it fires); 0 = after
+    // `py` = the player's y (a vertical Area's centre). areaPhase: 1 = the areas run before the triggers fire, so an Area fired in step c first acts in step c+1 (measured: c<custom> 0 of 19,001 objects differ; with 0 they differ from the step it fires); 0 = after
     Cam cam;   // this step's camera (the areas use the one of the step before)
     bool floatRotate = true;     // a Rotate is done in float through the cocos transform (processRotationActions); false = the double rotation of the first versions
     std::vector<std::pair<int, int>> unlistedActivators;   // (uid, object id) of every activator object the trigger dump leaves out (--trigshadowtable)
     bool unknownActivators = false;   // the level has trigger objects that start groups (Random / Advanced Random / Sequence ...) with no row in the trigger dump
     bool spawnModel = true;      // Spawn triggers and what they spawn are run (false = the first versions: every spawn-triggered trigger is unvouched for)
+    bool spawnGroupBySource = false;   // GJBaseGameLayer::m_enable22Changes (level kA40)
     int spawnPhase = 2;          // where in a step the delayed spawns count down: 0 before the commands step, 1 after it, 2 after the crossed triggers fired
     bool uncoveredAreasOn = true;   // the objects a non-run Area reaches through its parents / children are not vouched for (false = only its target group, as before)
     bool rotFloat = true;          // an object's own rotation accumulates in float, as the node's does (false = in double, as before)
@@ -947,34 +1234,43 @@ public:
         if (firstStep && rngPinFirst_) rng_ = 0x48c67641ULL;   // the draws of the start triggers fire inside the game's reset
         while (!pendDraw_.empty() && pendDraw_.front() <= t) {   // the Advanced Follows called in an earlier step run now: one draw each
             pendDraw_.erase(pendDraw_.begin());
-            rng_ = rng_ * 0x343fdULL + 0x269ec3ULL; ++randDraws_;
-            if (g_randLogReplay && !g_randLogFile.empty()) if (FILE* lf = std::fopen(g_randLogFile.c_str(), "a")) { std::fprintf(lf, "%lld,0,3016,%u,0,%llu,advfollow\n", t, (unsigned)((rng_ >> 16) & 0x7fff), (unsigned long long)(rng_ & 0xffffffffULL)); std::fclose(lf); }
+            const unsigned r15 = drawTriggerR15();
+            if (g_randLogReplay && !g_randLogFile.empty()) if (FILE* lf = std::fopen(g_randLogFile.c_str(), "a")) { std::fprintf(lf, "%lld,0,3016,%u,0,%llu,advfollow\n", t, r15, (unsigned long long)(rng_ & 0xffffffffULL)); std::fclose(lf); }
         }
-        levelTime_ += (double)(float)((1.0 / 240.0) * warp_);   // the layer's clock (+0x3d8, read by a Sequence's minimum interval / reset time): one step of the game's 240 Hz physics a step
+        // GD Win 2.2091: GJBaseGameLayer::update divides by the full warp at RVA 0x340813 before advancing +0x3d8 (0x340bac), the clock read by Sequence (0x655d85).
+        levelTime_ += ((1.0 / kTicksPerSecond) * std::min(warp_, 1.0)) / warp_;
+        const bool followsPrevTick = t == curTick_ + 1;
         curTick_ = t;
         curPx_ = px; curPy_ = py;
-        spawnedStep_.clear();
-        spawnCountStep_ = 0;
+        // GD Win 2.2091: update clears the group stamps at 0x340c93 before updateSpawnTriggers,
+        // and again at 0x340ea5 before player collisions and crossing triggers.
+        spawnedStep_ = followsPrevTick ? std::move(spawnedNext_) : SpawnTick{};
+        spawnedNext_ = {};
         evDone_.clear();
+        if (spawnDelayRng_) updateSpawns();
         if (gtogFed_) {
+            SpawnPhaseScope phase(spawnDedupePhase_, SpawnPhase::Head);
             const auto gi = gtogAt_.find(t);
             if (gi != gtogAt_.end()) for (const auto& e : gi->second) { toggleGroupTriggered(e.group, e.on, e.uid); ++groupToggleFed; }
         }
-        if (spawnPhase == 0) updateSpawns();
+        if (!spawnDelayRng_ && spawnPhase == 0) updateSpawns();
         stepCommands();
+        stepTimers();   // (the game: FUN_14036db30, after processCommands and before the collision blocks and the collision pass)
         if (spawnPhase == 1) updateSpawns();
         if (!havePrev_) { prevPx_ = px; prevPy_ = py; prevCam_ = cam; prev2Cam_ = cam; havePrev_ = true; }
         if (areaPhase == 1) stepAreas(prevPx_, prevPy_);
         if (collisionModel) stepCollisions();   // GJBaseGameLayer::update: updateCollisionBlocks runs after the commands' motion is written and before the player's update / the crossing loop
         fireItems(t);
-        fireTouch(t);
+        fireTouch(t, false);
         if (evFed_) { const auto ei = evAt_.find(t); if (ei != evAt_.end()) for (const GameEvt& e : ei->second) raiseEvent(e.ev, e.material, e.player); }
         double crossPx = px;  // the crossing loop reads the player's x once, when it starts; a Teleport fired inside it does not change what the rest of the array is compared with (the dump's x of the step has the Teleport in it)
         { const auto ci = crossRef_.find(t); if (ci != crossRef_.end()) crossPx = ci->second; }
         checkSpawnObjects(t, crossPx, py);
         if (spawnPhase == 2) updateSpawns();
+        fireTouch(t, true);   // the button phase of the update whose updateSpawnTriggers has just run (see fireTouch)
         fireSpawnFed(t);
         if (areaPhase == 0) stepAreas(prevPx_, prevPy_);
+        if (!collAt_.empty()) { const auto ci = collAt_.find(t); if (ci != collAt_.end()) for (const auto& e : ci->second) playerContactLate(e.first, e.second); }
         prev2Px_ = prevPx_; prev2Py_ = prevPy_; havePrev2_ = havePrevAny_;
         prev2Cam_ = prevCam_; prevPx_ = px; prevPy_ = py; prevCam_ = cam; havePrevAny_ = true;
         if (firstStep && rngPinFirst_) rng_ = 0;   // the mod pins the stream back to 0 as the reset ends (rngfix)
@@ -1003,7 +1299,7 @@ public:
         h = mix(h, (uint64_t)(uint32_t)activeChan_); h = mix(h, bits(warp_));
         bool lockedCmd = false;
         for (const Cmd& c : cmds_) {
-            h = mix(h, c.trig); h = mix(h, (c.rotate ? 1 : 0) | (c.skip ? 2 : 0) | (c.done ? 4 : 0) | (c.paused ? 8 : 0) | (c.lockPX ? 16 : 0) | (c.lockPY ? 32 : 0) | (c.lockCX ? 64 : 0) | (c.lockCY ? 128 : 0));
+            h = mix(h, c.trig); h = mix(h, (c.rotate ? 1 : 0) | (c.skip ? 2 : 0) | (c.done ? 4 : 0) | (c.paused ? 8 : 0) | (c.lockPX ? 16 : 0) | (c.lockPY ? 32 : 0) | (c.lockCX ? 64 : 0) | (c.lockCY ? 128 : 0) | (c.follow ? 256 : 0));
             h = mix(h, bits(c.dx)); h = mix(h, bits(c.dy)); h = mix(h, bits(c.total)); h = mix(h, bits(c.dur)); h = mix(h, bitsf(c.el));
             h = mix(h, bits(c.lastX)); h = mix(h, bits(c.lastY)); h = mix(h, bits(c.lastR)); h = mix(h, bits(c.time));
             lockedCmd = lockedCmd || c.lockPX || c.lockPY || c.lockCX || c.lockCY;
@@ -1011,6 +1307,8 @@ public:
         s = 0;
         for (int u : spawnedOnce_) s += mix((uint64_t)(uint32_t)u, 7);
         h = mix(h, s);
+        if (!watchOnce_.empty()) { uint64_t w = 0; for (int u : watchOnce_) w += mix((uint64_t)(uint32_t)u, 11); h = mix(h, w); }
+        for (const auto& kv : timers_) { uint64_t tb; std::memcpy(&tb, &kv.second.time, 8); uint64_t sb; std::memcpy(&sb, &kv.second.stop, 8); uint32_t mb; std::memcpy(&mb, &kv.second.mod, 4); h = mix(mix(mix(mix(h, (uint64_t)(uint32_t)kv.first), tb), sb), (uint64_t)mb | ((uint64_t)(kv.second.running ? 1 : 0) << 32) | ((uint64_t)(kv.second.stopOn ? 1 : 0) << 33) | ((uint64_t)(kv.second.ignoreTW ? 1 : 0) << 34) | ((uint64_t)(kv.second.paused ? 1 : 0) << 35)); h = mix(mix(h, (uint64_t)(uint32_t)kv.second.target), kv.second.seq); }   // the timers
         { uint64_t sq = 0; for (const auto& kv : seq_) { uint64_t e = mix((uint64_t)kv.first, (uint64_t)(uint32_t)kv.second.idx); uint32_t lb; std::memcpy(&lb, &kv.second.lastT, 4); sq += mix(e, lb); } h = mix(h, sq); }   // a Sequence's counts and last calls
         h = mix(h, (uint64_t)pendLen_);
         h = mix(h, (uint64_t)pendDraw_.size());
@@ -1023,7 +1321,12 @@ public:
             const PendingSpawn& p = pending_[i];
             h = mix(h, (uint64_t)(uint32_t)p.group); h = mix(h, (uint64_t)(uint32_t)p.objUid); h = mix(h, bits(p.delay)); h = mix(h, bits(p.time));
             h = mix(h, (p.ordered ? 1 : 0) | (p.done ? 2 : 0) | (p.paused ? 4 : 0)); h = mix(h, (uint64_t)(uint32_t)p.trigUid);
-            for (const auto& kv : p.remap) h = mix(h, ((uint64_t)(uint32_t)kv.first << 32) | (uint32_t)kv.second);
+            if (p.remap.origin) h = mix(h, (uint64_t)(uint32_t)p.remap.origin);
+            for (const auto& kv : p.remap.groups) h = mix(h, ((uint64_t)(uint32_t)kv.first << 32) | (uint32_t)kv.second);
+        }
+        if (haveSpawnDedupeState()) {
+            const Hash2 spawnSeen = spawnDedupeHash();
+            h = mix(h, spawnSeen.a); h = mix(h, spawnSeen.b);
         }
         for (int u : areaInsts_) h = mix(h, (uint64_t)(uint32_t)u);
         s = 0;
@@ -1065,9 +1368,12 @@ public:
     // dynHash above is the measurement this grew from; it leaves out what was not needed to tell two timelines of one search apart (the stamps of an ease-out Area, the place two steps back that
     // a lock reads, the layer's clock, the camera of the last steps, most of a command's fields), and it takes the player's place in only while something reads it.
     // NOT in it, by kind:
-    //   reports      fired, queueWaits, lastTrig / lastTrigId of an object (written, never read in dp/), itemsFed, groupToggleFed, sclMoves, sclMoved, randDraws_, collEnters, stepNo_
+    //   reports      fired, queueWaits, lastTrig / lastTrigId of an object (written, never read in dp/), itemsFed, groupToggleFed, sclMoves, sclMoved, randDraws_, collEnters
+    //                (stepNo_ is NOT a report and is not hashed: fireNow dates an Advanced Follow's draw with it (pendDraw_.push_back(stepNo_ + 1)). step() sets it to the tick first, so two shadows
+    //                stepped at one tick hold the same value; a comparison across ticks has to compare it (sameWorld, and --worldmerge's key))
     //   outputs      events, gravChanges, ctrlChanges, hiddenChanges, spawnReach, spawnFires: what the steps so far fired, read by the caller for the step just made
-    //   scratch      moveNodes_, spawnedStep_, spawnCountStep_, curSpawnUid_, curRemap_, curOvershoot_, curExtraDelay_, curLate_, arCx_ / arCy_, pyKnown_, curTick_: written before they are read in every step
+    //                (not watchReach: --shadowcamfire's camera model reads it from CamState::fedRead on, across steps; its length is not hashed, and --worldmerge's key and sameWorld compare it)
+    //   scratch      moveNodes_, spawnDedupePhase_, curSpawnUid_, curRemap_, curOvershoot_, curExtraDelay_, curLate_, arCx_ / arCy_, pyKnown_, curTick_: written before they are read in every step
     //   the level    everything the load fixed (the SharedConst tables, areaEdits_, noopUids_, the loader's switches). The record's feeds (itemAt_, gtogAt_, spawnAt_, crossRef_, lateAt_) are the
     //                level's too -- one base shadow hands them to every timeline of a call -- so only their sizes are in (a timeline that was fed something another was not differs there);
     //                touchAt_ is fed per timeline (addTouchEvent), and its entries still ahead of the last step are in.
@@ -1096,7 +1402,7 @@ public:
         h.add(0x6704); h.add((uint64_t)cmds_.size());
         for (const Cmd& c : cmds_) {
             h.add((uint64_t)c.trig);
-            h.add((c.rotate ? 1 : 0) | (c.scale ? 2 : 0) | (c.skip ? 4 : 0) | (c.done ? 8 : 0) | (c.paused ? 16 : 0) | (c.lockrot ? 32 : 0) | (c.ctrCol ? 64 : 0) | (c.lockCX ? 128 : 0) | (c.lockCY ? 256 : 0) | (c.lockPX ? 512 : 0) | (c.lockPY ? 1024 : 0));
+            h.add((c.rotate ? 1 : 0) | (c.scale ? 2 : 0) | (c.skip ? 4 : 0) | (c.done ? 8 : 0) | (c.paused ? 16 : 0) | (c.lockrot ? 32 : 0) | (c.ctrCol ? 64 : 0) | (c.lockCX ? 128 : 0) | (c.lockCY ? 256 : 0) | (c.lockPX ? 512 : 0) | (c.lockPY ? 1024 : 0) | (c.follow ? 2048 : 0));
             h.addD(c.sclX); h.addD(c.sclY); h.addD(c.lastE); h.addD(c.dx); h.addD(c.dy); h.addD(c.total); h.addD(c.dur); h.addD(c.rate); h.addF(c.el);
             h.addD(c.lastX); h.addD(c.lastY); h.addD(c.lastR); h.addD(c.modX); h.addD(c.modY); h.addD(c.time);
             h.add((uint64_t)(uint32_t)c.kind | ((uint64_t)(uint32_t)c.target << 32)); h.add((uint64_t)(uint32_t)c.center | ((uint64_t)(uint32_t)c.uid << 32)); h.add((uint64_t)(uint32_t)c.id | ((uint64_t)(uint32_t)c.ctrObj << 32));
@@ -1104,7 +1410,10 @@ public:
         sa = sb = 0;
         for (int u : spawnedOnce_) { Hash2 e; e.add((uint64_t)(uint32_t)u); e.sumInto(sa, sb); }
         h.add(0x6705); h.add(sa); h.add(sb); h.add((uint64_t)spawnedOnce_.size());
+        if (!watchOnce_.empty()) { h.add(0x670a); for (int u : watchOnce_) h.add((uint64_t)(uint32_t)u); }
         sa = sb = 0;
+        h.add(0x6714); h.add((uint64_t)timers_.size());
+        for (const auto& kv : timers_) { h.add((uint64_t)(uint32_t)kv.first); h.addF(kv.second.time); h.addF(kv.second.stop); h.addF((double)kv.second.mod); h.add((uint64_t)(kv.second.running ? 1 : 0) | (kv.second.stopOn ? 2 : 0) | (kv.second.ignoreTW ? 4 : 0) | (kv.second.paused ? 8 : 0)); h.add(kv.second.seq); h.add((uint64_t)(uint32_t)kv.second.target | ((uint64_t)(uint32_t)kv.second.trigUid << 32)); addSpawnRemapHash(h, kv.second.remap); }
         for (const auto& kv : seq_) { Hash2 e; e.add((uint64_t)kv.first); e.add((uint64_t)(uint32_t)kv.second.idx | (kv.second.has ? (1ULL << 32) : 0)); e.addF(kv.second.lastT); e.sumInto(sa, sb); }
         h.add(0x6706); h.add(sa); h.add(sb); h.add((uint64_t)seq_.size());
         h.add(0x6707); h.add((uint64_t)pendDraw_.size()); for (long long d : pendDraw_) h.add((uint64_t)d);
@@ -1113,8 +1422,9 @@ public:
         for (const PendingSpawn& p : pending_) {
             h.add((uint64_t)(uint32_t)p.group | ((uint64_t)(uint32_t)p.objUid << 32)); h.addD(p.delay); h.addD(p.time);
             h.add((p.ordered ? 1 : 0) | (p.done ? 2 : 0) | (p.paused ? 4 : 0) | ((uint64_t)(uint32_t)p.trigUid << 32));
-            h.add((uint64_t)p.remap.size()); for (const auto& kv : p.remap) h.add(((uint64_t)(uint32_t)kv.first << 32) | (uint32_t)kv.second);
+            addSpawnRemapHash(h, p.remap);
         }
+        if (haveSpawnDedupeState()) h.addH(spawnDedupeHash());
         h.add(0x6709); h.add((uint64_t)areaInsts_.size()); for (int u : areaInsts_) h.add((uint64_t)(uint32_t)u);
         sa = sb = 0;
         for (const auto& kv : areaDefs_) {
@@ -1165,9 +1475,10 @@ public:
         for (auto it = touchAt_.upper_bound(curTick_); it != touchAt_.end(); ++it) { h.add((uint64_t)it->first); h.add((uint64_t)it->second.size()); for (int u : it->second) h.add((uint64_t)(uint32_t)u); }
         if (!evListen_.empty() || !evAt_.empty()) {   // the Event triggers (3604): the listeners in the order they are called (with the keys of the call that registered them), and the game events still to be raised; nothing where a level has none
             h.add(0x6716); h.add((uint64_t)evListen_.size());
-            for (const EvListener& L : evListen_) { h.add((uint64_t)(uint32_t)L.ev | ((uint64_t)(uint32_t)L.key << 32)); h.add((uint64_t)(uint32_t)L.target | ((uint64_t)(uint32_t)L.trigUid << 32)); h.add((uint64_t)L.remap.size()); for (const auto& r : L.remap) h.add((uint64_t)(uint32_t)r.first | ((uint64_t)(uint32_t)r.second << 32)); }
+            for (const EvListener& L : evListen_) { h.add((uint64_t)(uint32_t)L.ev | ((uint64_t)(uint32_t)L.key << 32)); h.add((uint64_t)(uint32_t)L.target | ((uint64_t)(uint32_t)L.trigUid << 32)); addSpawnRemapHash(h, L.remap); }
             for (auto it = evAt_.upper_bound(curTick_); it != evAt_.end(); ++it) { h.add((uint64_t)it->first); h.add((uint64_t)it->second.size()); for (const GameEvt& e : it->second) { h.add((uint64_t)(uint32_t)e.ev | ((uint64_t)(uint32_t)e.material << 32)); h.add((uint64_t)(uint32_t)e.player); } }
         }
+        if (!collAt_.empty()) for (auto it = collAt_.upper_bound(curTick_); it != collAt_.end(); ++it) { h.add(0x6717); h.add((uint64_t)it->first); h.add((uint64_t)it->second.size()); for (const auto& e : it->second) h.add((uint64_t)(uint32_t)e.first * 2 + (e.second ? 1 : 0)); }
         h.add(0x6713); h.add((uint64_t)itemAt_.size()); h.add((uint64_t)gtogAt_.size()); h.add((uint64_t)spawnAt_.size()); h.add((uint64_t)crossRef_.size()); h.add((uint64_t)lateAt_.size()); h.add((uint64_t)touchAt_.size());
         return h;
     }
@@ -1178,6 +1489,109 @@ public:
         h.add((havePrev_ ? 1 : 0) | (havePrev2_ ? 2 : 0) | (havePrevAny_ ? 4 : 0));
         for (const Cam* c : {&cam, &prevCam_, &prev2Cam_}) { h.addD(c->l); h.addD(c->b); h.addD(c->w); h.addD(c->h); h.add((c->ok ? 1 : 2) + (c->okY ? 4 : 0)); }
         return h;
+    }
+    // The tick this shadow was last stepped at (--worldmerge's key: see the note on stepNo_ above).
+    long long lastStep() const { return stepNo_; }
+    // --worldmergecheck: every member contentHash() and trackHash() read, compared value by value (floating point by its bytes), plus stepNo_, curTick_ and the record feeds' entries (of which the hash
+    // takes the sizes only). A difference here between two shadows the 128-bit hashes call equal is a collision or a member the comparison and the hash disagree on. Returns the name of the first
+    // member that differs, or nullptr.
+    const char* worldDiff(const TrigShadow& o) const {
+        const auto bd = [](double a, double b) { return std::memcmp(&a, &b, sizeof a) == 0; };
+        const auto bf = [](float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0; };
+        if (objs.size() != o.objs.size()) return "objs.size";
+        for (size_t i = 0; i < objs.size(); ++i) {
+            const ObjState& a = objs[i]; const ObjState& b = o.objs[i];
+            if (!bd(a.x, b.x) || !bd(a.y, b.y) || !bd(a.rot, b.rot) || a.counter != b.counter || a.blind != b.blind || a.blindArea != b.blindArea || !bf(a.ax, b.ax) || !bf(a.ay, b.ay)
+                || !bf(a.asx, b.asx) || !bf(a.asy, b.asy) || !bf(a.osx, b.osx) || !bf(a.osy, b.osy) || a.areaStamp != b.areaStamp) return "objs";
+        }
+        if (groupBit != o.groupBit) return "groupBit";
+        if (controlsDisabled[0] != o.controlsDisabled[0] || controlsDisabled[1] != o.controlsDisabled[1] || playerHidden != o.playerHidden || vertical_ != o.vertical_ || camLockBlind != o.camLockBlind || havePrev_ != o.havePrev_) return "switches";
+        if (chanIdx_ != o.chanIdx_ || chanRev_ != o.chanRev_ || activeChan_ != o.activeChan_) return "channels";
+        if (!bd(warp_, o.warp_) || !bd(levelTime_, o.levelTime_) || rng_ != o.rng_) return "clock/rng";
+        if (cmds_.size() != o.cmds_.size()) return "cmds.size";
+        for (size_t i = 0; i < cmds_.size(); ++i) {
+            const Cmd& a = cmds_[i]; const Cmd& b = o.cmds_[i];
+            if (a.trig != b.trig || a.rotate != b.rotate || a.scale != b.scale || a.skip != b.skip || a.done != b.done || a.paused != b.paused || a.lockrot != b.lockrot || a.ctrCol != b.ctrCol || a.lockCX != b.lockCX || a.lockCY != b.lockCY
+                || a.lockPX != b.lockPX || a.lockPY != b.lockPY || a.follow != b.follow || !bd(a.sclX, b.sclX) || !bd(a.sclY, b.sclY) || !bd(a.lastE, b.lastE) || !bd(a.dx, b.dx) || !bd(a.dy, b.dy) || !bd(a.total, b.total) || !bd(a.dur, b.dur) || !bd(a.rate, b.rate)
+                || !bf(a.el, b.el) || !bd(a.lastX, b.lastX) || !bd(a.lastY, b.lastY) || !bd(a.lastR, b.lastR) || !bd(a.modX, b.modX) || !bd(a.modY, b.modY) || !bd(a.time, b.time) || a.kind != b.kind || a.target != b.target || a.center != b.center
+                || a.uid != b.uid || a.id != b.id || a.ctrObj != b.ctrObj) return "cmds";
+        }
+        if (spawnedOnce_ != o.spawnedOnce_) return "spawnedOnce";
+        if (timers_.size() != o.timers_.size()) return "timers.size";
+        for (const auto& kv : timers_) { const auto f = o.timers_.find(kv.first); if (f == o.timers_.end() || !bd(f->second.time, kv.second.time) || !bd(f->second.stop, kv.second.stop) || f->second.mod != kv.second.mod || f->second.running != kv.second.running || f->second.paused != kv.second.paused || f->second.seq != kv.second.seq || f->second.stopOn != kv.second.stopOn || f->second.ignoreTW != kv.second.ignoreTW || f->second.target != kv.second.target || f->second.trigUid != kv.second.trigUid || f->second.remap != kv.second.remap) return "timers"; }
+        if (seq_.size() != o.seq_.size()) return "seq.size";
+        for (const auto& kv : seq_) { const auto f = o.seq_.find(kv.first); if (f == o.seq_.end() || f->second.idx != kv.second.idx || f->second.has != kv.second.has || !bf(f->second.lastT, kv.second.lastT)) return "seq"; }
+        if (pendDraw_ != o.pendDraw_) return "pendDraw";
+        if (spawnLoopHalted_ != o.spawnLoopHalted_ || spawnedStep_ != o.spawnedStep_ || spawnedNext_ != o.spawnedNext_) return "spawn dedupe";
+        if (pendLen_ != o.pendLen_ || pending_.size() != o.pending_.size()) return "pending.size";
+        for (size_t i = 0; i < pending_.size(); ++i) {
+            const PendingSpawn& a = pending_[i]; const PendingSpawn& b = o.pending_[i];
+            if (a.group != b.group || a.objUid != b.objUid || !bd(a.delay, b.delay) || !bd(a.time, b.time) || a.ordered != b.ordered || a.done != b.done || a.paused != b.paused || a.trigUid != b.trigUid || a.remap != b.remap) return "pending";
+        }
+        if (areaInsts_ != o.areaInsts_) return "areaInsts";
+        if (areaDefs_.size() != o.areaDefs_.size()) return "areaDefs.size";
+        for (const auto& kv : areaDefs_) {
+            const auto f = o.areaDefs_.find(kv.first); if (f == o.areaDefs_.end()) return "areaDefs";
+            const AreaDef& a = kv.second; const AreaDef& b = f->second;
+            if (a.uid != b.uid || a.target != b.target || a.special != b.special || a.center != b.center || a.dirType != b.dirType || a.eInType != b.eInType || a.eInBuf != b.eInBuf || a.index != b.index || a.eOutType != b.eOutType || a.eOutBuf != b.eOutBuf
+                || a.inbound != b.inbound || a.twoDir != b.twoDir || a.angleMode != b.angleMode || a.eOutOn != b.eOutOn || a.scaleKind != b.scaleKind || a.relative != b.relative || !bd(a.len, b.len) || !bd(a.off, b.off) || !bd(a.modFront, b.modFront)
+                || !bd(a.modBack, b.modBack) || !bd(a.deadzone, b.deadzone) || !bd(a.moveX, b.moveX) || !bd(a.moveY, b.moveY) || !bd(a.eInRate, b.eInRate) || !bd(a.moveDist, b.moveDist) || !bd(a.eOutRate, b.eOutRate) || !bd(a.scaleX, b.scaleX)
+                || !bd(a.scaleY, b.scaleY) || !bd(a.offY, b.offY) || !bd(a.relFade, b.relFade) || !bd(a.angle, b.angle)) return "areaDefs";
+        }
+        if (areaTrans_.size() != o.areaTrans_.size()) return "areaTrans.size";
+        for (const auto& kv : areaTrans_) {
+            const auto f = o.areaTrans_.find(kv.first); if (f == o.areaTrans_.end() || f->second.size() != kv.second.size()) return "areaTrans";
+            for (const auto& sl : kv.second) {
+                const auto g = f->second.find(sl.first); if (g == f->second.end()) return "areaTrans";
+                const AreaTrans& a = sl.second; const AreaTrans& b = g->second;
+                if (!bf(a.start, b.start) || !bf(a.end, b.end) || !bf(a.dur, b.dur) || !bf(a.el, b.el) || !bf(a.rate, b.rate) || a.type != b.type || a.buf != b.buf) return "areaTrans";
+            }
+        }
+        if (areaEO_.size() != o.areaEO_.size()) return "areaEO.size";
+        for (const auto& kv : areaEO_) {
+            const auto f = o.areaEO_.find(kv.first); if (f == o.areaEO_.end() || f->second.step != kv.second.step || f->second.stamp.size() != kv.second.stamp.size()) return "areaEO";
+            for (size_t i = 0; i < kv.second.stamp.size(); ++i) if (kv.second.stamp[i] != f->second.stamp[i]) return "areaEO.stamp";
+        }
+        if (areaStep_ != o.areaStep_ || areaTouchedPrev_ != o.areaTouchedPrev_) return "areaStep/touched";
+        if (collActions_.size() != o.collActions_.size()) return "collActions.size";
+        for (size_t i = 0; i < collActions_.size(); ++i) { const CollAction& a = collActions_[i]; const CollAction& b = o.collActions_[i]; if (a.hi != b.hi || a.lo != b.lo || a.target != b.target || a.trigUid != b.trigUid || a.activate != b.activate || a.onExit != b.onExit) return "collActions"; }
+        if (collActive_ != o.collActive_) return "collActive";
+        for (auto a = collAt_.upper_bound(curTick_), b = o.collAt_.upper_bound(o.curTick_); a != collAt_.end() || b != o.collAt_.end(); ++a, ++b)
+            if (a == collAt_.end() || b == o.collAt_.end() || *a != *b) return "collAt";
+        for (const auto& kv : itemCount_) if (kv.second != 0) { const auto f = o.itemCount_.find(kv.first); if (f == o.itemCount_.end() || f->second != kv.second) return "itemCount"; }
+        for (const auto& kv : o.itemCount_) if (kv.second != 0 && !itemCount_.count(kv.first)) return "itemCount";
+        if (persistItems_ != o.persistItems_) return "persistItems";
+        if (countReg_.size() != o.countReg_.size()) return "countReg.size";
+        for (const auto& kv : countReg_) {
+            const auto f = o.countReg_.find(kv.first); if (f == o.countReg_.end() || f->second.size() != kv.second.size()) return "countReg";
+            for (size_t i = 0; i < kv.second.size(); ++i) { const CountEntry& a = kv.second[i]; const CountEntry& b = f->second[i]; if (a.multi != b.multi || a.activate != b.activate || a.last != b.last || a.target != b.target || a.group != b.group || a.trigUid != b.trigUid) return "countReg"; }
+        }
+        if (touchAt_ != o.touchAt_) return "touchAt";
+        if (evListen_.size() != o.evListen_.size()) return "evListen.size";
+        for (size_t i = 0; i < evListen_.size(); ++i) { const EvListener& a = evListen_[i]; const EvListener& b = o.evListen_[i]; if (a.ev != b.ev || a.key != b.key || a.target != b.target || a.trigUid != b.trigUid || a.remap != b.remap) return "evListen"; }
+        if (evAt_.size() != o.evAt_.size()) return "evAt.size";
+        for (auto a = evAt_.upper_bound(curTick_), b = o.evAt_.upper_bound(o.curTick_); a != evAt_.end() || b != o.evAt_.end(); ++a, ++b) {
+            if (a == evAt_.end() || b == o.evAt_.end() || a->first != b->first || a->second.size() != b->second.size()) return "evAt";
+            for (size_t i = 0; i < a->second.size(); ++i) if (a->second[i].ev != b->second[i].ev || a->second[i].material != b->second[i].material || a->second[i].player != b->second[i].player) return "evAt";
+        }
+        if (itemAt_ != o.itemAt_) return "itemAt";
+        if (spawnAt_ != o.spawnAt_) return "spawnAt";
+        if (crossRef_ != o.crossRef_) return "crossRef";
+        if (lateAt_ != o.lateAt_) return "lateAt";
+        if (gtogAt_.size() != o.gtogAt_.size()) return "gtogAt.size";
+        for (auto a = gtogAt_.begin(), b = o.gtogAt_.begin(); a != gtogAt_.end(); ++a, ++b) {
+            if (a->first != b->first || a->second.size() != b->second.size()) return "gtogAt";
+            for (size_t i = 0; i < a->second.size(); ++i) if (a->second[i].group != b->second[i].group || a->second[i].on != b->second[i].on || a->second[i].uid != b->second[i].uid) return "gtogAt";
+        }
+        if (!bd(curPx_, o.curPx_) || !bd(curPy_, o.curPy_) || !bd(prevPx_, o.prevPx_) || !bd(prevPy_, o.prevPy_) || !bd(prev2Px_, o.prev2Px_) || !bd(prev2Py_, o.prev2Py_) || havePrev2_ != o.havePrev2_ || havePrevAny_ != o.havePrevAny_) return "track";
+        const Cam* ca[3] = {&cam, &prevCam_, &prev2Cam_}; const Cam* cb[3] = {&o.cam, &o.prevCam_, &o.prev2Cam_};
+        for (int i = 0; i < 3; ++i) if (!bd(ca[i]->l, cb[i]->l) || !bd(ca[i]->b, cb[i]->b) || !bd(ca[i]->w, cb[i]->w) || !bd(ca[i]->h, cb[i]->h) || ca[i]->ok != cb[i]->ok || ca[i]->okY != cb[i]->okY) return "cam";
+        // --shadowcamfire: the camera model reads watchReach from CamState::fedRead on and has read it to the end after every step, so what is state of the list is its LENGTH (where fedRead stands)
+        if (watchReach.size() != o.watchReach.size()) return "watchReach.size";
+        if (watchOnce_ != o.watchOnce_) return "watchOnce";
+        if (stepNo_ != o.stepNo_) return "stepNo";
+        if (curTick_ != o.curTick_) return "curTick";
+        return nullptr;
     }
     // the element counts of the members a copy of the shadow still copies whole (a report: what a timeline copy costs beside the objects' page table)
     std::string copiedSizes() const {
@@ -1199,10 +1613,64 @@ public:
         return false;
     }
 
+    // (DP_GROUPCENSUS, print only) for each game event the level's Event triggers (3604) listen for: does what its listeners spawn do the same whatever the tick it was raised on once its window is
+    // over? Walks the spawn chain from each listener's target group: a Move by a fixed offset, a Toggle, a visual trigger and a Spawn (without remap or order) with a fixed delay are such; anything
+    // else is not (the first such id is kept). Window = the longest delay + duration along the chain, in seconds.
+    struct EvTick { bool fixed = true; double window = 0.0; int why = 0, whyUid = 0; };
+    std::map<int, EvTick> evTickTable(const std::unordered_map<int, int>& objId) const {   // objId: the level object ids by uid (an object the trigger dump gives no id)
+        std::map<int, EvTick> r;
+        static const std::set<int> visual = {29, 30, 32, 33, 104, 105, 744, 899, 900, 915, 1006, 1007, 1612, 1613, 3608, 1520, 1818, 1819};
+        for (const TrigDef& root : trigs_) {
+            if (root.id != 3604 || !root.evOk) continue;
+            EvTick e;
+            // every path of the chain counts: a group reached again later (a longer delay) is walked again, so the window is the longest path's. A Spawn that comes back to a group on its own path is a
+            // loop, whose end the table cannot say: the tick is kept.
+            std::map<int, double> latest;
+            std::set<int> onPath;
+            const std::function<void(int, double)> walk = [&](int g, double at) {
+                if (onPath.count(g)) { e.fixed = false; if (!e.why) e.why = 1268; return; }
+                const auto seen = latest.find(g);
+                if (seen != latest.end() && seen->second >= at) return;
+                latest[g] = at;
+                const auto m = members.find(g);
+                if (m == members.end()) return;
+                onPath.insert(g);
+                for (size_t oi : m->second) {
+                    const auto ti = trigByUid_.find(objs[oi].uid);
+                    if (ti == trigByUid_.end()) continue;
+                    const TrigDef& y0 = trigs_[ti->second];
+                    if (!y0.spawn) continue;
+                    TrigDef y = y0;
+                    if (y.id == 0) { const auto oi2 = objId.find(y.uid); if (oi2 != objId.end()) y.id = oi2->second; }
+                    if (y.id == 901 && y.dirDist == 0.0 && !y.mvtgt && !y.lockPlayer && !y.lockCam && !y.lockPX && !y.lockPY && !y.lockCX && !y.lockCY) e.window = std::max(e.window, at + y.dur);
+                    // (2899, an Options trigger: processOptionsTrigger 22091 base+0x32b9d0 sets persistent flags / one value, no time or tick is stored; disabling controls releases the buttons and stops a dash at the call, which the shadow does not hold)
+                    else if (y.id == 1049 || y.id == 2899 || visual.count(y.id)) e.window = std::max(e.window, at + ((y.id == 1049 || y.id == 2899) ? 0.0 : y.dur));
+                    else if (y.id == 1268 && !y.remap && !y.sordd) { e.window = std::max(e.window, at + y.sdelay); walk(y.target, at + y.sdelay); }
+                    else { e.fixed = false; if (!e.why) { e.why = y.id; e.whyUid = y.uid; } }
+                }
+                onPath.erase(g);
+            };
+            walk(root.target, 0.0);
+            for (const int ev : root.evList) { EvTick& o = r[ev]; if (!e.fixed) { o.fixed = false; if (!o.why) { o.why = e.why; o.whyUid = e.whyUid; } } o.window = std::max(o.window, e.window); }
+        }
+        return r;
+    }
+
 private:
+    bool spawnDelayRng_ = false;
+    static bool spawnDelayKnown(const TrigDef& t) { return !t.srangeUnknown && (t.srange == 0.f || t.randOk); }
+    static bool isTriggerRngDraw(const TrigDef& t) { return t.id == 1912 || t.id == 2068 || (t.id == 1268 && t.srange != 0.f); }
+    unsigned drawTriggerR15() {
+        rng_ = rng_ * 0x343fdULL + 0x269ec3ULL;
+        ++randDraws_;
+        return (unsigned)((rng_ >> 16) & 0x7fff);
+    }
+    using RemapKeys = std::vector<std::pair<int, int>>;   // (source group, target group), the first match of a source wins
+    struct SpawnRemap { RemapKeys groups; int origin = 0; bool operator!=(const SpawnRemap& o) const { return origin != o.origin || groups != o.groups; } };   // origin: the negated final token in GD's remap-key vector
     struct Cmd {
         size_t trig = 0;
         bool rotate = false;
+        bool follow = false;   // a Follow (1347): the target moves by the centre object's movement of the step times modX / modY
         bool scale = false; double sclX = 1.0, sclY = 1.0, lastE = 0.0;   // a Transform that scales: the scale it runs to, and the eased share of the step before
         double dx = 0, dy = 0, total = 0, dur = 0, rate = 2.0;
         int kind = 0;
@@ -1228,9 +1696,9 @@ private:
     bool chanModel_ = false;
     std::vector<Cmd> cmds_;
 public:
-    long long sclMoves = 0; std::set<int> sclMoved;   // (a count for whoever tests the Scale: place changes made by it)
+    long long sclMoves = 0; std::set<int> sclMoved;   // (a count for whoever tests the Scale: place changes made by it; the objects only where g_collectSclMoved)
     double orbDelay = 0.0;   // seconds added to the ordered delays of a chain a Toggle Orb (1594) starts (trig_replay --orbdelay); 0 = off
-    bool areaScaleFirst = false;   // the Area Scale instances before the Area Moves: a stand-in for the game's sort of the instances by EnterEffectObject +0x7f8 / +0x7fc (m_priority ...: processAreaEffects 0x331030 sorts its instances with 0x30b140), which the dump does not carry; measured on c141972420 (a Scale and a Move on one group)
+    bool areaScaleFirst = false;   // the Area Scale instances before the Area Moves: a stand-in for the game's sort of the instances by EnterEffectObject +0x7f8 / +0x7fc (m_priority ...: processAreaEffects 0x331030 sorts its instances with 0x30b140), which the dump does not carry; measured on c<custom> (a Scale and a Move on one group)
     bool rotReplace = false;   // the level is of the old version (levelsettings.txt fix* = 0): a Rotate replaces a running Rotate of the same (target, centre) instead of adding to it (see fireNow)
 private:
     struct SeqState { int idx = 0; float lastT = -1.0f; bool has = false; };
@@ -1245,11 +1713,12 @@ public:
     long long randDraws_ = 0;
 private:
     double levelTime_ = 0.0;                        // the layer's clock in seconds
-    double warp_ = 1.0;   // the game's time warp: every command's clock runs at this rate (GJBaseGameLayer m_gameState.m_timeWarp)
+    double warp_ = 1.0;   // the full m_timeWarp; the physics step instead uses min(warp, 1)
+    float physicsStepDt() const { return (float)((1.0 / kTicksPerSecond) * std::min(warp_, 1.0)); }
     bool touchFed_ = false;
     bool evFed_ = false;   // setEventsFed: the Event triggers (3604) are run (their listeners are registered, the game events the caller hands over spawn their groups)
     // the Event triggers' listeners, in the order they were registered (GJBaseGameLayer +0x588: map<(event, key), vector<EventTriggerInstance>>; gameEventTriggered walks the one of its key)
-    struct EvListener { int ev = 0, key = 0, target = 0, trigUid = 0; std::vector<std::pair<int, int>> remap; };   // remap: the keys of the call that registered it (RemapKeys)
+    struct EvListener { int ev = 0, key = 0, target = 0, trigUid = 0; SpawnRemap remap; };   // the remap context of the call that registered it
     std::vector<EvListener> evListen_;
     struct GameEvt { int ev = 0, material = 0, player = 0; };
     std::map<long long, std::vector<GameEvt>> evAt_;   // step -> the game events raised there (addGameEvent)
@@ -1266,6 +1735,7 @@ private:
     std::set<int> persistItems_;   // the items an Item Persist (3641) switched on (GJEffectManager +0x370); the values they would carry into a next attempt are not modelled (the loader only runs what a reset at the start makes certain)
     std::set<std::pair<long long, int>> lateAt_;   // (step, uid) of the calls made in the button phase
     bool curLate_ = false;
+    bool touchCall_ = false;   // inside the fire of a touch call (fireTouch / fireTouchLate) and what it fires at once: the pass that made the call is the step's own, whose state the search steps next (GravChange::late)
     SharedConst<std::unordered_map<int, bool>> multiMap_;
     std::set<int> spawnedOnce_;
     bool recordComplete_ = false;
@@ -1284,17 +1754,81 @@ private:
     bool anyRemap_ = false;                                  // some Spawn has a group remap (applySpawnRemap)
     SharedConst<std::unordered_map<int, std::vector<int>>> spawnersOf_;   // trigger uid -> the Spawn triggers whose group holds it
     SharedConst<std::unordered_map<int, std::vector<long long>>> fireSteps_;   // trigger uid -> the steps the record has it called at
-    using RemapKeys = std::vector<std::pair<int, int>>;   // (source group, target group), the first match of a source wins
-    struct PendingSpawn { int group = 0; int objUid = 0; bool ordered = false; double delay = 0, time = 0; bool done = false; int trigUid = 0; bool paused = false; RemapKeys remap; };   // trigUid: the Spawn trigger that made it (a Stop of its group erases it)   // objUid != 0: one trigger of an ordered spawn   // remap: the keys the call carries
+    // Coverage is conservative: follow both raw and remapped group calls, and close over aliases learned later.
+    // Native spawnObject remaps the next Spawn's target at 0x3228c6 before it calls updateRemapKeys at 0x3228ec.
+    template <class F> void forSpawnRemap(const TrigDef& root, F visit) const {
+        std::map<int, std::set<int>> aliases;
+        std::set<int> groups;
+        std::set<size_t> reached;
+        std::vector<int> work;
+        auto addGroup = [&](int g) { if (g > 0 && groups.insert(g).second) work.push_back(g); };
+        auto addKeys = [&](const RemapKeys& keys) {
+            for (const auto& [from, to] : keys)
+                if (from > 0 && to > 0 && aliases[from].insert(to).second && groups.count(from)) addGroup(to);
+        };
+        addKeys(root.remapTo);
+        addGroup(root.target);
+        while (!work.empty()) {
+            const int g = work.back(); work.pop_back();
+            const auto ai = aliases.find(g);
+            if (ai != aliases.end()) for (int to : ai->second) addGroup(to);
+            const auto m = members.find(g);
+            if (m == members.end()) continue;
+            for (size_t oi : m->second) {
+                const auto ti = trigByUid_.find(objs[oi].uid);
+                if (ti == trigByUid_.end() || !reached.insert(ti->second).second) continue;
+                const TrigDef& t = trigs_[ti->second];
+                if (t.id == 1268) { addGroup(t.target); addKeys(t.remapTo); }
+            }
+        }
+        for (size_t i : reached) {
+            const TrigDef& t = trigs_[i];
+            auto report = [&](int g, bool centre) {
+                if (g <= 0 || !aliases.count(g)) return;
+                std::set<int> seen{g};
+                std::vector<int> todo{g};
+                while (!todo.empty()) {
+                    const int from = todo.back(); todo.pop_back();
+                    const auto ai = aliases.find(from);
+                    if (ai == aliases.end()) continue;
+                    for (int to : ai->second) if (seen.insert(to).second) { visit(t, to, centre); todo.push_back(to); }
+                }
+            };
+            report(t.target, false);
+            report(t.center, true);
+        }
+    }
+    struct PendingSpawn { int group = 0; int objUid = 0; bool ordered = false; double delay = 0, time = 0; bool done = false; int trigUid = 0; bool paused = false; SpawnRemap remap; };   // trigUid: the Spawn trigger that made it (a Stop of its group erases it)   // objUid != 0: one trigger of an ordered spawn
+    // The timers (GJEffectManager's map at +0x478, by item): GJEffectManager::startTimer 0x36d730 makes or rewrites one, FUN_14036db30 counts them once a step.
+    struct TimerSt { double time = 0, stop = 0; float mod = 1.0f; bool running = false, ignoreTW = false, stopOn = false, paused = false; int target = 0, trigUid = 0; SpawnRemap remap; uint64_t seq = 0; };   // seq: the order the timers were made in (stepTimers)
+    uint64_t timerSeq_ = 0;
+    std::map<int, TimerSt> timers_;
+    SharedConst<std::unordered_map<int, std::vector<OrderedSpawnMember>>> orderedSpawnMembers_;
     int curSpawnUid_ = 0;         // the Spawn trigger whose spawn is being done
-    // The remap keys of the spawn call that is running (GJBaseGameLayer::spawnGroup / spawnObject / triggerObject all carry a `remapKeys` argument). A Spawn trigger with a remap hands its own keys followed by the
-    // ones it was called with (SpawnTriggerGameObject::updateRemapKeys 0x65a140); a Spawn with none hands nothing down. A trigger a call spawns acts on the remapped groups (applyRemapKeys). Empty outside a spawn chain.
-    RemapKeys curRemap_;
+    // Effective group map of the running call, empty outside a remapped spawn chain.
+    SpawnRemap curRemap_;
+    static int remappedGroup(int group, const RemapKeys& keys) {
+        for (const auto& kv : keys) if (group == kv.first) return kv.second;
+        return group;
+    }
+    static SpawnRemap spawnRemapOf(const TrigDef& t, const SpawnRemap& inherited) {
+        // GD Win 2.2091: 0x65a19a and 0x65a21b test Reset Remap even when the Spawn has no map of its own.
+        if (t.resetRemap == 1 || (t.resetRemap < 0 && t.remapTo.empty()))
+            return {t.remapTo, t.remapTo.empty() ? 0 : t.uid};
+        if (t.remapTo.empty()) return inherited;
+        // 0x65a1d7..0x65a1f6 appends -uid for a new chain; otherwise the outer origin survives.
+        SpawnRemap result{t.remapTo, inherited.origin ? inherited.origin : t.uid};
+        // 0x322ad0..0x322bf1 applies each key to the group's value left by the preceding key.
+        if (t.resetRemap == 0 && !inherited.groups.empty())
+            for (auto& kv : result.groups) kv.second = remappedGroup(kv.second, inherited.groups);
+        result.groups.insert(result.groups.end(), inherited.groups.begin(), inherited.groups.end());
+        return result;
+    }
     static void applyRemapKeys(TrigDef& x, const RemapKeys& keys, bool remapMainObj) {
         const int ga0 = x.tmodctr > 0 ? x.tmodctr : x.target, center0 = x.center;
-        for (const auto& kv : keys) if (x.target == kv.first) { x.target = kv.second; break; }
-        for (const auto& kv : keys) if (x.center == kv.first) { x.center = kv.second; break; }
-        for (const auto& kv : keys) if (x.tmodctr == kv.first) { x.tmodctr = kv.second; break; }
+        x.target = remappedGroup(x.target, keys);
+        x.center = remappedGroup(x.center, keys);
+        x.tmodctr = remappedGroup(x.tmodctr, keys);
         if (remapMainObj) {
             if ((x.tmodctr > 0 ? x.tmodctr : x.target) != ga0) x.mvaCol = false;
             if (x.center != center0) x.ctrCol = false;
@@ -1307,8 +1841,41 @@ private:
     size_t pendLen_ = 0;
     void pendPush(const PendingSpawn& p) { if (pendLen_ < pending_.size()) pending_[pendLen_] = p; else pending_.push_back(p); ++pendLen_; }
     int spawnDepth_ = 0;
-    std::set<int> spawnedStep_;   // the groups being spawned right now (one chain)
-    long long spawnCountStep_ = 0;
+    enum class SpawnPhase { Body, Head, NextHead };
+    struct SpawnPhaseScope {
+        SpawnPhase& phase;
+        SpawnPhase saved;
+        SpawnPhaseScope(SpawnPhase& at, SpawnPhase now) : phase(at), saved(at) { phase = now; }
+        ~SpawnPhaseScope() { phase = saved; }
+    };
+    using SpawnKey = std::array<int, 3>;   // group, source when enabled, origin of remap
+    struct SpawnTick { std::set<SpawnKey> head, body; int duplicates = 0; bool operator!=(const SpawnTick& o) const { return duplicates != o.duplicates || head != o.head || body != o.body; } };
+    SpawnTick spawnedStep_, spawnedNext_;   // a late Tap already belongs to the next tick's head
+    SpawnPhase spawnDedupePhase_ = SpawnPhase::Body;
+    bool spawnLoopHalted_ = false;
+    static void addSpawnRemapHash(Hash2& h, const SpawnRemap& remap) {
+        if (remap.origin) h.add(0x100000000ULL | (uint32_t)remap.origin);
+        h.add((uint64_t)remap.groups.size());
+        for (const auto& [from, to] : remap.groups) h.add(((uint64_t)(uint32_t)from << 32) | (uint32_t)to);
+    }
+    bool haveSpawnDedupeState() const {
+        return spawnLoopHalted_ || !spawnedStep_.head.empty() || !spawnedStep_.body.empty() || !spawnedNext_.head.empty();
+    }
+    Hash2 spawnDedupeHash() const {
+        Hash2 h;
+        h.add(spawnLoopHalted_);
+        for (const SpawnTick* tick : {&spawnedStep_, &spawnedNext_}) {
+            h.add((uint64_t)tick->duplicates);
+            for (const auto* phase : {&tick->head, &tick->body}) {
+                h.add((uint64_t)phase->size());
+                for (const auto& k : *phase) {
+                    h.add(((uint64_t)(uint32_t)k[0] << 32) | (uint32_t)k[1]);
+                    h.add((uint64_t)(uint32_t)k[2]);
+                }
+            }
+        }
+        return h;
+    }
     std::unordered_map<int, AreaDef> areaDefs_;   // trigger uid -> its Area Move (the instance's values: an Edit Area changes them)
     SharedConst<std::unordered_map<int, AreaDef>> areaOrig_;   // ...as the trigger object holds them (the Area firing again reloads them: EnterEffectInstance::loadValuesFromObject)
     SharedConst<std::unordered_map<int, int>> uncoveredObjBy_;   // object uid -> the (first) non-run Area whose target arrays reach it (a report)
@@ -1328,7 +1895,7 @@ private:
         const auto ti = areaTrans_.find(uid);
         if (ti == areaTrans_.end()) return;
         AreaDef& a = areaDefs_[uid];
-        const float dt = (float)((1.0 / 240.0) * warp_);
+        const float dt = physicsStepDt();
         for (auto it = ti->second.begin(); it != ti->second.end();) {
             AreaTrans& tr = it->second;
             tr.el = dt + tr.el;
@@ -1422,9 +1989,9 @@ private:
             if (!(u < 1.0f)) { if (eo.stamp[objIdx] != 0) eo.stamp.mut(objIdx) = 0; return false; }   // (written only when it changes: every object past the Area comes here every step)
             // the side flag (getAreaObjectValue's out flag): 1 = the ease-in curve, 0 = the ease-out curve. Measured on lv22's two eOut Areas (inbound = 1, two-sided; the saws, uid 13870 ...): the ease-in curve
             // while the object is ahead of the centre (the player approaching it), the ease-out curve once the player has passed.
-            // Measured on 9 levels with an Area that has a separate ease-out (inbound = 1 in lv22, 0 in c149725478; 0 differences on 8 of them): the ease-in curve while the object is not behind the centre (pos >= centre), whatever
+            // Measured on 9 levels with an Area that has a separate ease-out (inbound = 1 in lv22, 0 in c<custom>; 0 differences on 8 of them): the ease-in curve while the object is not behind the centre (pos >= centre), whatever
             // the Area's inbound. (getAreaObjectValue 0x330cc0 compares by an instance byte at +0xa8, not by the object's inbound flag +0x7ec: read as 0 on all of them. Taking `inbound` for it, as this port did first,
-            // put 888 objects of c149725478 up to 31 px off.)
+            // put 888 objects of c<custom> up to 31 px off.)
             int side = (pos >= cRaw) ? 1 : 0;
             if (u > 0.01f && u < 0.99f) {
                 int& st = eo.stamp.mut(objIdx);
@@ -1475,6 +2042,7 @@ private:
         return a.inbound ? 1.0f - r : r;
     }
     float arCx_ = 0.0f, arCy_ = 0.0f;   // the centre point of the Area being walked, without its offset (stepAreas)
+    double arPxLast_ = 0.0; long long arPxStep_ = -1;   // --shadowareay: the player x the Areas of the last step read (stepAreas' argument), and the step it was for (read only by areaYPieces; not in contentHash)
     // the value for an object at (ox, oy): the distance to the centre point + (off, offY) for direction type 0, else the one-axis value (areaValue; `c` the centre with the offset on that axis)
     float areaU(const AreaDef& a, double ox, double oy, float c) const {
         if (a.dirType != 0) return areaValue(a, (float)(a.dirType == 2 ? oy : ox), c);
@@ -1518,6 +2086,54 @@ private:
     void setBlindArea(size_t i) { if (!objs[i].blind) { ObjState& o = objs.mut(i); o.blind = true; o.blindArea = true; areaBlind_.push_back(i); blindAny_ = true; } }
 public:
     bool anyBlind() const { return blindAny_; }
+    // ---- --shadowareay (T219) ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    // An Area Move centred on the player whose distance reads the player's y (direction type 0, the angle shape `relative`) gives an object a displacement that is a function of the player's world y. A live group
+    // has no world y (many states) and the timeline's step used 0, so every state of the group stood on the place for y = 0. The pieces below let a state put its own displacement on the object's place
+    // without the Area's offset: areaYSole names the Area when it is the only one that reaches the object (by its target group) and is the constant shape this port can place again; areaYPieces reads the
+    // place without the offset and the x the Area read; areaYDisp is areaMoveOf's arithmetic with the centre as arguments (arCx_ / arCy_ are the step's scratch, shared by every reader of the timeline).
+    // Whether Area `a` reaches object i: through its target group (no target-group index), or through the arrays its index names (the objects without a parent, the parents, and the kids of a parent). A scan of the arrays:
+    // asked once per timeline set (TrigLive::areaYAt caches the answer), not per tick.
+    bool areaReaches(const AreaDef& a, size_t i) const {
+        if (a.index < 1) { const auto m = members.find(a.target); return m != members.end() && std::find(m->second.begin(), m->second.end(), i) != m->second.end(); }
+        const int uid = objs[i].uid;
+        for (int ai : {a.index - 1, a.index}) { const auto ar = areaArrays_.find(ai); if (ar != areaArrays_.end() && std::find(ar->second.begin(), ar->second.end(), uid) != ar->second.end()) return true; }
+        const auto dk = areaDicts_.find(a.index + 1);
+        if (dk != areaDicts_.end()) for (const auto& pk : dk->second) if (std::find(pk.second.begin(), pk.second.end(), uid) != pk.second.end()) return true;
+        return false;
+    }
+    // the shape areaYDisp places again (its values may change by an Edit Area: asked at every use)
+    static bool areaYShapeOk(const AreaDef& a) { return !(a.scaleKind || a.special != -1 || a.dirType != 0 || !a.relative || !a.angleMode || a.anyVar() || a.eOutOn || a.eInBuf == -3 || (int)a.len <= 0 || a.index >= 1); }
+    const AreaDef* areaDefPtr(int uid) const { const auto it = areaDefs_.find(uid); return it == areaDefs_.end() ? nullptr : &it->second; }
+    const AreaDef* areaYSole(size_t i) const {
+        const AreaDef* sole = nullptr; int n = 0;
+        for (const auto& kv : areaDefs_) if (areaReaches(kv.second, i)) { ++n; sole = &kv.second; }
+        if (n != 1 || !sole || !areaYShapeOk(*sole)) return nullptr;
+        return sole;
+    }
+    bool areaYPieces(size_t i, double& bx, double& by, double& cx) const {
+        if (arPxStep_ != curTick_ || i >= objs.size()) return false;   // no Area ran in this step: the place stands as it is, and no state's displacement is read from it
+        const ObjState& o = objs[i];
+        bx = o.x - (double)o.ax; by = o.y - (double)o.ay; cx = arPxLast_;
+        return true;
+    }
+    // false = the Area gives this object no displacement at this centre (u >= 1, or none); dx / dy untouched
+    bool areaYDisp(const AreaDef& a, float cx, float cy, double ox, double oy, float& dx, float& dy) const {
+        const float tx = (float)a.off + cx, ty = (float)a.offY + cy;   // areaU, direction type 0, no variance
+        const float ddx = (float)ox - tx, ddy = (float)oy - ty;
+        const float u = areaTail(a, std::sqrt(ddx * ddx + ddy * ddy));
+        if (!(u < 1.0f)) return false;
+        const float e = areaEase(a, u);
+        const float dist = (float)a.moveDist;   // areaDispAt, relative + angle shape, no variance
+        if (dist == 0.0f) return false;
+        const float vx = (float)ox - cx, vy = (float)oy - cy;
+        const float len = std::sqrt(vx * vx + vy * vy);
+        float f = (1.0f - e) * dist;
+        const float fade = std::max(0.0f, (float)a.relFade);
+        if (len < fade) f = (1.0f - e) * (dist * len * (1.0f / fade));
+        if (!(len > 0.0f)) { dx = 0.0f; dy = 0.0f; return true; }
+        dy = f * (vy / len); dx = f * (vx / len);
+        return true;
+    }
 private:
     void resetArea(size_t i) {
         if (objs[i].areaStamp == areaStep_) return;   // (read first: an object already reset this step is not written, so its page is not cloned for it)
@@ -1567,7 +2183,7 @@ private:
     // the displacement of one Area for an object whose place (after its own reset) is (ox, oy), the centre at c; false = none (u >= 1, or the Area moves nothing)
     bool areaMoveDisp(const AreaDef& a, float easedU, float& dx, float& dy) const {
         const float k = 1.0f - easedU;
-        if (a.angleMode) {   // (1 - eased) * the distance, along the direction (angle 0: down: measured on c127737483, a positive distance moves the objects down)
+        if (a.angleMode) {   // (1 - eased) * the distance, along the direction (angle 0: down: measured on c<custom>, a positive distance moves the objects down)
             // processAreaMoveGroupAction: distance = (distV == 0 ? 0 : distV * V[idx + 10]) + moveDist, angle = V[idx + 11] * angleV + angle (the spec 1030 note, section 2)
             const float dist = a.moveDistV == 0 ? (float)a.moveDist : (float)a.moveDistV * vAt(10) + (float)a.moveDist;
             if (dist == 0.0f) return false;
@@ -1578,7 +2194,7 @@ private:
                 dx = f * std::cos(rad); dy = f * std::sin(rad); return true;
             }
             if (a.angle == 0.0) { dx = f * 0.0f; dy = f * -1.0f; return true; }
-            // ccpForAngle: (cos, sin) of the angle in radians; 0 degrees is "down" (the dump's moveAngle counts from there), so the direction is (cos, sin) of (angle - 90) degrees (measured: 180 up, 90 right, -90 left; the other sign is 119 objects off on c142671515)
+            // ccpForAngle: (cos, sin) of the angle in radians; 0 degrees is "down" (the dump's moveAngle counts from there), so the direction is (cos, sin) of (angle - 90) degrees (measured: 180 up, 90 right, -90 left; the other sign is 119 objects off on c<custom>)
             const float rad = (float)((a.angle - 90.0) * 0.017453292519943295);
             dx = f * std::cos(rad); dy = f * std::sin(rad);
             return true;
@@ -1589,6 +2205,7 @@ private:
         return true;
     }
     void stepAreas(double px, double py) {
+        arPxLast_ = px; arPxStep_ = curTick_;
         if (prevCam_.ok && !areaBlind_.empty()) {   // the camera is certain again: every screen Area in force is computed afresh below, so the marks of the stateless shape come off (setBlindArea)
             for (size_t i : areaBlind_) if (objs[i].blindArea) { ObjState& o = objs.mut(i); o.blind = false; o.blindArea = false; }
             areaBlind_.clear(); blindAny_ = blindSticky_;
@@ -1704,7 +2321,7 @@ private:
         // EffectGameObject::triggerObject, GJBaseGameLayer::triggerShaderCommand); the editor-icon look-only table (triggers.hpp actLookOnlyId) lists the same ids. lv22 2913 (x 20805 / 20835, group 344) and 2919 (spawn, x 4503 / 9285, groups 209 / 288)
         // kept groups 432 (187 of 188 members covered), 93 and 288 NOT supplied (39 movers with no supply slot, gd-08's list).
         const bool shader = (id >= 2904 && id <= 2924) && id != 2906 && id != 2908 && id != 2918;
-        return id == 1006 || id == 1007 || id == 1585 || id == 3009 || id == 3010 || id == 3014 || id == 3015 || shader || id == extra;
+        return id == 1006 || id == 1007 || id == 1585 || id == 3009 || id == 3010 || id == 3014 || id == 3015 || shader || id == extra || (g_shadowParticle && id == 3608);
     }
 
     // FUN_140361e80: the eased share of a command's total, as float
@@ -1724,14 +2341,30 @@ private:
     std::map<int, MoveNode> moveNodes_;
     void stepCommands() {
         moveNodes_.clear();
+        // the Follows of this step: the leader's place before anything of the step has moved it (processFollowActions reads the movement since the start of the step, after the rotations and the Moves)
+        struct Led { const Cmd* c; size_t lead; double x, y; };
+        std::vector<Led> follows;
+        // [R] 22091: the game does not add the Follow commands of one (target group, centre group). FUN_140369ae0 case 2 keeps one node per such pair in a step, made by the first command in command order;
+        // each later command of the pair overwrites its mods, and processFollowActions (0x339100) moves the target once per node. Two centres on one target are two nodes and do add
+        for (const Cmd& c : cmds_) {
+            size_t li = 0;
+            if (!c.follow || c.done || c.paused || !centreIndex(c.center, c.ctrCol, c.ctrObj, li)) continue;
+            const auto node = std::find_if(follows.begin(), follows.end(), [&c](const Led& f) { return f.c->target == c.target && f.c->center == c.center; });
+            if (node == follows.end()) follows.push_back({&c, li, objs[li].x, objs[li].y});
+            else *node = {&c, li, objs[li].x, objs[li].y};
+        }
         std::vector<std::pair<const Cmd*, double>> rots;
         std::vector<std::pair<Cmd*, double>> scales;
         for (Cmd& c : cmds_) {
             if (c.done || c.paused) continue;
-            const float dtf = (float)((1.0 / 240.0) * warp_);
+            const float dtf = physicsStepDt();
             c.time += (double)dtf;   // GroupCommandObject2::step 0x361db0: the clock runs on every step, the elapsed time of an eased command skips the first
             if (c.skip) c.skip = false;
             else c.el = c.el + dtf;
+            if (c.follow) {   // applied below, after the rotations and the Moves; it ends by its clock (dur -1 never)
+                if (c.dur != -1.0 && (double)c.el > 0.0 && (double)c.el >= c.dur) c.done = true;
+                continue;
+            }
             if (c.scale) {
                 scales.push_back({&c, share(c, 1.0)});
             } else if (!c.rotate) {
@@ -1810,7 +2443,28 @@ private:
                 o.lastTrig = n.uid; o.lastTrigId = n.id;
             }
         }
+        for (const Led& f : follows) {   // in command order: a follower that leads a later Follow has moved by then
+            const auto it = members.find(f.c->target);
+            if (it == members.end()) continue;
+            if (objs[f.lead].blind) for (size_t i : it->second) setBlind(i);
+            const double dx = (objs[f.lead].x - f.x) * f.c->modX, dy = (objs[f.lead].y - f.y) * f.c->modY;
+            if (dx == 0.0 && dy == 0.0) continue;
+            for (size_t i : it->second) {
+                ObjState& o = objs.mut(i);
+                if (!o.areaXLock) o.x += dx;
+                o.y += dy;
+                o.lastTrig = f.c->uid; o.lastTrigId = f.c->id;
+            }
+        }
         cmds_.erase(std::remove_if(cmds_.begin(), cmds_.end(), [](const Cmd& c) { return c.done; }), cmds_.end());
+    }
+
+    // the object a Rotate turns about / a Follow follows: the dump's main object of the centre group when it has that column, else the group's first member
+    bool centreIndex(int group, bool ctrCol, int ctrObj, size_t& ci) const {
+        if (ctrCol) { if (ctrObj > 0) { const auto bi = byUid.find(ctrObj); if (bi != byUid.end()) { ci = bi->second; return true; } } return false; }
+        const auto ct = group ? members.find(group) : members.end();
+        if (ct != members.end() && !ct->second.empty()) { ci = ct->second.front(); return true; }
+        return false;
     }
 
     // Rotate about a centre: the centre is the first object of the centre group (tryGetObject); every member turns round it, clockwise for a positive angle (y up)
@@ -1844,7 +2498,8 @@ private:
             const float rad = -(th * 0.01745329252f);
             const float cs = std::cos(rad), sn = std::sin(rad);
             const ObjState& C = objs[ci];   // (read into cox / coy here, before the loop writes the members: the centre may be one of them)
-            const float cox = (float)(C.x - (double)C.ax), coy = (float)(C.y - (double)C.ay);
+            const auto cb = boxOffsetOf(ci);
+            const float cox = (float)((C.x - (double)C.ax) - cb.first), coy = (float)((C.y - (double)C.ay) - cb.second);   // positions, not box centres (boxOff_)
             float mvx = 0.0f, mvy = 0.0f;   // FUN_140336780: the group's Move node of the step, once (the node is then used up)
             {
                 const auto nd = moveNodes_.find(c.target);
@@ -1852,10 +2507,11 @@ private:
             }
             for (size_t i : it->second) {
                 ObjState& o = objs.mut(i);
-                const float px = (float)((o.x - (double)o.ax) - (double)cox), py = (float)((o.y - (double)o.ay) - (double)coy);
+                const auto b = boxOffsetOf(i);
+                const float px = (float)(((o.x - (double)o.ax) - b.first) - (double)cox), py = (float)(((o.y - (double)o.ay) - b.second) - (double)coy);
                 const float qx = mvx + (float)((double)cs * px + (double)(-sn) * py + (double)cox), qy = mvy + (float)((double)sn * px + (double)cs * py + (double)coy);
-                o.x = (((double)qx - o.x) + (double)o.ax) + o.x;
-                o.y = (((double)qy - o.y) + (double)o.ay) + o.y;
+                o.x = ((((double)qx + b.first) - o.x) + (double)o.ax) + o.x;
+                o.y = ((((double)qy + b.second) - o.y) + (double)o.ay) + o.y;
                 if (ownDeg != 0.0 && !o.noOwnRot) o.rot = rotFloat ? (double)((float)o.rot + (float)ownDeg) : o.rot + ownDeg;
                 o.lastTrig = c.uid; o.lastTrigId = c.id;
             }
@@ -1863,12 +2519,14 @@ private:
         }
         const double a = dthDeg * 3.14159265358979323846 / 180.0;
         const double ca = std::cos(a), sa = std::sin(a);
-        const double cxp = objs[ci].x, cyp = objs[ci].y;
+        const auto cb = boxOffsetOf(ci);
+        const double cxp = objs[ci].x - cb.first, cyp = objs[ci].y - cb.second;   // positions, not box centres (boxOff_)
         for (size_t i : it->second) {
             ObjState& o = objs.mut(i);
             if (i != ci || c.center) {
-                const double ox = o.x - cxp, oy = o.y - cyp;
-                if (i != ci) { o.x = cxp + ox * ca + oy * sa; o.y = cyp - ox * sa + oy * ca; }
+                const auto b = boxOffsetOf(i);
+                const double ox = (o.x - b.first) - cxp, oy = (o.y - b.second) - cyp;
+                if (i != ci) { o.x = (cxp + ox * ca + oy * sa) + b.first; o.y = (cyp - ox * sa + oy * ca) + b.second; }
             }
             if (ownDeg != 0.0 && !o.noOwnRot) o.rot += ownDeg;
             o.lastTrig = c.uid; o.lastTrigId = c.id;
@@ -1907,7 +2565,8 @@ private:
         }
         if (objs[ci].blind) for (size_t i : it->second) setBlind(i);   // scaled about a place that is not the game's: so is the result
         const ObjState& C = objs[ci];
-        const float cox = (float)(C.x - (double)C.ax), coy = (float)(C.y - (double)C.ay);
+        const auto cb = boxOffsetOf(ci);
+        const float cox = (float)((C.x - (double)C.ax) - cb.first), coy = (float)((C.y - (double)C.ay) - cb.second);   // positions, not box centres (boxOff_)
         float mvx = 0.0f, mvy = 0.0f;
         {
             const auto nd = moveNodes_.find(c.target);
@@ -1915,10 +2574,11 @@ private:
         }
         for (size_t i : it->second) {
             ObjState& o = objs.mut(i);
-            const float px = (float)((o.x - (double)o.ax) - (double)cox), py = (float)((o.y - (double)o.ay) - (double)coy);
+            const auto b = boxOffsetOf(i);
+            const float px = (float)(((o.x - (double)o.ax) - b.first) - (double)cox), py = (float)(((o.y - (double)o.ay) - b.second) - (double)coy);
             const float qx = mvx + (float)((double)ax * px + (double)cox), qy = mvy + (float)((double)ay * py + (double)coy);
-            const double nx = (((double)qx - o.x) + (double)o.ax) + o.x, ny = (((double)qy - o.y) + (double)o.ay) + o.y;
-            if (std::fabs(nx - o.x) > 1e-4 || std::fabs(ny - o.y) > 1e-4) { ++sclMoves; sclMoved.insert(o.uid); }
+            const double nx = ((((double)qx + b.first) - o.x) + (double)o.ax) + o.x, ny = ((((double)qy + b.second) - o.y) + (double)o.ay) + o.y;
+            if (std::fabs(nx - o.x) > 1e-4 || std::fabs(ny - o.y) > 1e-4) { ++sclMoves; if (g_collectSclMoved) sclMoved.insert(o.uid); }
             o.x = nx; o.y = ny;
             o.osx *= ax; o.osy *= ay;   // the member's own scale goes with the transform (FUN_140335280: the new scale is the length of the matrix's columns; for an unrotated, unskewed one the old scale times the factor)
             o.lastTrig = c.uid; o.lastTrigId = c.id;
@@ -1992,13 +2652,13 @@ private:
             const long long ts = *(up - 1);
             long long delay = 0;
             const auto si2 = trigByUid_.find(su);
-            if (spawnDelayRemap && si2 != trigByUid_.end() && trigs_[si2->second].sdelay > 0.0) delay = std::max(0LL, (long long)std::llround(trigs_[si2->second].sdelay * 240.0) - 1);
+            if (spawnDelayRemap && si2 != trigByUid_.end() && trigs_[si2->second].sdelay > 0.0) delay = std::max(0LL, (long long)std::llround(trigs_[si2->second].sdelay * kTicksPerSecond) - 1);
             if (spawnDelayRemap && si2 != trigByUid_.end() && trigs_[si2->second].sordd) {   // an ordered Spawn starts each trigger of its group (x - the leftmost's x) / 311.58 seconds after its own start (FUN_140322560)
                 double x0 = 1e18;
                 const auto gm = members.find(trigs_[si2->second].target);
                 if (gm != members.end())
                     for (size_t oi : gm->second) { const auto ti2 = trigByUid_.find(objs[oi].uid); if (ti2 != trigByUid_.end()) x0 = std::min(x0, trigs_[ti2->second].cx); }
-                if (x0 < 1e17 && x.cx >= x0) delay += (long long)std::llround((x.cx - x0) / 311.58 * 240.0);
+                if (x0 < 1e17 && x.cx >= x0) delay += (long long)std::llround((x.cx - x0) / 311.58 * kTicksPerSecond);
             }
             const long long err = spawnDelayRemap ? std::llabs((t - ts) - delay) : 0;
             if (best == 0 || err < bestErr || (err == bestErr && ts > bestT)) { bestT = ts; best = su; bestErr = err; }
@@ -2031,48 +2691,107 @@ private:
     // GJEffectManager::updateCountForItem 0x36cc30: the item's number is written, and every entry waiting on the item whose number moved across its target fires its group (an entry that is not multi goes after it)
     void updateCountForItem(int item, int now) {
         if (item < 0) item = 0; if (item > 9999) item = 9999;
-        itemCount_[item] = now;
+        int& current = itemCount_[item];
+        const bool descending = current > now;
+        current = now;
         const auto rg = countReg_.find(item);
         if (rg == countReg_.end()) return;
-        std::vector<CountEntry> fire;
-        for (size_t i = 0; i < rg->second.size();) {
-            CountEntry& e = rg->second[i];
+        auto& entries = rg->second;
+        // GD Win 2.2091: updateCountForItem sorts at RVA 0x36ce12 using the target comparators 0x362d60 / 0x362d70.
+        std::sort(entries.begin(), entries.end(), [descending](const CountEntry& a, const CountEntry& b) {
+            return descending ? b.target < a.target : a.target < b.target;
+        });
+        // GD Win 2.2091: erase a one-shot before calling the group at RVA 0x36cf94, then reread the live list at 0x36d029.
+        for (size_t i = 0; i < entries.size();) {
+            CountEntry& e = entries[i];
             if (e.last != now) {
                 const int old = e.last;
                 e.last = now;
                 if ((e.target > old && e.target <= now) || (e.target < old && e.target >= now)) {
-                    fire.push_back(e);
-                    if (!e.multi) { rg->second.erase(rg->second.begin() + (long)i); continue; }
+                    const CountEntry fired = e;
+                    if (!fired.multi) entries.erase(entries.begin() + i);
+                    toggleGroupTriggered(fired.group, fired.activate, fired.trigUid);
+                    if (!fired.multi) continue;
                 }
             }
             ++i;
         }
-        for (const CountEntry& e : fire) toggleGroupTriggered(e.group, e.activate, e.trigUid);
     }
     void fireItems(long long t) {
         const auto it = itemAt_.find(t);
         if (it == itemAt_.end()) return;
         for (const auto& e : it->second) { updateCountForItem(e.first, itemCountOf(e.first) + e.second); ++itemsFed; }
     }
-    void fireTouch(long long t) {
+    // The touch calls filed under step t, in two parts. One tick of GJBaseGameLayer::update (0x3406d0) runs, in this order: GJEffectManager::updateSpawnTriggers (the call at 0x340cf5), the button
+    // phase (the virtual at +0x528: pushButton -> ringJump, a Toggle Orb's push), processCommands, checkCollisions (a touch trigger, a ring's contact) and checkSpawnObjects. A step of this timeline is the
+    // last three of one update and the first of the next (updateSpawns, spawnPhase 2), so a call of the collision pass belongs before the step's updateSpawns and a call of the button phase
+    // (`late`) after it: the entries it queues are counted for the first time by the next step's. Fired with the others, a Toggle Orb's ordered Spawn ran its group one step early (a custom
+    // level: the push in the update numbered 7120, the Toggle 6 counts of dt behind it fired in the update 7126 in the game's record and in step 7125 here, and the portal it switches on took
+    // the body a tick early).
+    void fireTouch(long long t, bool button) {
         if (!touchFed_) return;
         const auto it = touchAt_.find(t);
         if (it == touchAt_.end()) return;
-        for (int uid : it->second) {
+        const std::vector<int> calls = it->second;   // (a copy: a fire may file a call)
+        for (int uid : calls) {
+            const bool late = lateAt_.count({t, uid}) > 0;
+            if (late != button) continue;
             const auto ti = trigByUid_.find(uid);
             if (ti == trigByUid_.end()) continue;
             const TrigDef x = trigs_[ti->second];
             if (!x.touch || !modelled_.count(x.uid)) continue;
-            curLate_ = lateAt_.count({t, uid}) > 0;
+            if (g_touchCallLog) { const auto bl = byUid.find(x.uid); std::printf("touchcall: step=%lld uid=%d own_on=%d skipped=%d\n", t, x.uid, (bl != byUid.end() && objs[bl->second].on()) ? 1 : 0, (g_touchOwnOff && bl != byUid.end() && !objs[bl->second].on()) ? 1 : 0); }
+            if (g_touchOwnOff) { const auto bo = byUid.find(x.uid); if (bo != byUid.end() && !objs[bo->second].on()) { g_touchOwnOffSkipped.fetch_add(1, std::memory_order_relaxed); continue; } }   // --touchownoff
+            curLate_ = late;
+            touchCall_ = true;
             fire(x);
+            touchCall_ = false;
             curLate_ = false;
+        }
+    }
+    // FUN_14036db30 (called by GJBaseGameLayer::update with the step's dt and the time warp): every running timer adds its modifier times dt (dt over the time warp for one that ignores it); one whose stop time is
+    // enabled and lies between the old time and the new one (reached from either side) stops at it and spawns its target group on the spot. The game walks its hash map in the map's own order; here the items go in
+    // ascending order, which differs only where two timers stop in one step and one's spawn changes what the other's meets. A Time Event (3615) and a Time Control (3617) are not run: a Timer whose item one of
+    // them names is not run either (the loader).
+    void stepTimers() {
+        if (timers_.empty()) return;
+        const float dt = (float)((1.0 / kTicksPerSecond) * warp_);
+        std::vector<int> items;
+        items.reserve(timers_.size());
+        for (const auto& kv : timers_) items.push_back(kv.first);
+        // ...in the order they were made: FUN_14036db30 copies the keys of the effect manager's map (an unordered_map: its element list, a new key at the end) and counts them in that order. Two timers
+        // that reach their stop time in one step, each one's group stopping the other: the one made first spawns and erases the other (a rig, items 12 then 11: the game moved item 12's marker).
+        // (Two items whose hashes share a bucket stand next to each other in that list whatever the order they were made in: not followed.)
+        std::sort(items.begin(), items.end(), [&](int a, int b) { return timers_.find(a)->second.seq < timers_.find(b)->second.seq; });
+        for (const int item : items) {
+            const auto it = timers_.find(item);
+            if (it == timers_.end() || !it->second.running || it->second.paused) continue;   // FUN_14036db30: running (+0x28) and not paused (+0x68)
+            TimerSt& m = it->second;
+            const double old = m.time;
+            const float step = m.ignoreTW ? dt / (float)warp_ : dt;
+            const double now = (double)m.mod * (double)step + old;
+            m.time = now;
+            if (m.stopOn && ((old < m.stop && m.stop <= now) || (m.stop < old && now <= m.stop))) {
+                m.time = m.stop;
+                m.running = false;
+                if (m.target > 0) {
+                    const int target = m.target, uid = m.trigUid; const SpawnRemap keys = m.remap;   // (copies: the spawn may start this timer again)
+                    const int keepSp = curSpawnUid_; const SpawnRemap keepR = curRemap_;
+                    curSpawnUid_ = uid; curRemap_ = keys;
+                    spawnGroup(target, false, 0.0);
+                    curRemap_ = keepR; curSpawnUid_ = keepSp;
+                    ++timerSpawns;
+                }
+            }
         }
     }
     // GJEffectManager::updateSpawnTriggers 0x36c5e0: every waiting Spawn counts one step of dt up and, once its delay has run out, spawns its group (the loop's end is read before it starts: a Spawn made inside
     // it waits for the next call)
     void updateSpawns(size_t from = 0) {   // from: only the entries from this index on (the ones a late touch call has just queued, fireTouchLate)
+        // Deduplicate delayed groups in their native head phase even when the model schedules them later.
+        SpawnPhaseScope phase(spawnDedupePhase_, SpawnPhase::Head);
         if (pendLen_ == 0) return;
-        const double dt = (double)(float)((1.0 / 240.0) * warp_);
+        const double dt = (double)physicsStepDt();
         const size_t n = pendLen_;
         for (size_t i = from; i < n; ++i) {
             // 0x36c5e0: an entry whose "due" flag is set spawns again at once; otherwise a paused one waits, and a running one counts dt up and sets the flag when its delay has run out
@@ -2084,11 +2803,12 @@ private:
             if (pending_[i].done) {
                 const PendingSpawn p = pending_[i];
                 const double over = p.time - p.delay;
-                const RemapKeys keepR = curRemap_;
+                const SpawnRemap keepR = curRemap_;
                 curRemap_ = p.remap;
                 if (p.objUid) spawnObject(p.objUid, over);
                 else { const int keepSp = curSpawnUid_; curSpawnUid_ = p.trigUid; spawnGroup(p.group, p.ordered, over); curSpawnUid_ = keepSp; }
                 curRemap_ = keepR;
+                if (spawnLoopHalted_) break;
             }
         }
         size_t keep = 0;   // the end-of-call compaction: the entries that are not due close up and the end moves down (the slots beyond stay as they were)
@@ -2097,23 +2817,28 @@ private:
     }
     // GJBaseGameLayer::spawnObject 0x3227a0: a spawn-triggered trigger that is on is triggered; `over` = how far past its delay the spawn got
     void spawnObject(int uid, double over) {
+        if (spawnLoopHalted_) return;   // spawnObject checks the same loop stop at 0x3227cf.
         const auto bi = byUid.find(uid);
         if (bi == byUid.end() || !objs[bi->second].on()) return;
+        if (!watch_.empty()) { const auto wi = watch_.find(uid); if (wi != watch_.end() && (wi->second || watchOnce_.insert(uid).second)) watchReach.push_back({curTick_, uid}); }
         if (fedSpawn_.count(uid)) return;   // fired from the game's record
         const auto ti = trigByUid_.find(uid);
         if (ti == trigByUid_.end()) return;
         const TrigDef x = trigs_[ti->second];
         if (!x.spawn) return;
         if (!modelled_.count(x.uid)) {   // a spawn-triggered trigger the shadow does not run (a camera trigger, ...): the chain reached it, which is all a reader of its fire tick needs (spawnReach, a report)
+            if (timeCover && lateTrig_.count(x.uid)) lateFire(x);
             if (x.multi || spawnedOnce_.insert(x.uid).second) spawnReach.push_back({curTick_, x.uid});
             return;
         }
-        if (!x.multi && !spawnedOnce_.insert(x.uid).second) return;   // spawnObject's gate: without m_isMultiTriggered a trigger is spawned once (measured: 3,649 of 5,111 fire once in the record, 1 fires twice, none more)
+        if (!x.multi && !spawnedOnce_.insert(x.uid).second && !(g_tpRespawn && x.id == 3022)) return;   // (--tprespawn: a Teleport runs every time)   // spawnObject's gate: without m_isMultiTriggered a trigger is spawned once (measured: 3,649 of 5,111 fire once in the record, 1 fires twice, none more)
         const double keep = curOvershoot_;
         curOvershoot_ = over;
         spawnFires.push_back({curTick_, x.uid});   // the shadow's own spawn chain fired this trigger (a report)
-        if (curRemap_.empty()) fire(x);
-        else { TrigDef y = x; applyRemapKeys(y, curRemap_, remapMainObj); fire(y); }
+        { static const bool tsFire = std::getenv("TSFIRE") != nullptr;   // diagnosis (env, off): every spawned fire of every timeline, "tsfire <step> <trigger uid>" on stderr (a rig's Move against the game's trigfire row: the step is the row's tick + 1)
+          if (tsFire) std::fprintf(stderr, "tsfire %lld %d\n", (long long)curTick_, x.uid); }
+        if (curRemap_.groups.empty()) fire(x);
+        else { TrigDef y = x; applyRemapKeys(y, curRemap_.groups, remapMainObj); fire(y); }
         curOvershoot_ = keep;
     }
     // GJBaseGameLayer::spawnGroup 0x322370: if the group's bit is on, its triggers are spawned in the level's order -- all at once, or (ordered) the first now and each of the others after
@@ -2121,47 +2846,64 @@ private:
     double curExtraDelay_ = 0.0;   // see orbDelay
     void spawnGroup(int g, bool ordered = false, double over = 0.0) {
         const auto gb = groupBit.find(g);
-        if (gb != groupBit.end() && !gb->second) return;
+        if (spawnLoopHalted_ || (gb != groupBit.end() && !gb->second)) return;
         if (spawnDepth_ > 32 || pendLen_ > 100000) {   // (ours, not the game's: the game's own stop is the 10,000 spawns a step, below)
             guardHit(spawnDepth_ > 32 ? "trigshadow spawnGroup: the spawn depth" : "trigshadow spawnGroup: the pending queue", spawnDepth_ > 32 ? 32 : 100000, "a Spawn group was not spawned");
             return;
         }
-        // a group is not spawned again inside its own spawn (the layer's visited map at +0x1000), and a step spawns at most 10,000 times (m_spawnLoopCount at +0x33b4 stops everything beyond it)
-        if (spawnedStep_.count(g) || ++spawnCountStep_ > 10000) return;
-        spawnedStep_.insert(g);
+        // GD Win 2.2091: 0x3223e7..0x3224b1 stamps (group, kA40 ? source : 0, remap origin)
+        // before visiting members. Only duplicate attempts count toward the loop stop (0x322473).
+        SpawnTick& tick = spawnDedupePhase_ == SpawnPhase::NextHead ? spawnedNext_ : spawnedStep_;
+        auto& seen = spawnDedupePhase_ == SpawnPhase::Body ? tick.body : tick.head;
+        if (!seen.insert({g, spawnGroupBySource ? curSpawnUid_ : 0, curRemap_.origin}).second) {
+            if (++tick.duplicates > 10000) spawnLoopHalted_ = true;
+            return;
+        }
         ++spawnDepth_;
+        auto spawnOrderedMember = [&](int uid, float x, float x0) {
+            // GD Win 2.2091 spawnObjectsInOrder 0x32264f..0x322660: round the X delta to float before the double division and overshoot subtraction.
+            const float dx = x - x0;
+            float d = (float)((double)dx / 311.5801086425781 - over);
+            if (d <= 0.0f) { spawnObject(uid, 0.0); return; }
+            if (curExtraDelay_ != 0.0) d += (float)curExtraDelay_;
+            PendingSpawn p;
+            p.remap = curRemap_;
+            p.objUid = uid; p.delay = (double)d;
+            p.trigUid = curSpawnUid_;   // a Stop of the group that owns the spawning trigger also stops its ordered members (c<custom> Spawn 2626 / Stop 2624).
+            pendPush(p);
+        };
+        const auto native = ordered ? orderedSpawnMembers_.find(g) : orderedSpawnMembers_.end();
         const auto m = members.find(g);
-        if (m != members.end()) {
+        if (native != orderedSpawnMembers_.end()) {
+            // GD Win 2.2091 spawnObjectsInOrder 0x32263d..0x32267c: first eligible member in the group array anchors X and is called with zero overshoot, even if spawnObject declines it.
+            const auto& list = native->second;
+            if (!list.empty()) {
+                spawnObject(list.front().uid, 0.0);
+                for (size_t i = 1; i < list.size() && !spawnLoopHalted_; ++i)
+                    spawnOrderedMember(list[i].uid, list[i].x, list.front().x);
+            }
+        } else if (m != members.end()) {
             const std::vector<size_t> list = m->second;   // a copy: firing may toggle groups
-            // an ordered spawn is timed from the leftmost spawn-triggered trigger of the group (not the first one in the level's order, not the Spawn trigger's own x): the record's delays follow
-            // (x - min x) / 311.58 within 1.5 steps for 5,427 of 5,563 triggers, against 3,638 for the first in level order and 889 for the Spawn trigger's x
-            double x0 = 0.0;
+            // Archived dumps have no native group order: keep their leftmost-X approximation (5,427 of 5,563 delays within 1.5 steps).
+            float x0 = 0.f;
             if (ordered) {
                 bool any = false;
                 for (size_t i : list) {
                     const auto ti = trigByUid_.find(objs[i].uid);
                     if (ti == trigByUid_.end() || !trigs_[ti->second].spawn) continue;
-                    const double xk = (double)(float)trigs_[ti->second].cx;
+                    const float xk = (float)trigs_[ti->second].cx;
                     if (!any || xk < x0) { x0 = xk; any = true; }
                 }
             }
             for (size_t i : list) {
+                if (spawnLoopHalted_) break;
                 const auto ti = trigByUid_.find(objs[i].uid);
                 if (ti == trigByUid_.end() || !trigs_[ti->second].spawn) continue;   // not a spawn-triggered trigger (isSpawnableTrigger)
                 if (!ordered) { spawnObject(objs[i].uid, over); continue; }
-                const double xk = (double)(float)trigs_[ti->second].cx;
-                float d = (float)((xk - x0) / 311.5801086425781 - over);
-                if (d <= 0.0f) { spawnObject(objs[i].uid, 0.0); continue; }
-                if (curExtraDelay_ != 0.0) d += (float)curExtraDelay_;
-                PendingSpawn p;
-                p.remap = curRemap_;
-                p.objUid = objs[i].uid; p.delay = (double)d;
-                p.trigUid = curSpawnUid_;   // the entry of one trigger of an ordered spawn belongs to the Spawn trigger that made it: a Stop of a group that Spawn is in erases it (c141972420: Spawn 2626 spawns a group it is in, and loops until the Stop 2624 at x 8205 ends it; c113256289: a Stop of the members' group erases nothing, the Spawn is elsewhere)
-                pendPush(p);
+                spawnOrderedMember(objs[i].uid, (float)trigs_[ti->second].cx, x0);
             }
         }
         --spawnDepth_;
-        spawnedStep_.erase(g);
     }
     // the values an Item Compare can read here: mode 1 is an item counter, which the level does not write (trig_replay checks that before it sets itemCmp), so 0; mode 5 is the attempt number
     int attemptNo_ = 1;
@@ -2293,6 +3035,22 @@ public:
     }
     // the camera of the step just made, placed after it (the game's camera of a tick reads a follow target as that tick's movement left it): what the next step's camera-locked Moves take their displacement from
     void setStepCam(const Cam& c) { cam = c; prevCam_ = c; }
+    // --camtpvoid (cam_model.hpp g_camTpVoid): the camera of the step before is not the game's; the step about to run takes it as uncertain. False when it was uncertain already. `area` / `lock` get the
+    // objects the screen Areas in force and the running camera-locked Moves act on, i.e. what that step would have placed from it (a count for the caller)
+    bool voidPrevCam(std::vector<size_t>& area, std::vector<size_t>& lock) {
+        if (!prevCam_.ok) return false;
+        auto addGroup = [&](int g, std::vector<size_t>& out) { const auto m = members.find(g); if (m != members.end()) out.insert(out.end(), m->second.begin(), m->second.end()); };
+        for (int di : areaInsts_) {
+            const auto a = areaDefs_.find(di);
+            if (a == areaDefs_.end() || a->second.special > -3) continue;
+            if (a->second.index < 1) { addGroup(a->second.target, area); continue; }
+            const auto pl = areaArrays_.find(a->second.index - 1);
+            if (pl != areaArrays_.end()) for (int uid : pl->second) { const auto bi = byUid.find(uid); if (bi != byUid.end()) area.push_back(bi->second); }
+        }
+        for (const Cmd& c : cmds_) if ((c.lockCX || c.lockCY) && !c.done) addGroup(c.target, lock);
+        prevCam_.ok = false; prevCam_.okY = false;
+        return true;
+    }
     bool moveToAnyMember = true;   // a Move-To whose group has no main object takes a random member (tryGetObject); when the members agree on the axes read, the first one is the answer (agreeMember). false = the old reading (no distance)
     bool collisionModel = false;   // cfg: run the collision blocks and the Collision triggers (needs collblocks.txt)
     struct CollBlock { int uid; int blockId; double w, h; };
@@ -2301,11 +3059,24 @@ public:
     long long collEnters = 0;
     struct CollAction { int hi, lo, target; bool activate, onExit; int trigUid; };
     std::vector<CollAction> collActions_;
+    std::map<long long, std::vector<std::pair<int, bool>>> collAt_;   // --collevent: step -> contacts (block ID, started) still to be applied (addPlayerContact)
     std::map<std::pair<int, int>, bool> collActive_;   // (idMax, idMin) -> seen this step
     void registerCollision(const TrigDef& t) {
         int hi = t.collA, lo = t.collB;
         if (hi < lo) std::swap(hi, lo);
-        collActions_.push_back({hi, lo, t.target, t.collActivate, false, t.uid});
+        collActions_.push_back({hi, lo, t.target, t.collActivate, t.collPlayer && t.collOnExit, t.uid});
+    }
+    void playerContact(int blockId, bool enter) {   // --collevent: the actions of the pair (10000, blockId) that are registered now, the enter ones or the exit ones
+        for (size_t k = 0; k < collActions_.size(); ++k) {
+            const CollAction a = collActions_[k];
+            if (a.onExit == enter || a.hi != 10000 || a.lo != blockId) continue;
+            const size_t had = spawnFires.size();
+            toggle(a.target, a.activate, a.trigUid);
+            if (a.activate) { const int keepSp = curSpawnUid_; curSpawnUid_ = a.trigUid; spawnGroup(a.target, false, 0.0); curSpawnUid_ = keepSp; }
+            ++contactCalls;
+            static const bool dbg = std::getenv("COLLDUMP") != nullptr;   // observation only (stderr): the action a contact ran and what it spawned at once
+            if (dbg) { std::string u; for (size_t f = had; f < spawnFires.size(); ++f) u += " " + std::to_string(spawnFires[f].second) + "@" + std::to_string((long long)spawnFires[f].first); std::fprintf(stderr, "collcontact: step %lld block %d %s trigger %d group %d spawned%s\n", (long long)curTick_, blockId, enter ? "enter" : "exit", a.trigUid, a.target, u.c_str()); }
+        }
     }
     void objectsCollided(int idA, int idB) {
         if (idA >= 0x2712 || idB >= 0x2712) return;
@@ -2347,6 +3118,7 @@ public:
     }
 private:
     void fire(const TrigDef& t0) {
+        if (timeCover && lateTrig_.count(t0.uid)) { lateFire(t0); return; }
         if (t0.id == 901 && t0.mvtgt && !t0.dynmode) { fireNow(moveToOf(t0)); return; }
         fireNow(t0);
     }
@@ -2381,16 +3153,39 @@ private:
         } else if (t.id == 1594) {   // a Toggle Orb (object type 36, clicked while the player is on it): "activate group" switches the target group on AND spawns its triggers (trigfire.csv: the group's spawn-triggered triggers fire at the click's tick); off switches it off
             if (t.togon >= 0) {
                 if (!t.spawnOnly) toggle(t.target, t.togon == 1, t.uid);   // (a spawn-only 1594 switches nothing: its press only spawns the group)
-                if (t.togon == 1) { const int keepSp = curSpawnUid_; const RemapKeys keepR = curRemap_; const double keepX = curExtraDelay_; curSpawnUid_ = t.uid; curRemap_.clear(); curExtraDelay_ = curLate_ ? orbDelay : 0.0; spawnGroup(t.target, false, 0.0); curExtraDelay_ = keepX; curRemap_ = keepR; curSpawnUid_ = keepSp; }
+                if (t.togon == 1) { const int keepSp = curSpawnUid_; const SpawnRemap keepR = curRemap_; const double keepX = curExtraDelay_; curSpawnUid_ = t.uid; curRemap_ = {}; curExtraDelay_ = curLate_ ? orbDelay : 0.0; spawnGroup(t.target, false, 0.0); curExtraDelay_ = keepX; curRemap_ = keepR; curSpawnUid_ = keepSp; }
+            }
+        } else if (t.id == 3614) {   // a Timer (GJBaseGameLayer::activateTimerTrigger 0x33db80 -> GJEffectManager::startTimer 0x36d730)
+            if (t.tmOk) {
+                const auto it = timers_.find(t.tmItem);
+                if (it == timers_.end()) {   // a new timer: the times are rounded to float on the way in
+                    TimerSt m; m.time = (double)(float)t.tmStart; m.running = !t.tmStartPaused; m.mod = t.tmMod; m.ignoreTW = t.tmIgnoreTW; m.stop = (double)(float)t.tmStop; m.stopOn = t.tmStopOn;
+                    m.target = t.target; m.trigUid = t.uid; m.remap = curRemap_; m.seq = ++timerSeq_;
+                    timers_[t.tmItem] = m;
+                } else {   // the item's timer is there: its fields are rewritten (the remap keys are not), and its time goes back to the start unless the trigger says not to
+                    TimerSt& m = it->second;
+                    m.running = !t.tmStartPaused; m.mod = t.tmMod; m.ignoreTW = t.tmIgnoreTW; m.stop = t.tmStop; m.stopOn = t.tmStopOn; m.target = t.target; m.trigUid = t.uid;
+                    if (!t.tmDontOverride) m.time = t.tmStart;
+                }
             }
         } else if (t.id == 1268) {   // Spawn: no delay spawns its group now, a delay waits (spawnGroup of the effect manager 0x36c4f0)
-            const float d = (float)((double)(float)t.sdelay - curOvershoot_);   // SpawnTriggerGameObject::triggerObject 0x65a240
-            RemapKeys keys;   // what the call it makes carries: its own keys, then the ones it was called with; nothing for a Spawn with no keys of its own
-            if (!t.remapTo.empty()) { keys = t.remapTo; keys.insert(keys.end(), curRemap_.begin(), curRemap_.end()); }
-            if (!(d > 0.0f)) { const int keepSp = curSpawnUid_; const RemapKeys keepR = curRemap_; curSpawnUid_ = t.uid; curRemap_ = keys; spawnGroup(t.target, t.sordd, d < 0.0f ? -(double)d : 0.0); curRemap_ = keepR; curSpawnUid_ = keepSp; }
-            else { PendingSpawn p; p.group = t.target; p.ordered = t.sordd; p.delay = (double)d; p.trigUid = t.uid; p.remap = keys; pendPush(p); }
+            if (!spawnDelayKnown(t)) return;
+            float delay = (float)t.sdelay;
+            if (t.srange != 0.f) {
+                // GD Win 2.2091 play: 0x65a281..0x65a2c9 draws once from the shared LCG at 0x90bf68.
+                const unsigned r15 = drawTriggerR15();
+                const float r = (float)r15 / 32767.f;
+                const float variation = ((r + r) - 1.f) * t.srange;
+                delay = std::max(0.f, delay + variation);
+            }
+            // 0x65a2f8..0x65a303 subtracts a parent's overshoot in double, *after* the clamp.
+            const float d = (float)((double)delay - curOvershoot_);
+            const SpawnRemap keys = spawnRemapOf(t, curRemap_);
+            if (!(d > 0.0f)) { const int keepSp = curSpawnUid_; const SpawnRemap keepR = curRemap_; curSpawnUid_ = t.uid; curRemap_ = keys; spawnGroup(t.target, t.sordd, d < 0.0f ? -(double)d : 0.0); curRemap_ = keepR; curSpawnUid_ = keepSp; }
+            // GD Win 2.2091 GJEffectManager::spawnGroup 0x36c4f0..0x36c4f2 rejects nonpositive targets before enqueueing, after the trigger's RNG draw.
+            else if (t.target > 0) { PendingSpawn p; p.group = t.target; p.ordered = t.sordd; p.delay = (double)d; p.trigUid = t.uid; p.remap = keys; pendPush(p); }
         } else if (t.id == 3607) {   // Sequence (0x655c50): the count per remap key (the trigger's maps +0x758 last call [float, -1 none], +0x798 count), then the group of the list that holds that count
-            const int key = t.seqUnique && !curRemap_.empty() ? -curRemap_.back().second : 0;
+            const int key = t.seqUnique ? curRemap_.origin : 0;   // RVA 0x655c9a..0x655ca7 reads the same final remap token
             SeqState& s = seq_[(long long)t.uid * 4294967296LL + (unsigned)key];
             const float lastT = s.has ? s.lastT : -1.0f;
             int idx = s.idx;
@@ -2416,9 +3211,12 @@ private:
                 spawnGroup(group, false, 0.0);
                 curSpawnUid_ = keepSp;
             }
+        } else if (t.id == 1912 && t.randOk && t.randFixed) {   // the side is the chance's alone (markRandom): spawned as below, no number drawn
+            const int group = (float)t.randChance < 0.0f ? t.center : t.target;
+            if (group > 0) { const int keepSp = curSpawnUid_; curSpawnUid_ = t.uid; spawnGroup(group, false, 0.0); curSpawnUid_ = keepSp; }
         } else if ((t.id == 1912 || t.id == 2068) && t.randOk) {   // Random / Advanced Random: one draw of the trigger LCG (the global at base+0x90bf68 on 22091: x' = x * 0x343fd + 0x269ec3, r = (x' >> 16) & 0x7fff), then the chosen group is spawned
-            rng_ = rng_ * 0x343fdULL + 0x269ec3ULL;
-            const float r = (float)(unsigned)((rng_ >> 16) & 0x7fff) / 32767.0f;
+            const unsigned r15 = drawTriggerR15();
+            const float r = (float)r15 / 32767.0f;
             int group = 0;
             if (t.id == 1912) group = (float)t.randChance < r * 100.0f ? t.center : t.target;
             else {
@@ -2427,16 +3225,15 @@ private:
                 int acc = 0;
                 for (const auto& e : t.seqTargets) { acc += e.second; if (x <= acc) { group = e.first; break; } }
             }
-            ++randDraws_;
-            if (g_randLogReplay && !g_randLogFile.empty()) if (FILE* lf = std::fopen(g_randLogFile.c_str(), "a")) { std::string cands; if (t.id == 2068) for (const auto& e : t.seqTargets) cands += (cands.empty() ? "" : ".") + std::to_string(e.first); else cands = std::to_string(t.target) + "." + std::to_string(t.center); std::fprintf(lf, "%lld,%d,%d,%u,%d,%llu,%s\n", stepNo_, t.uid, t.id, (unsigned)((rng_ >> 16) & 0x7fff), group, (unsigned long long)(rng_ & 0xffffffffULL), cands.c_str()); std::fclose(lf); }
+            if (g_randLogReplay && !g_randLogFile.empty()) if (FILE* lf = std::fopen(g_randLogFile.c_str(), "a")) { std::string cands; if (t.id == 2068) for (const auto& e : t.seqTargets) cands += (cands.empty() ? "" : ".") + std::to_string(e.first); else cands = std::to_string(t.target) + "." + std::to_string(t.center); std::fprintf(lf, "%lld,%d,%d,%u,%d,%llu,%s\n", stepNo_, t.uid, t.id, r15, group, (unsigned long long)(rng_ & 0xffffffffULL), cands.c_str()); std::fclose(lf); }
             if (group > 0) { const int keepSp = curSpawnUid_; curSpawnUid_ = t.uid; spawnGroup(group, false, 0.0); curSpawnUid_ = keepSp; }
         } else if (t.id == 2900) {   // Rotate Gameplay: only its channel half is here (rotateGameplay 0x31f980: m_changeChannel -> layer +0x33c = m_targetChannelID, and the channel's reverse bit = direction 2 / 3)
             if (t.rgSwarm && t.rgSwch >= 0) { activeChan_ = t.rgSwch; chanRev_[t.rgSwch] = (unsigned)(t.rgDir - 2) < 2u; }   // the channel's reverse bit is the pure predicate gnddir - 2 <u 2 (dp/src/dp/step.hpp applyRotation)
             if (!t.rgChanOnly) vertical_ = t.rgDir == 1 || t.rgDir == 2;   // the rotation half: up / down travel along y, left / right along x (measured: 24 of 24 fires after a dir-2 turn and 68 of 74 after a dir-1 turn line up with y, 831 of 849 after a dir-4 turn and all after dir 3 with x)
         } else if (t.id == 3022) {   // Teleport: the player is put somewhere (outside the collision pass); the event says when and which trigger
-            events.push_back({curTick_, t.uid, t.id, t.raw});
+            if (!(g_tpResetSkip && curTick_ <= 1)) events.push_back({curTick_, t.uid, t.id, t.raw});   // (--tpresetskip: the reset's own pass moves nobody)
         } else if (t.id == 2066) {   // Gravity: the trigger sets the value (EffectGameObject::triggerObject; +0xb8c of the player it names)
-            gravChanges.push_back({curTick_, t.gpl, t.gmod, t.uid});
+            gravChanges.push_back({curTick_, t.gpl, t.gmod, t.uid, touchCall_});
         } else if (t.id == 2899) {   // Options (processOptionsTrigger 0x32ba90): the controls of a player are disabled / enabled
             if (t.optp1 != 0) { controlsDisabled[0] = t.optp1 == 1; ctrlChanges.push_back({curTick_, 0, controlsDisabled[0]}); }
             if (t.optp2 != 0) { controlsDisabled[1] = t.optp2 == 1; ctrlChanges.push_back({curTick_, 1, controlsDisabled[1]}); }
@@ -2467,6 +3264,11 @@ private:
                                 }
                             }
                             else for (size_t k = 0; k < pendLen_; ++k) if (pending_[k].trigUid == x.uid) pending_[k].paused = t.stopMode == 1;
+                        } else if (x.id == 3614) {   // FUN_140368bc0, 0xe1e: the timers whose trigger uid (+0x48: the Timer trigger that started or last restarted them) is this one are erased, or their paused byte (+0x68) is set / cleared
+                            for (auto it = timers_.begin(); it != timers_.end();) {
+                                if (it->second.trigUid != x.uid) { ++it; continue; }
+                                if (t.stopMode == 0) it = timers_.erase(it); else { it->second.paused = t.stopMode == 1; ++it; }
+                            }
                         }
                     }
             }
@@ -2522,7 +3324,7 @@ private:
                 }
             }
         } else if (t.id == 1935) {
-            if (t.tw > 0.0) warp_ = std::min(t.tw, 1.0);   // above 1 the game runs more steps per frame instead (dumps: tw 1.5 and a player step of 1.0x)
+            if (t.tw > 0.0) warp_ = std::clamp((float)t.tw, 0.1f, 2.0f);   // PlayLayer::updateTimeWarp, GD Win 2.2091 RVA 0x50a264..0x50a285.
         } else if (t.id == 1346) {
             Cmd c;
             c.uid = t.uid; c.id = t.id; c.lockrot = t.lockrot;
@@ -2532,6 +3334,10 @@ private:
             // that fires while an earlier one of the same (target, centre) is running REPLACES it; with the byte clear both run and add (claimRotationAction). The byte is set by GJBaseGameLayer::resetLevelVariables
             // from the level (`level+0x1c8 == 0`): measured on 64 customs it follows the levels of the old version (levelsettings.txt fixRadiusCollision = fixGravityBug = fixNegativeScale = 0), see rotReplace
             if (rotReplace) for (Cmd& o : cmds_) if (o.rotate && !o.done && o.target == c.target && o.center == c.center) o.done = true;
+            cmds_.push_back(c);
+        } else if (t.id == 1347 && t.followOk) {   // createFollowCommand (22091 base+0x25cae0)
+            Cmd c;
+            c.uid = t.uid; c.id = t.id; c.follow = true; c.dur = t.dur; c.target = t.target; c.center = t.center; c.ctrObj = t.ctrObj; c.ctrCol = t.ctrCol; c.modX = t.fMx; c.modY = t.fMy;
             cmds_.push_back(c);
         } else if (t.id == 2067 && t.sclOk) {
             Cmd c;
@@ -2572,6 +3378,7 @@ private:
             // a trigger whose own object is switched off (a Toggle of one of its groups) is passed over without firing (checkSpawnObjects)
             const auto bi = byUid.find(t.uid);
             if (bi == byUid.end() || objs[bi->second].on()) fire(t);
+            if (spawnLoopHalted_) break;   // GJBaseGameLayer::checkSpawnObjects tests the stop at 0x3221ee.
         }
     }
 };

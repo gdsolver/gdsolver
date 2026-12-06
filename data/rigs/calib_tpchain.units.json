@@ -1,0 +1,18 @@
+[
+ {
+  "unit": 0,
+  "spawn_x": 600.0,
+  "nested": 0,
+  "delay_s": 0.05,
+  "target_y": 500.0,
+  "t_cross": 463
+ },
+ {
+  "unit": 1,
+  "spawn_x": 1500.0,
+  "nested": 1,
+  "delay_s": 0.05,
+  "target_y": 500.0,
+  "t_cross": 1156
+ }
+]

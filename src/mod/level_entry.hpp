@@ -61,6 +61,8 @@ inline void reverseSyncForLevel(GJGameLevel* level) {
 inline void attemptAutoForLevel(GJGameLevel* level) {
     g_attemptAutoCount = -1;
     g_attemptAutoKeeps = false;
+    g_preludeHave = false; g_preludeKept.clear();   // cfg attemptprelude: the snapshot belongs to its level
+    g_attemptPrelude = g_attemptPreludeCfg; g_preludeAutoOn = false; g_preludeWatchDone = false; g_preludeTinyDeaths = 0;
     if (!level || !g_attemptAuto || g_attemptOne || g_attemptCount >= 0) return;
     const std::string str = level->m_levelType == GJLevelType::Main
         ? std::string(LocalLevelManager::sharedState()->getMainLevelString(level->m_levelID.value()))
@@ -199,6 +201,8 @@ inline bool enterConfiguredLevel() {
     // cfg attemptauto: decided afresh at every entry, so a pin never outlives its level.
     g_attemptAutoCount = -1;
     g_attemptAutoKeeps = false;
+    g_preludeHave = false; g_preludeKept.clear();
+    g_attemptPrelude = g_attemptPreludeCfg; g_preludeAutoOn = false; g_preludeWatchDone = false; g_preludeTinyDeaths = 0;
     if (g_attemptAuto && !g_attemptOne && g_attemptCount < 0) {
         const std::string fullStr = srcKind == "main"
             ? std::string(LocalLevelManager::sharedState()->getMainLevelString(g_cfg.levelId))

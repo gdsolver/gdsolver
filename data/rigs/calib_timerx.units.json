@@ -1,0 +1,25 @@
+[
+ {
+  "unit": 0,
+  "item": 7,
+  "stop": 1.05,
+  "mod": 1.0,
+  "dont_override": 0,
+  "marker_group": 100
+ },
+ {
+  "unit": 1,
+  "item": 8,
+  "stop": 0.5,
+  "mod": 2.0,
+  "dont_override": 1,
+  "marker_group": 101
+ },
+ {
+  "what": "timerx",
+  "timers_x": [
+   600.0,
+   780.0
+  ]
+ }
+]

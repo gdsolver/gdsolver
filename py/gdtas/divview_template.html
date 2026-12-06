@@ -81,6 +81,7 @@
 <script id="data" type="application/json">__DATA_JSON__</script>
 <script>
 "use strict";
+const TICKS_PER_SECOND = __TICKS_PER_SECOND__;
 const D = JSON.parse(document.getElementById("data").textContent);
 const M = D.meta, T0 = M.t0, T1 = M.t1, N = T1 - T0 + 1;
 const S = D.series;
@@ -473,7 +474,7 @@ function updatePanel() {
   const t = Math.round(tick), i = t - T0;
   document.getElementById("tickno").textContent = t;
   const ref = GD && GD.x[i] != null ? GD : S.find(s => s.x[i] != null);
-  document.getElementById("progress").textContent = ref ? `x ${ref.x[i].toFixed(0)} of ${X_END.toFixed(0)}  (${(100 * ref.x[i] / X_END).toFixed(1)}%)   ${(t / 240).toFixed(1)} s` : "";
+  document.getElementById("progress").textContent = ref ? `x ${ref.x[i].toFixed(0)} of ${X_END.toFixed(0)}  (${(100 * ref.x[i] / X_END).toFixed(1)}%)   ${(t / TICKS_PER_SECOND).toFixed(1)} s` : "";
   let h = "<tr><th></th><th>x</th><th>y</th><th>vy</th><th>mode</th><th>og</th><th>held</th><th>on</th></tr>";
   for (const s of S) {
     const sn = s.snap[i];
@@ -588,7 +589,7 @@ let last = performance.now();
 function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000); last = now;
   if (playing) {
-    tick += dt * 240 * speed;
+    tick += dt * TICKS_PER_SECOND * speed;
     if (tick >= T1) { tick = T1; playing = false; document.getElementById("bPlay").textContent = "play"; }   // stop AT the end
     dirty = true;
   }

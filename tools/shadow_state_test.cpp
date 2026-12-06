@@ -6,6 +6,7 @@
 // 3. press reset: a press empties usedRings (+0x850), and the block packed after it says so.
 // 4. a run of steps: a cube on a floor with a pad and a ring, stepped 400 times with presses, once on one SelfShadow and once packed / unpacked between every two
 //    steps; the images, the sets and the world's activated flags must be the same at every step.
+#include "dp/constants.hpp"   // the dp headers read these globals; constants.hpp comes first, as in dpcore
 #include "dp/shadow_state.hpp"
 #include "dp/shadow.hpp"
 
@@ -68,7 +69,7 @@ int main() {
         setup(sh, world, W, {11});
         sh.img.b = templateImage(x0, y0);
         ShadowLite sl;
-        sh.ever = {10, 11};
+        sh.ever.clear(); sh.ever.insert(10); sh.ever.insert(11);
         slPack(sh, W, sl);
         CHECK(sl.nEver == 2 && !(sl.flags & kSlOverflow), "both objects the pass saw are in the list");
         // the mover leaves the neighbourhood (far away), the player moves on; repeat pack / unpack while it is away
@@ -99,7 +100,7 @@ int main() {
         // the seed rule: a static pad behind the seed's player is in ever by everW, not by the list
         ShadowLite s2;
         sh.img.f32(po::PosX, 500.0f);
-        sh.ever = {10};
+        sh.ever.clear(); sh.ever.insert(10);
         slSeedRule(sh, W, s2);
         slPack(sh, W, s2);
         slUnpack(s2, sh.img.b, W, sh, -3.0e38f);
@@ -113,7 +114,7 @@ int main() {
         SlWorld W;
         setup(sh, world, W, {});
         sh.img.b = templateImage(x0, y0);
-        sh.usedRings = {20};
+        sh.usedRings.clear(); sh.usedRings.insert(20);
         ShadowLite sl;
         slPack(sh, W, sl);
         CHECK(sl.nUsed == 1 && sl.used[0] == 20, "usedRings is carried");
@@ -170,7 +171,7 @@ int main() {
                 if (slCarried(o)) wordsSame = false; else uncarried.insert(o);
             }
             // the two sets less what b drops on purpose (static, right edge at or behind pruneW: the player cannot meet it again unless it reaches back, which marks b ambiguous)
-            auto live = [&](const std::set<int>& e, bool count) {
+            auto live = [&](const auto& e, bool count) {
                 std::set<int> r;
                 for (int u : e) {
                     const long long wi = a.worldIndexOf(u);

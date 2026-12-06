@@ -68,6 +68,26 @@ def cleared_plan(kit: Path, result_text: str) -> tuple[Path | None, dict]:
                "last_splice_inputs": int(spliced[-1]) if spliced else None}
 
 
+# cfg keys that would keep a replay under the pin or on an attempt count the run did not play: dropped when the replay is "no pin"
+PRELUDE_REPLAY_DROPS = ("attemptauto", "attemptprelude", "attemptpreludeauto", "attemptone", "attemptcount")
+
+
+def prelude_final_state(result_text: str, extra_cfg: list[str] | None = None) -> bool:
+    """Whether the run ENDED with attemptprelude on: the cfg value, then each "on by itself" line sets it on and each
+    "automatic switch undone" line puts it back to the cfg value (the mod's own order of events)."""
+    cfg_on = False
+    for c in extra_cfg or []:
+        k, _, v = c.partition("=")
+        if k.strip().lower() == "attemptprelude":
+            cfg_on = v.strip().lower() not in ("", "0", "false", "off", "no")
+    on = cfg_on
+    for ln in result_text.splitlines():
+        if ln.startswith("attemptprelude: on by itself"):
+            on = True
+        elif ln.startswith("attemptprelude: automatic switch undone"):
+            on = cfg_on
+    return on
+
 def judge_clear(kit: Path, level_file: Path | str, worker: int, outcome: str, result_text: str,
                 find_prelude=None, mod_file: Path | None = None, extra_cfg: list[str] | None = None,
                 max_prelude: int = 3, timeout_s: float = 480.0) -> tuple[str, dict]:
@@ -97,6 +117,13 @@ def judge_clear(kit: Path, level_file: Path | str, worker: int, outcome: str, re
         if find_prelude is None:
             import seqify  # py/seqify.py
             find_prelude = seqify.find_prelude
+        # A solve that ended with attemptprelude ON (cfg attemptprelude=1, or switched on by itself and not undone since) played every attempt as the
+        # second of a session whose first attempt was empty. The judge replays what a player meets: the game's own attempt handling (no pin, no snapshot),
+        # after k empty prelude attempts. With the pin on a replay would drop the kept items again and no k could clear. A run that switched on and then
+        # undid the switch (an "automatic switch undone" line after "on by itself") finished under the pin: it is judged as any other run, with its own cfg.
+        if prelude_final_state(result_text, extra_cfg):
+            extra_cfg = [c for c in (extra_cfg or []) if c.split("=", 1)[0].strip().lower() not in PRELUDE_REPLAY_DROPS] + ["attemptauto=0"]
+            notes["judged_without_pin"] = True
         k = find_prelude(planp, ["level=9001", f"levelfile={level_file}", "clearance=1"], worker,
                          max_prelude=max_prelude, timeout_s=timeout_s, mod_file=mod_file, extra_cfg=extra_cfg)
     except Exception as e:  # noqa: BLE001 -- any failure of the check is "unverified", never a clear

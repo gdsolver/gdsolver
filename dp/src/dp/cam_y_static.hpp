@@ -8,6 +8,7 @@
 // group y (the timeline's moving group), and the trigger itself (its fire tick and keys 10 / 30 / 85 / 71 / 212 / 213 / 453): all four come from the timeline in the dp.
 // Checked against the dump: tools/cam_y_static_check.cpp.
 #pragma once
+#include "dp/tickrate.hpp"
 #include <algorithm>
 #include <cmath>
 #include "dp/trigshadow.hpp"   // gdtrig::eased
@@ -33,7 +34,7 @@ struct CamYStatic {
     // one tick; liveY = the y of the follow group (ignored unless following); returns +0x1e4, rate = the lerp rate the static branch hands to the camera
     float step(float liveY, float* rate) {
         ++k;
-        const double D = (double)tw.dur * 240.0;
+        const double D = (double)tw.dur * kTicksPerSecond;
         const float t = D <= 0.0 ? 1.0f : gdtrig::eased((float)std::min(1.0, (double)k / D), tw.ease, tw.easeRate);
         const float T = tw.follow ? liveY : tw.target;
         float nw;
@@ -59,7 +60,7 @@ struct CamYStatic {
 // (the incremental follow update point += (T - point) * (t - tprev) / (1 - tprev) from point = start + (T - start) * tprev gives start + (T - start) * t: [R] by induction, the float rounding differs at ~1e-5).
 // start = the previous tick's camera centre ([M] 7/7), T = the target group's first object's y + 90 ([M] 20/20), bezier tangent = the camera's speed one tick before the fire, (c414[t-1] - c414[t-2]) * 240 ([M] 8/8).
 inline float camYStaticPointAt(const CamYTween& tw, float start, long long k, float T, float* rate) {
-    const double D = (double)tw.dur * 240.0;
+    const double D = (double)tw.dur * kTicksPerSecond;
     const float t = D <= 0.0 ? 1.0f : gdtrig::eased((float)std::min(1.0, (double)k / D), tw.ease, tw.easeRate);
     float nw;
     if (t >= 1.0f) nw = T;

@@ -3,6 +3,7 @@
 // <player_in.hex> is the scratch player's bytes as GD was entered with them (call_out.txt's `player_in`), <player_out.hex> what GD left (`player`). The port runs on a copy of the first and
 // the result is compared with the second word by word; the words that hold pointers (the scratch object's own) and the sprite-side words are not compared.
 //   cl /std:c++17 /O2 /EHsc /I dp/src tools/call_compare.cpp
+#include "dp/constants.hpp"   // the dp headers read these globals; constants.hpp comes first, as in dpcore
 #include "dp/upd.hpp"
 
 #include <algorithm>

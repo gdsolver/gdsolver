@@ -11,6 +11,7 @@
 // Ownership: the group input is a by-reference argument of the phase-1 lambda (CamYGroup, a local of the group's scope), the portal event a thread_local cleared before the child's advance and read right after it on the same
 // thread; both carry the tick stamp and a mismatch is counted and not used. No camera value travels in a global.
 #pragma once
+#include "dp/tickrate.hpp"
 #include <cmath>
 #include "dp/cam_y.hpp"
 #include "dp/cam_y_obs.hpp"
@@ -46,7 +47,7 @@ inline CamyStateOut camyStepState(float pCamY, uint8_t pCp, float pStart, float 
     if (yt.staticY) {   // a Camera Static trigger (1914) of the timeline is in force: its point from the trigger's keys, the start (the previous tick's centre) and tangent (the camera's speed) of the tick it fired, the target group's object
         cp = 254;
         ++g_camyObs.staticTicks; if (!yt.st.tgtKnown) ++g_camyObs.staticTgtUnk;
-        if (yt.yev) { start = centrePrev; tan = (unseeded || yt.tw != 1.0f || pDy < -1e29f) ? -1e30f : pDy * 240.0f; }
+        if (yt.yev) { start = centrePrev; tan = (unseeded || yt.tw != 1.0f || pDy < -1e29f) ? -1e30f : pDy * kTicksPerSecondF; }
         const bool rest = tan > 1e29f;   // S3-2: at rest at the anchor (camTan 1e30): the point is camTwStart, constant, whatever the trigger's target
         known1914 = rest ? (yt.tw == 1.0f && !yt.unkCam) : (tan > -1e29f && yt.st.tgtKnown && yt.tw == 1.0f && !yt.unkCam);
         unk = !known1914;
@@ -86,7 +87,7 @@ inline CamyStateOut camyStepState(float pCamY, uint8_t pCp, float pStart, float 
         const gdcam::CamYPortalOut po = gdcam::camYPortal(pi);
         if (!po.enter) cp = 0;
         else {
-            const double D = ((cp & 128) ? 0.4 : 0.5) * 240.0;
+            const double D = ((cp & 128) ? 0.4 : 0.5) * kTicksPerSecond;
             const float u = (float)std::min(1.0, (double)k / D);
             const float e = gdtrig::eased(u, 1, 2.0f);
             ci.staticY = start + (po.target - start) * e; ci.staticStart = start; ci.staticTarget = po.target; ci.mode2ec = po.h; ci.b310 = true; ci.staticRate = 1.0f;
@@ -94,6 +95,9 @@ inline CamyStateOut camyStepState(float pCamY, uint8_t pCp, float pStart, float 
         }
     }
     ci.staticOn = staticOn;
+    // MEASURED (2026-11-26, T220 O4; the 22 GD reference dumps, 456,594 tick pairs): the largest one-tick move the level's own physics makes is |dx| 3.61 and |dy| 19.57 px (lv22; lv12 17.13), so the 20 px
+    // that stands for "a teleport happened" is 0.4 px above it, and four y-steps of 20.2 - 21.3 (lv12 x2, lv18 x2) cannot be told from a fast ordinary move by distance alone. An event raised by the teleport itself has no such margin:
+    // the model's own teleport can set it, and GD's own call is checkCameraLimitAfterTeleport. Ledger: campaign-fixup-elimination, T220 O4 (teleport).
     if (!snap && !staticOn && c.frame == 0 && std::fabs(cwy - pY) > 20.0) { const double cy = pCamY; if (320.0 + cy + 90.0 < cwy || cy - 90.0 > cwy) snap = true; }
     ci.snap = snap;
     gdcam::CamYState st; st.camY = pCamY;

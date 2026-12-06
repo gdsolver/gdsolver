@@ -7,7 +7,7 @@ solves a level by playing it — inside the game, from cold.
 from the latest release, drop it into Geometry Dash's `geode/mods/` folder and
 start the game. [Geode](https://geode-sdk.org) 6.0.0 or newer has to be installed first (this
 mod does not load on Geode 5); see [Installing](#installing). The same file holds an experimental Android build
-(android64, GD 2.2091, Geode 6; [docs/ANDROID.md](docs/ANDROID.md)). The results and solutions published here were measured on Windows (GD 2.2091, Geode 6.0.0) in a 1706x960 (16:9) window. At another resolution or texture quality, or on another platform (Android included), the same level can be solved differently and take a different time.
+(android64, GD 2.2091, Geode 6; [docs/ANDROID.md](docs/ANDROID.md)). The results and solutions published here were measured on Windows (GD 2.2091, Geode 6.0.0) in a 2560x1440 (16:9) window. At another resolution or texture quality, or on another platform (Android included), the same level can be solved differently and take a different time.
 
 <p align="center">
   <img src="docs/media/solve-to-replay.webp" width="720"
@@ -56,16 +56,18 @@ Each of these nine was solved cold, the way any level is — the play button,
 **Solve**, and nothing else: no seeds, no previous solution, no hints, nothing but
 the level. The videos were recorded on the builds that were current at the time
 (v0.5.0 to v0.8.0). The v0.7.0 build cleared the first six; the v0.8.0 release
-candidate cleared all nine.
+candidate cleared all nine, and so did the v0.9.0 one.
 
 These are other people's levels, solved by a bot. A solution is a TAS, not a
 completion: while the mod drives nothing is recorded, and its replays are marked as
 bot input (see [Safety](#safety--community-notes)). They are also custom levels,
-and unlike the official levels they are not guaranteed to solve: on v0.5.0, of
-100 rated levels drawn at random, 93 cleared within 20 minutes each, and of the 29
-of those saved in 2.2, 26. Of 126 levels the game itself features (Daily, Weekly
-and Event), 77 cleared on v0.7.0: 42 of 50 Daily, 24 of 50 Weekly and 11 of 26
-Event levels ([docs/CUSTOM_LEVELS.md](docs/CUSTOM_LEVELS.md)).
+and unlike the official levels they are not guaranteed to solve: on v0.9.0, 106 of the
+129 levels the game itself features (Daily, Weekly and Event) cleared in one measurement,
+each given up to 5,400 s: 50 of 50 Daily, 36 of 50 Weekly and 20 of 29 Event levels
+([docs/CUSTOM_LEVELS.md](docs/CUSTOM_LEVELS.md)). Earlier measurements: on v0.7.0, 77 of 126 of
+those levels (42 of 50 Daily, 24 of 50 Weekly and 11 of 26 Event), each given up to
+20 minutes; on v0.5.0, of 100 rated levels drawn at random, 93 cleared within 20 minutes
+each, and of the 29 of those saved in 2.2, 26.
 
 Give it a level and it looks for an input sequence that clears it. It does not
 re-implement the game's physics: an approximate, measured-where-it-matters model
@@ -98,7 +100,9 @@ Those levels are also the supported set — see [What's next](#whats-next) for
 where custom levels and platformer mode stand.
 
 The per-level results — repairs and times for the 22 official levels, with and without
-coins, and how they compare with v0.7.0 — are in [docs/RESULTS.md](docs/RESULTS.md).
+coins, and how they compare with v0.8.0 — are in [docs/RESULTS.md](docs/RESULTS.md).
+
+**v0.9.0, reference values** (the release candidate, cold; the 22 official levels in one game session, the custom levels one level per game start): the 22 official levels clear in 21 repairs in all with every coin (v0.8.0: 23) and 14 for the end of the level alone (v0.8.1: 15); the 17 spin-off levels clear in 23 repairs for the end of the level alone (v0.8.0: 13), and the six that have coins in 52 with every coin (20); of the 129 Daily, Weekly and Event levels, 106 clear (Daily 50 of 50, Weekly 36 of 50, Event 20 of 29), in one measurement on one build with one limit of 5,400 s per level ([docs/CUSTOM_LEVELS.md](docs/CUSTOM_LEVELS.md)).
 
 **v0.8.0, reference values** (the release candidate, cold, measured on the lab machine with the package built there; the full tables are in
 [docs/RESULTS.md](docs/RESULTS.md)): the 22 official levels clear in 23 repairs in all with every coin (v0.7.0: 27) and 15 for the end of the
@@ -201,10 +205,11 @@ Around that loop:
 
 **Custom levels — most solve now; some of the newest gimmicks do not yet.**
 Nothing in the loop is specific to the official levels, and any level can be
-picked. On the v0.5.0 release build, 100 rated levels drawn at random were each
-given up to 20 minutes, and 93 cleared cold (67 on v0.4.0). Levels built only from parts
-that existed before 2.0 mostly solve as they are; most of this release's model
-work went into the 2.1 and 2.2 gimmicks, and of the levels saved in those
+picked. On v0.9.0, 106 of the 129 Daily, Weekly and Event levels the game features
+cleared cold, each given up to 5,400 s. On the v0.5.0 release build, 100 rated levels
+drawn at random were each given up to 20 minutes, and 93 cleared cold (67 on v0.4.0).
+Levels built only from parts that existed before 2.0 mostly solve as they are; most of
+v0.5.0's model work went into the 2.1 and 2.2 gimmicks, and of the levels saved in those
 versions 46 of 49 and 26 of 29 cleared (35 and 11 on v0.4.0).
 The regression covers the official levels only, so a custom level's result is
 outside what it keeps honest. The play menu says so up front: a yellow line on a
@@ -244,7 +249,7 @@ yet, and divergences.**
 physics model: the model steps states and fires the triggers, the rules credit,
 kill and score, and a search only decides which states to keep and which inputs
 to try. Two more searches sit behind that interface beside the reachability DP —
-Beam and Monte Carlo, experimental, picked in the play menu's Options — since one
+Beam and Monte Carlo, experimental, picked in the mod's settings (the play menu's Options button) — since one
 search tuned for every level may not exist. What is left is the rest of the
 interface, the parts the searches still read directly, and a way to measure a
 search without running the game. The search is the part that needs no knowledge
@@ -281,7 +286,7 @@ built for it stays off, writes one line to the log and shows one line on screen,
 it were not installed. Nothing else is needed — no Python, no external process, no second copy of the game.
 
 **Android** (android64, GD 2.2091 on Geode 6.0.0): the same gdsolver.solver.geode holds an Android build (since v0.8.1), which goes into the
-Geode launcher's geode/mods/ folder the same way. It is experimental: The results and solutions published here were measured on Windows (GD 2.2091, Geode 6.0.0) in a 1706x960 (16:9) window. At another resolution or texture quality, or on another platform (Android included), the same level can be solved differently and take a different time.
+Geode launcher's geode/mods/ folder the same way. It is experimental. The results and solutions published here were measured on Windows (GD 2.2091, Geode 6.0.0) in a 2560x1440 (16:9) window. At another resolution or texture quality, or on another platform (Android included), the same level can be solved differently and take a different time.
 On Android the mod does not check the game's build as it does on Windows.
 [docs/ANDROID.md](docs/ANDROID.md) says how the port differs.
 
@@ -329,9 +334,19 @@ artwork and the music. While a level is on screen an overlay reports what the lo
 F10 draws the iteration map: where the repair rounds went, and where the model — rather than
 the plan — was wrong. While a solve runs with the screen dark, the replay panel (`Tab`) plays
 GD's own record of the deepest attempt the game has verified, in the free area to the right.
-Under Solve, Options holds Section search, Avoid glitches (Off, Glitches only, or Glitches + wave)
-and the search itself, each with an (i) button saying what its values mean. Leaving a level ends
-its solve.
+The Options button (the gear at the menu's top right) opens the mod's settings page, where the
+Solve choices live: Section search, Avoid glitches (Off, Glitches only, or Glitches + wave), the
+search itself, and the fixed replay step, each with a description of what
+its values mean. Choices saved by earlier versions of the play menu are copied into those settings
+the first time this version starts. Leaving a level ends its solve.
+
+A Solve that stops before it clears (you leave the level, close the game, or stop it) keeps the
+deepest plan the game has verified, one file per level in the mod's save folder (`resume/`). The
+next time you press Start with Solve on that level, a dialog asks whether to **Resume** from that
+partial solution or **Start Over**. Resuming is an explicit resume of the same run: the result
+file says `resumed`, and it is never reported as a cold solve. A saved partial is used only if the
+level's data, the mod version and the Solve settings are all the same as when it was saved;
+otherwise it is dropped and the game says so.
 
 The overlay has no key that lets a player do what the game does not allow: no warp, no noclip,
 no forced mode, no infinite jump. It is for watching a run, not for changing one.

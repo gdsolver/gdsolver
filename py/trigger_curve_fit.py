@@ -40,6 +40,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gdtas.paths import LEVEL_DATA
+from gdtas.tickrate import TICKS_PER_SECOND
 
 # GD's EasingType (solver.hpp dumps these raw integers)
 EASE_NAME = {
@@ -198,7 +199,7 @@ def resolve_controls(trig, by_group):
             continue
         moves = (T["ox"] != 0.0 or T["oy"] != 0.0)
         stack = [(T["target"], T["ox"], T["oy"],
-                  T["dur"] * 240.0 if moves else 0.0,
+                  T["dur"] * TICKS_PER_SECOND if moves else 0.0,
                   T["ease"] if moves else 0, T["erate"] if moves else 2.0,
                   T["lockx"] or T["locky"])]
         ctl = {}
@@ -212,7 +213,7 @@ def resolve_controls(trig, by_group):
                     if t2["target"] == 0:
                         continue
                     m2 = (t2["ox"] != 0.0 or t2["oy"] != 0.0)
-                    d2 = t2["dur"] * 240.0 if m2 else 0.0
+                    d2 = t2["dur"] * TICKS_PER_SECOND if m2 else 0.0
                     if m2 and d2 >= dur:
                         nk, nr = t2["ease"], t2["erate"]
                     else:

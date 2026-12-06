@@ -3,6 +3,7 @@
 // Only the rows of fn 1 (pushButton) whose entry image is a spider. The level's solids and hazards come from objrects.txt (static positions: a moving block is where the dump saw it first), the
 // flying band and the free-mode byte from the nearest row of ctraw.csv of the same run. The exit image is compared word by word, outside the containers btraw keeps apart.
 //   cl /std:c++17 /O2 /EHsc /I dp/src tools/spider_test.cpp
+#include "dp/constants.hpp"   // the dp headers read these globals; constants.hpp comes first, as in dpcore
 #include "dp/buttons.hpp"
 #include "dp/upd.hpp"
 
@@ -181,10 +182,10 @@ int main(int argc, char** argv) {
         std::vector<GObj> world = objs;
         RingTouches rt;
         for (const auto& r : pre.arr) rt.arr.push_back(r.uid);
-        rt.now = pre.touched;
+        rt.now = dp::FlatSet<int>(pre.touched.begin(), pre.touched.end());
         c.objs = &world;
         c.p22 = true;
-        std::set<int> used = pre.used;
+        dp::FlatSet<int> used(pre.used.begin(), pre.used.end());
         ButtonsBody b;
         b.c = &c;
         b.touch = &rt;

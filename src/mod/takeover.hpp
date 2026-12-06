@@ -47,6 +47,7 @@
 // that checkpoint, and so on back to the plan's own flight: each checkpoint line names the
 // attempt that took it (dump=) and the checkpoint that attempt had started from (parent=).
 // ============================================================
+#include "mod/tickrate.hpp"
 #include "mod/level_slice.hpp"
 #include <ctime>
 
@@ -56,7 +57,7 @@ namespace takeover {
 // The last two seconds before the point run at the person's speed, so they see what they are
 // about to play; before that the plan is flown at up to this many update calls a frame (4 ticks
 // each, dt pinned as a seek pins it).
-constexpr long long kLeadTicks = 2 * 240;
+constexpr long long kLeadTicks = 2 * tickrate::kDefaultTicksPerSecond;   // a window written in ticks: it does not follow the rate (tickrate.hpp)
 constexpr int kApproachMax = 250;
 // By x there is no tick to aim at: a fixed pace until this far short of the point (two seconds at
 // the fastest speed portal is about 1,150 px; at 16 calls a frame a frame covers at most ~150).

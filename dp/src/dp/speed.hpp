@@ -1,4 +1,5 @@
 #pragma once
+#include "dp/tickrate.hpp"
 #include "dp/prelude.hpp"
 
 namespace dp {
@@ -59,11 +60,11 @@ inline double g_startSpeedMul = 0.0;
 // 826.5 ulps of x above 16,384 (ulp 0.001953125), a tie that rounds to even, so the model stepped 827 ulps where GD steps 826 every tick (lv22 reversed, x 21,100..22,400: GD 22,345.939453 -> 22,344.326172, ctraw rows 18,626..18,631; the model 22,344.324219). One ulp of x, 0.002 px, which opens a
 // contact edge a few ticks later (B-v2: 11 windows of lv22 at 2e-3, all of them mini cube in the reversed stretch).
 inline float dxForSpeedMul(double mul) {
-    if (mul < 0.8) return 251.16f / 240.0f;   // 0.7
+    if (mul < 0.8) return 251.16f / kTicksPerSecondF;   // 0.7
     if (mul < 1.0) return 1.29825044f;        // 0.9  normal
-    if (mul < 1.2) return 387.42f / 240.0f;      // 1.1
-    if (mul < 1.45) return 468.0f / 240.0f;   // 1.3
-    return 576.0f / 240.0f;                   // 1.6
+    if (mul < 1.2) return 387.42f / kTicksPerSecondF;      // 1.1
+    if (mul < 1.45) return 468.0f / kTicksPerSecondF;   // 1.3
+    return 576.0f / kTicksPerSecondF;                   // 1.6
 }
 // ...and the inverse. Some rules need GD's `speed` multiplier itself (the rotation
 // easing while grounded; it is not proportional to dx -- the dx for 1.3 is 1.95,
@@ -82,11 +83,11 @@ inline uint8_t speedCodeForDx(double dxF) {
 }
 inline float dxForSpeedId(int id) {
     switch (id) {
-        case 200: return 251.16f / 240.0f;   // 0.7  slow      UNVERIFIED
+        case 200: return 251.16f / kTicksPerSecondF;   // 0.7  slow      UNVERIFIED
         case 201: return kDxF;               // 0.9  normal
-        case 202: return 387.42f / 240.0f;   // 1.1  = 1.61425, see the note above
-        case 203: return 468.0f / 240.0f;    // 1.3  = 1.95, see the note above
-        case 1334: return 576.0f / 240.0f;   // 1.6            UNVERIFIED
+        case 202: return 387.42f / kTicksPerSecondF;   // 1.1  = 1.61425, see the note above
+        case 203: return 468.0f / kTicksPerSecondF;    // 1.3  = 1.95, see the note above
+        case 1334: return 576.0f / kTicksPerSecondF;   // 1.6            UNVERIFIED
         default: return kDxF;
     }
 }
@@ -136,7 +137,7 @@ inline double ballRotRate(bool mini, bool airborne, double dx) {
     const double V = (dx > 0.0) ? ((double)kDxF / dx) : 1.0;
     const double rate = airborne ? (340.0 / (S * 0.80 * V))
                                  : (120.0 / (S * 0.20 * V));
-    return rate / 240.0;
+    return rate / kTicksPerSecond;
 }
 
 struct CubePhys { double jump, g; };
@@ -318,9 +319,9 @@ inline bool g_stopJump = true;
 // --reversetrig (ON since 2026-10-24; --no-reversetrig is the off arm): the Reverse trigger (id 1917). GJBaseGameLayer::reverseDirection (0x218160) calls
 // PlayerObject::doReversePlayer (0x398510) on each player that is not locked: it TOGGLES m_isGoingLeft (+0x9c2) -- no
 // correction owed, unlike the ring or pad (reversePlayer 0x398430, --revcarry) -- and the next tick's x step runs the
-// other way at the same speed. A crossing trigger fires in the collision pass of the tick whose move carries x past it;
-// the first tick that runs left is the next one. Forward crossings only: a Reverse met while going left (the queue's
-// direction there is not measured), and touch- or spawn-started ones, are left as they were.
+// other way at the same speed. A crossing trigger fires in the collision pass of the tick whose move carries x past it
+// (shadow_step.hpp: in the channel's direction); the first tick that runs the other way is the next one. A
+// spawn-started one, and one on another channel than 0, are left as they were.
 inline bool g_reverseTrig = true;
 // --spidernoextcol: the spider's surface search (step.hpp spiderTargetGd) does not see an Extended Collision object.
 // spiderTestJumpInternal asks staticObjectsInRect / damagingObjectsInRect, which walk the section grid, and
@@ -589,6 +590,9 @@ inline bool g_shiftDbgDone = false;
 // are otherwise rebuilt from the bound by a uniform-scale inversion. A mode portal stretched along one axis only (34 x 288.5 at rot 45) came out 45.7 x 115.6 wide, 12.7 px
 // off at the end, and the model took it a tick away from GD (t=6085, t=7442).
 inline bool g_portalObbMode = true;
+// --portalobbinv (OFF by default; --no-portalobbinv): an oriented portal / speed portal whose group rotates and scales at once is tested with the box the bound gives at the angle it has now (dynamics.hpp turnedBox),
+// not the loaded size (boxScale refuses a bound whose two halves grew differently, which the turn alone does).
+inline bool g_portalObbInv = false;
 
 
 // Always on (was --shrinksnap): on the tick a cube turns mini the stair snap is taken by the FIRST solid of the contact order only (step.hpp).

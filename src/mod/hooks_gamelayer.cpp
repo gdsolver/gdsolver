@@ -1,4 +1,5 @@
 // GJBaseGameLayer hook: tick control, fast loop, replay/serve, section solver, tracing.
+#include "mod/tickrate.hpp"
 #include "mod/gd_raw.hpp"
 #include "mod/playlayer_helpers.hpp"
 #include "mod/profsample.hpp"
@@ -395,6 +396,12 @@ class $modify(GJBaseGameLayer) {
         secsolve::g_onActive = [] { syncSectionHooks(); };
         itermap::g_cpAhead = [](long long now, long long target) { return seekcp::aheadOf(now, target); };
         itermap::g_cpLine = [] { return seekcp::summary(); };
+    }
+    // A level slice's copy takes the level's own 2.2 changes bytes right after every reset has derived its own (level_slice.hpp giveFlags22), so
+    // the reset itself, checkpoint restores and the section search's restores all go on with the level's values.
+    void resetLevelVariables() {
+        GJBaseGameLayer::resetLevelVariables();
+        levelslice::giveFlags22(this);
     }
     // The EXACT rect the spider's target search queries (cfg `hitboxtrace=1`,
     // `srect:`/`drect:` lines). spiderTestJumpInternal (win 0x3943f0) builds two
@@ -893,8 +900,8 @@ class $modify(GJBaseGameLayer) {
                     char hb[192];
                     snprintf(hb, sizeof(hb),
                         "hitch: frame=%.0fms tick=%lld game=%.2f music=%.2f d=%.2f",
-                        frameMs, (long long)g_tick, (double)g_tick / 240.0, musicSec,
-                        musicSec - (double)g_tick / 240.0);
+                        frameMs, (long long)g_tick, (double)g_tick / tickrate::kTicksPerSecond, musicSec,
+                        musicSec - (double)g_tick / tickrate::kTicksPerSecond);
                     writeResult(hb);
                 }
             }
@@ -912,7 +919,7 @@ class $modify(GJBaseGameLayer) {
                 double musicSec = 0.0;
                 if (auto* fe = FMODAudioEngine::sharedEngine())
                     musicSec = fe->getMusicTimeMS(0) / 1000.0;
-                double gameSec = (double)g_tick / 240.0;
+                double gameSec = (double)g_tick / tickrate::kTicksPerSecond;
                 // timeForPos returns, from the level's speed layout, "the time at which
                 // this position should be reached" (GD uses it for music/trigger sync).
                 // Difference from the real game time = fast/slow relative to the chart
@@ -1379,6 +1386,7 @@ class $modify(GJBaseGameLayer) {
                         const long long target = s.tick + g_cfg.snapVerify;
                         for (int guard = 0; g_tick < target && guard < 4096; ++guard)
                             GJBaseGameLayer::update((float)(1.0 / 60.0));
+                        if (g_tick < target) writeResult("snapverify: the replay stopped at its bound of 4096 updates at tick " + std::to_string((long long)g_tick) + " of " + std::to_string((long long)target) + " - the comparison below covers what it reached");
                         g_snapProbe = nullptr;
                         // compare by tick, so a frozen update or a skipped row
                         // cannot silently align two different moments
@@ -1639,7 +1647,7 @@ class $modify(GJBaseGameLayer) {
         // backward frame-step, which physics cannot do in reverse and so must replay.
         if (probe::g_pause && !itermap::seeking()) {
             if (probe::g_step > 0) {
-                GJBaseGameLayer::update(probe::g_step / 240.0f);
+                GJBaseGameLayer::update(probe::g_step / tickrate::kTicksPerSecondF);
                 probe::g_step = 0;
             }
             return; // freeze game time completely
@@ -1682,7 +1690,7 @@ class $modify(GJBaseGameLayer) {
         if (g_started && g_paused && !itermap::seeking()) {   // ...and the same for this stop
             if (g_stepTicks > 0) {
                 ev("STEP_exec", g_stepTicks);
-                GJBaseGameLayer::update(g_stepTicks / 240.0f);
+                GJBaseGameLayer::update(g_stepTicks / tickrate::kTicksPerSecondF);
                 g_stepTicks = 0;
                 flushAll();
             }
@@ -2514,51 +2522,43 @@ class $modify(GJBaseGameLayer) {
         // membership, printed when either changes, with the tick and the run.
         if (!itermap::g_objWatch.empty() && m_objects && g_started && !g_sessionOver) {
             static const void* s_layer = nullptr;
-            static std::vector<std::pair<GameObject*, int>> s_objs;   // object, last (disabled | in-section<<1)
+            static std::vector<std::pair<GameObject*, std::array<int, 5>>> s_objs;   // object, last (flags, x, y, slot, live count)
             if (s_layer != this) {
                 s_layer = this;
                 s_objs.clear();
                 for (auto* o : CCArrayExt<GameObject*>(m_objects))
                     if (o && std::find(itermap::g_objWatch.begin(), itermap::g_objWatch.end(), o->m_uniqueID)
                                  != itermap::g_objWatch.end())
-                        s_objs.emplace_back(o, -1);
+                        s_objs.emplace_back(o, std::array<int, 5>{-1, -1, -1, -1, -1});
             }
-            // ...with the two bytes staticObjectsInRect (0x211260) tests before it takes an object --
+            // ...with the two bytes staticObjectsInRect (GD Win 2.2091 0x318407..0x31841e) tests before it takes an object --
             // +0x305 (taken whatever its groups) and +0x28e (taken by an enabledGroups query only when 0)
-            // -- and the object's slot in its section against the section's live count (layer+0x3658),
+            // -- and the object's slot in its non-effect section against the live count (layer+0x3758),
             // which bounds the query's walk.
             for (auto& [o, last] : s_objs) {
-                const auto* ob = reinterpret_cast<const uint8_t*>(o);
-                const int b305 = ob[gdoff::kObjIsActivated], b28e = ob[gdoff::kObjGroupDisabled];
-                // the slot and the live count of its section (removeObjectFromSection: +0x278 / +0x27c /
-                // +0x270; staticObjectsInRect: counts at layer+0x3658, sections at layer+0x35b0)
-                const int outer = *reinterpret_cast<const int*>(ob + gdoff::kObjOuterSectionIndex);
-                const int inner = *reinterpret_cast<const int*>(ob + gdoff::kObjMiddleSectionIndex);
-                const int slot = *reinterpret_cast<const int*>(ob + gdoff::kObjSomeOtherIndex);
+                const int b305 = o->m_isActivated, b28e = o->m_isGroupDisabled;
+                // The non-effect slot is +0x274 (removeObjectFromSection 0x32fbce..0x32fbec), not the all-object slot at +0x270.
+                const int outer = o->m_outerSectionIndex, inner = o->m_middleSectionIndex, slot = o->m_innerSectionIndex;
                 int liveCount = -1;
-                {
-                    const auto* lb = reinterpret_cast<const uint8_t*>(this);
-                    const long long xs = (*reinterpret_cast<const long long*>(lb + gdoff::kLayerNonEffectObjects + 8)
-                                          - *reinterpret_cast<const long long*>(lb + gdoff::kLayerNonEffectObjects)) >> 3;
-                    const long long cv = *reinterpret_cast<const long long*>(lb + gdoff::kLayerNonEffectObjectsSizes);
-                    if (outer >= 0 && inner >= 0 && outer < xs && cv) {
-                        const long long vp = *reinterpret_cast<const long long*>(cv + (long long)outer * 8);
-                        if (vp) {
-                            const long long d0 = *reinterpret_cast<const long long*>(vp);
-                            const long long d1 = *reinterpret_cast<const long long*>(vp + 8);
-                            if (d0 && inner < (d1 - d0) / 4) liveCount = *reinterpret_cast<const int*>(d0 + (long long)inner * 4);
-                        }
+                bool filed = false;
+                if (outer >= 0 && inner >= 0 && (size_t)outer < m_nonEffectObjects.size()) {
+                    const auto* col = m_nonEffectObjects[outer];
+                    if (col && (size_t)inner < col->size()) if (const auto* cell = (*col)[inner]) {
+                        liveCount = (*m_nonEffectObjectsSizes[outer])[inner];
+                        filed = slot >= 0 && slot < liveCount && (*cell)[slot] == o;
                     }
                 }
                 const int now = (o->m_isGroupDisabled ? 1 : 0) | (o->m_outerSectionIndex >= 0 ? 2 : 0)
-                                | (b305 ? 4 : 0) | (b28e ? 8 : 0) | ((slot < liveCount ? 1 : 0) << 4);
-                if (now == last) continue;
-                last = now;
+                                | (b305 ? 4 : 0) | (b28e ? 8 : 0) | (filed ? 16 : 0);
+                const std::array<int, 5> here{now, outer, inner, slot, liveCount};
+                if (here == last) continue;
+                last = here;
                 writeResult("objwatch: t=" + std::to_string((long long)g_tick) + " uid=" + std::to_string(o->m_uniqueID)
                             + " disabled=" + std::to_string(now & 1) + " sec=" + std::to_string(o->m_outerSectionIndex)
                             + " b305=" + std::to_string(b305) + " b28e=" + std::to_string(b28e)
                             + " sec=(" + std::to_string(outer) + "," + std::to_string(inner) + ") slot=" + std::to_string(slot)
                             + " live=" + std::to_string(liveCount)
+                            + " filed=" + std::to_string(filed)
                             + " run=" + (seekcp::g_from < 0 ? std::string("head") : "cp@" + std::to_string(seekcp::g_from)));
             }
         }        // cfg batchlog (print only): the ticks each update call ran, (end of the last call, now]
@@ -7553,21 +7553,166 @@ class $modify(GJBaseGameLayer) {
                     g_stallResetPending = true;
                 }
             }
+            // T220 O5 (observation only, nothing reads it): is the WORLD still when the player has been? A hash of every object's position, taken once 300 ticks into a stillness and
+            // again when the guard fires; `stall-world: moved=0` says nothing but the player was held (a fixed point for as long as the inputs stay constant), moved=1 that the level kept
+            // moving things (a period, or a change still coming) and a player-only fixed point would not have been enough.
+            // What GD still has queued (GJEffectManager): the delayed Spawns, the running group commands (Move / Rotate / ...), the move nodes, the pulses, the opacity actions, the timers and the
+            // count / toggle actions. All empty = nothing is waiting to change anything (the effect manager is where 2.2 keeps the future).
+            const auto effectSig = [this]() {
+                std::string s;
+                if (auto* em = m_effectManager) {
+                    char b[320];
+                    snprintf(b, sizeof(b), "spawn=%zu cmd=%zu/%zu/%zu/%zu cmdmap=%zu movec=%zu/%zu/%zu/%zu dyn=%zu pulse=%zu/%zu opac=%zu timer=%zu/%zu count=%zu tog=%zu touch=%zu coll=%zu",
+                             em->m_spawnTriggerActions.size(), em->m_unkVector518.size(), em->m_unkVector530.size(), em->m_unkVector5b0.size(), em->m_unkVector600.size(),
+                             em->m_unkMap5c8.size(), em->m_unkMap618.size(), em->m_unkVector6c0.size(), em->m_unkVector6d8.size(), em->m_unkVector6f0.size(), em->m_unkVector708.size(),
+                             em->m_pulseEffectVector.size(), em->m_pulseEffectMap.size(), em->m_opacityEffectMap.size(), em->m_timerItemMap.size(), em->m_unkMap3f8.size(),
+                             em->m_countTriggerActions.size(), em->m_unkVector248.size(), em->m_unkVector1e0.size(), em->m_unkVector230.size());
+                    s = b;
+                } else s = "(no effect manager)";
+                return s;
+            };
+            static std::string s_eff300;
+            static uint64_t s_world300 = 0;
+            static long long s_world300For = -2;
+            const auto worldHash = [this]() {
+                uint64_t h = 1469598103934665603ull;
+                if (m_objects)
+                    for (auto* o : CCArrayExt<GameObject*>(m_objects)) {
+                        if (!o) continue;
+                        const CCPoint q = o->getPosition();
+                        uint32_t bx, by; std::memcpy(&bx, &q.x, 4); std::memcpy(&by, &q.y, 4);
+                        h = (h ^ bx) * 1099511628211ull; h = (h ^ by) * 1099511628211ull;
+                    }
+                return h;
+            };
+            if (s_stallSince >= 0 && g_tick - s_stallSince == 300 && s_world300For != s_stallSince) { s_world300 = worldHash(); s_eff300 = effectSig(); s_world300For = s_stallSince; }
             const float px = m_player1->getPositionX();
             const float py = m_player1->getPositionY();
+            // cfg stallfixed (default off): the stillness is a FIXED POINT -- the plan has no input left, the player and every object are where they were a tick ago, nothing GD queued (a delayed
+            // Spawn, a running Move's node, a timer) is waiting, and the end sequence (which GD's scheduler runs, not the effect manager) has not started -- and then nothing can change it, so the
+            // attempt is ended now instead of after 3000 more ticks (T220 O5; the 3000 applies only with cfg stallproof=0).
+            struct FixSig { float x, y, vy, rot, x2, y2; uint64_t world; int eff[12]; };
+            static FixSig s_fixPrev{}; static long long s_fixPrevTick = -2;
+            bool fixedPoint = false;
+            if (g_cfg.stallFixed && s_stallSince >= 0 && g_tick >= s_stallSince && px == s_stallX && py == s_stallY && g_nextInput >= g_cfg.inputs.size()
+                && !m_player1->m_isLocked && !m_levelEndAnimationStarted && !endzoneGrace && m_effectManager) {
+                auto* em = m_effectManager;
+                FixSig cur{};
+                cur.x = px; cur.y = py; cur.vy = (float)m_player1->m_yVelocity; cur.rot = m_player1->getRotation();
+                if (m_player2) { cur.x2 = m_player2->getPositionX(); cur.y2 = m_player2->getPositionY(); }
+                cur.world = worldHash();
+                const size_t sz[12] = {em->m_spawnTriggerActions.size(), em->m_unkVector518.size(), em->m_unkVector530.size(), em->m_unkVector5b0.size(), em->m_unkVector600.size(),
+                                       em->m_unkMap618.size() + em->m_unkMap650.size() + em->m_unkMap688.size(), em->m_unkVector6c0.size() + em->m_unkVector6d8.size() + em->m_unkVector6f0.size(),
+                                       em->m_unkVector708.size(), em->m_timerItemMap.size(), em->m_unkMap3f8.size(), em->m_pulseEffectVector.size(), em->m_unkVector1e0.size()};
+                for (int q = 0; q < 12; ++q) cur.eff[q] = (int)sz[q];
+                // what is time-driven (a delayed Spawn, a move node of any kind, a dynamic move, a timer) must be empty; the rest (group commands, pulses, registrations) only has to be unchanged
+                const bool timeEmpty = sz[0] == 0 && sz[5] == 0 && sz[6] == 0 && sz[7] == 0 && sz[8] == 0 && sz[9] == 0
+                    && em->m_unkVector560.empty();   // a running Move / Rotate / Follow command (a Rotate or Scale moves no position)
+                fixedPoint = timeEmpty && s_fixPrevTick == (long long)g_tick - 1 && std::memcmp(&cur, &s_fixPrev, sizeof(FixSig)) == 0;
+                s_fixPrev = cur; s_fixPrevTick = (long long)g_tick;
+            }
+            // cfg stallproof (default on) / stallproofcheck (default off): the STRICT fixed point. Unlike stallfixed's, a running group command refuses it (a Rotate or Scale changes a hit box
+            // without moving a position, and an easing Move can start with a step that rounds to nothing), and the world's hash also holds each object's rotation, scale and toggle
+            // byte. The cheap tests come first: the objects are hashed only on a still tick with nothing waiting. Not covered: the player's own timers (a dash's, a boost's).
+            // The effect manager's command lists (22091): a Move / Rotate / Follow command runs as an element of the vector at +0x610 (m_unkVector560), which postMoveActions
+            // (0x36af30) erases once it has finished; a kept keyframe command is a pointer in +0x5c8 (m_unkVector518); +0x5e0 (m_unkVector530) is the pool of free command objects
+            // createKeyframeCommand (0x366fd0) takes from, so its size says nothing about what is running and it is left out.
+            bool provenPoint = false;
+            static std::string s_refusedSizes;   // the check: what the last still tick without a proof had waiting
+            static FixSig s_proven{}; static long long s_provenAt = -1; static int s_provenAttempt = -1;   // the check: the proof being watched
+            bool nowKnown = false;
+            const char* refused = "the player moved, the end sequence began or the plan has input left";
+            FixSig now{};
+            if (g_cfg.stallProof || g_cfg.stallProofCheck) {
+                static FixSig s_proofPrev{}; static long long s_proofPrevTick = -2; static int s_proofPrevAttempt = -1;
+                if (s_stallSince >= 0 && g_tick >= s_stallSince && px == s_stallX && py == s_stallY && g_nextInput >= g_cfg.inputs.size()
+                    && !m_player1->m_isLocked && !m_levelEndAnimationStarted && !endzoneGrace && m_effectManager) {
+                    auto* em = m_effectManager;
+                    const size_t sz[12] = {em->m_spawnTriggerActions.size(), em->m_unkVector518.size(), em->m_unkVector560.size(), em->m_unkVector5b0.size(), em->m_unkVector600.size(),
+                                           em->m_unkMap618.size() + em->m_unkMap650.size() + em->m_unkMap688.size(), em->m_unkVector6c0.size() + em->m_unkVector6d8.size() + em->m_unkVector6f0.size(),
+                                           em->m_unkVector708.size(), em->m_timerItemMap.size(), em->m_unkMap3f8.size(), em->m_pulseEffectVector.size(), em->m_unkVector1e0.size()};
+                    bool idle = true;
+                    for (int q = 0; q < 10; ++q) idle = idle && sz[q] == 0;
+                    if (!idle) {
+                        refused = "something is waiting in the effect manager";
+                        if (g_cfg.stallProofCheck) {
+                            char zb[200];
+                            snprintf(zb, sizeof(zb), "spawn=%zu kept=%zu running=%zu v5b0=%zu v600=%zu cmdmaps=%zu movenodes=%zu dyn=%zu timers=%zu map3f8=%zu", sz[0], sz[1], sz[2], sz[3], sz[4], sz[5], sz[6], sz[7], sz[8], sz[9]);
+                            s_refusedSizes = zb;
+                        }
+                    } else {
+                        now.x = px; now.y = py; now.vy = (float)m_player1->m_yVelocity; now.rot = m_player1->getRotation();
+                        if (m_player2) { now.x2 = m_player2->getPositionX(); now.y2 = m_player2->getPositionY(); }
+                        uint64_t h = 1469598103934665603ull;
+                        const auto add = [&h](float v) { uint32_t b; std::memcpy(&b, &v, 4); h = (h ^ b) * 1099511628211ull; };
+                        if (m_objects)
+                            for (auto* o : CCArrayExt<GameObject*>(m_objects)) {
+                                if (!o) continue;
+                                const CCPoint q = o->getPosition();
+                                add(q.x); add(q.y); add(o->getRotationX()); add(o->getRotationY()); add(o->m_scaleX); add(o->m_scaleY);
+                                h = (h ^ (o->m_isGroupDisabled ? 1u : 0u)) * 1099511628211ull;
+                            }
+                        now.world = h;
+                        for (int q = 0; q < 12; ++q) now.eff[q] = (int)sz[q];
+                        nowKnown = true;
+                    }
+                }
+                provenPoint = nowKnown && s_proofPrevAttempt == g_attempt && s_proofPrevTick == (long long)g_tick - 1 && std::memcmp(&now, &s_proofPrev, sizeof(FixSig)) == 0;
+                if (nowKnown) { s_proofPrev = now; s_proofPrevTick = (long long)g_tick; s_proofPrevAttempt = g_attempt; }
+            }
+            // with cfg stallproof the strict fixed point is the only fixed point: it takes precedence over stallfixed's looser one
+            if (g_cfg.stallProof) fixedPoint = provenPoint;
+            // the 3000 still ticks (not with cfg stallproof, where only a proof ends a stillness outside the end sequence)
+            const bool longStill = !g_cfg.stallProof && s_stallSince >= 0 && g_tick - s_stallSince >= 3000 && !endzoneGrace;
+            // the guard ends the attempt on this tick: the one condition, read by the check's lines below and by the end itself
+            const bool guardEnds = s_stallSince >= 0 && px == s_stallX && py == s_stallY && g_tick >= s_stallSince
+                && (fixedPoint || longStill || (endzoneHung && g_tick - s_stallSince >= 300));
+            if (g_cfg.stallProofCheck) {
+                char pb[320];
+                if (s_provenAt >= 0 && (s_provenAttempt != g_attempt || (long long)g_tick < s_provenAt)) {
+                    snprintf(pb, sizeof(pb), "stallproofcheck: attempt=%d the proof of t=%lld was not closed (the attempt ended by something other than the stall guard)", s_provenAttempt, s_provenAt);
+                    writeResult(pb);
+                    s_provenAt = -1;
+                }
+                if (s_provenAt >= 0 && !(nowKnown && std::memcmp(&now, &s_proven, sizeof(FixSig)) == 0)) {
+                    snprintf(pb, sizeof(pb), "stallproofcheck: VIOLATION attempt=%d proven at t=%lld, changed at t=%lld: %s", g_attempt, s_provenAt, (long long)g_tick,
+                             !nowKnown ? refused : now.world != s_proven.world ? "an object moved, turned, scaled or was toggled" : "the player or an effect list changed");
+                    writeResult(pb);
+                    s_provenAt = -1;
+                } else if (s_provenAt < 0 && provenPoint) {
+                    s_proven = now; s_provenAt = (long long)g_tick; s_provenAttempt = g_attempt;
+                    snprintf(pb, sizeof(pb), "stallproofcheck: attempt=%d proven at t=%lld (still since t=%lld)", g_attempt, (long long)g_tick, (long long)s_stallSince);
+                    writeResult(pb);
+                }
+                // the guard ends the attempt on this tick, by whichever condition: did the proof hold to the end
+                if (guardEnds && s_provenAt >= 0) {
+                    snprintf(pb, sizeof(pb), "stallproofcheck: attempt=%d the proof of t=%lld held until the guard ended the attempt at t=%lld", g_attempt, s_provenAt, (long long)g_tick);
+                    writeResult(pb);
+                    s_provenAt = -1;
+                } else if (guardEnds) {   // never silent: a stillness the guard ends without a proof says why
+                    writeResult("stallproofcheck: attempt=" + std::to_string(g_attempt) + " the guard ends a stillness with no proof (" + refused + (s_refusedSizes.empty() ? "" : "; " + s_refusedSizes) + ")");
+                }
+            }
             if (s_stallSince < 0 || px != s_stallX || py != s_stallY
                 || g_tick < s_stallSince) {
                 s_stallX = px; s_stallY = py; s_stallSince = g_tick;
-            } else if ((g_tick - s_stallSince >= 3000 && !endzoneGrace)
-                       || (endzoneHung && g_tick - s_stallSince >= 300)) {
+            } else if (guardEnds) {
                 char sb[256];
                 snprintf(sb, sizeof(sb),
                     "stall: attempt=%d the player has not moved since t=%lld "
-                    "(x=%.3f y=%.3f) - ending the attempt",
-                    g_attempt, (long long)s_stallSince, (double)px, (double)py);
+                    "(x=%.3f y=%.3f) - ending the attempt%s",
+                    g_attempt, (long long)s_stallSince, (double)px, (double)py, g_cfg.stallProof && provenPoint ? " (a fixed point: cfg stallproof)" : fixedPoint ? " (a fixed point: cfg stallfixed)" : "");
                 writeResult(sb);
+                if (s_world300For == s_stallSince && g_tick - s_stallSince > 300) {
+                    char wsb[160];
+                    snprintf(wsb, sizeof(wsb), "stall-world: attempt=%d still since t=%lld, objects' positions %s between t=%lld and t=%lld", g_attempt, (long long)s_stallSince,
+                             worldHash() == s_world300 ? "unchanged (moved=0)" : "changed (moved=1)", (long long)s_stallSince + 300, (long long)g_tick);
+                    writeResult(wsb);
+                    writeResult("stall-effects: t=" + std::to_string((long long)s_stallSince + 300) + " " + s_eff300);
+                    writeResult("stall-effects: t=" + std::to_string((long long)g_tick) + " " + effectSig());
+                }
                 // the verdict, before the end is reported: stillness for the bound (StallStill), or the end sequence that never completed (EndzoneHung); `since` = where the stillness began
-                g_verdict = AttemptVerdict{(g_tick - s_stallSince >= 3000 && !endzoneGrace) ? AttemptEnd::StallStill : AttemptEnd::EndzoneHung, g_attempt, (long long)s_stallSince};
+                g_verdict = AttemptVerdict{(fixedPoint || longStill) ? AttemptEnd::StallStill : AttemptEnd::EndzoneHung, g_attempt, (long long)s_stallSince};
                 s_stallSince = -1;
                 if (auto* pl = PlayLayer::get()) {
                     { solver::g_selfKillWhy = "still"; pl->destroyPlayer(m_player1, m_player1); }
@@ -8195,10 +8340,10 @@ class $modify(GJBaseGameLayer) {
                               pb[gdoff::kPlayerJumpBuffered] ? 1 : 0, pb[gdoff::kPlayerStateRingJump] ? 1 : 0,
                               d2 ? 1 : 0, d2 ? (m_player2->m_dashRing ? (int)reinterpret_cast<GameObject*>(m_player2->m_dashRing)->m_uniqueID : -1) : -1);
                 g_dump << rb;
-                // the dash a dash ring leaves on player 1 as the update reads it (22091: startDashing writes +0x9ec and the slope word +0x578); the loop derives the same from the ring's rotation, tan(-rot)
+                // The native dash flag and slope left by startDashing (22091: +0x9ec and +0x578).
 #ifdef GEODE_IS_WINDOWS
                 char db[64];
-                std::snprintf(db, sizeof db, ",%d,%.9g", pb[gdoff::kPlayerDashing] ? 1 : 0, *reinterpret_cast<double const*>(pb + 0x578));
+                std::snprintf(db, sizeof db, ",%d,%.9g", m_player1->m_isDashing ? 1 : 0, m_player1->m_dashY);
                 g_dump << db;
 #else
                 g_dump << ",-1,-1";
@@ -8259,14 +8404,8 @@ class $modify(GJBaseGameLayer) {
             if (!g_hs.is_open()) {
                 g_hs.open(std::string(DATA_DIR) + "/hstrace.csv", std::ios::trunc);
                 g_hs << "attempt,tick,H,S,Hm,Sm,slotA,slotB,slotC,G,G2,BOOST,HB,Hp,pH,pS,pHm,pSm,pSlotA,pSlotB,pSlotC\n";
-                // ...and the 2.2 changes flag (kA40) of the level and of the two players (PlayerObject::m_enable22Changes, +0xc4d in 2.209: what ringJump
-                // tests before a spawn orb spends the press), beside it. Nothing reads this file; levelsettings.txt is not touched (dp hashes it).
-                const int ls22 = m_levelSettings ? (m_levelSettings->m_enable22Changes ? 1 : 0) : -1;
-                const int p22a = m_player1 ? (m_player1->m_enable22Changes ? 1 : 0) : -1;
-                const int p22b = m_player2 ? (m_player2->m_enable22Changes ? 1 : 0) : -1;
-                std::ofstream ff(std::string(DATA_DIR) + "/levelflags.txt", std::ios::trunc);
-                ff << "enable22Changes=" << ls22 << "\nplayer1Enable22Changes=" << p22a << "\nplayer2Enable22Changes=" << p22b << "\n";
-                log::info("levelflags: enable22Changes={} player1={} player2={}", ls22, p22a, p22b);
+                // ...and the 2.2 changes flags (kA40) of the level, the layer and the two players, beside it.
+                solver::writeLevelFlags(this);
             }
             auto* p = m_player1;
             g_hs << g_attempt << ',' << g_tick
@@ -8412,6 +8551,7 @@ class $modify(GJBaseGameLayer) {
         // and a per-half press would need the dual input split, which no probe
         // here varies.
         if (button == 1 && isPlayer1) g_btnDown = down;
+        if (button == 1 && !isPlayer1) g_btnDown2 = down;
         // cfg batchlog (print only): the tick each press and release reaches GD at
         if (itermap::g_batchFrom >= 0 && g_tick >= itermap::g_batchFrom && g_tick <= itermap::g_batchTo
             && g_started && !g_sessionOver)

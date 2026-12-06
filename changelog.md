@@ -1,8 +1,137 @@
+# v0.9.0
+
+ * **A stopped Solve keeps its work.** When a Solve ends before it clears (you leave the level, close the game or stop
+   it), the deepest plan the game has verified is saved, one file per level. The next time you press Start with Solve on
+   that level, a dialog with two buttons, Resume and Start Over, asks whether to go on from the saved partial solution
+   or start over. Resume is an explicit resume of the same run: the result file says `resumed`, and it is never
+   reported as a cold solve. A saved partial is
+   used only if the level's data, the mod version and the Solve settings are all unchanged; otherwise it is dropped and
+   the game says so. It survives closing and reopening the game. Escape or the window's X on that question cancels the
+   Start and plays nothing; only a press of Start Over or Resume chooses.
+ * **Solve's choices are in the mod's settings.** The play menu's Options button is now a gear in the menu's corner and
+   opens the mod's page in Geode's settings (Section search, Avoid glitches, Search and Fixed replay step, each with its
+   description). What you chose in the old Options popup is copied into the settings the first time this version starts.
+ * **The (i) pop-ups draw inside their frame.** On Geode 6 the play menu's information pop-ups drew their text at the
+   edge of the screen, outside the frame; they now keep it inside, with a scroll bar when it is long.
+ * **The replay panel no longer goes blank.** At a tick where the game's recorded path has no row, the panel showed the
+   first frame; it now holds the nearest row.
+ * **The game's tick rate is read, not assumed.** The mod reads the rate the game steps its physics at (240 per second as
+   shipped), passes it to the solver, records it with every run (the cold manifest keeps it per level, and a comparison
+   refuses two rates), and says in the log and on the play menu when it is another rate, which is not verified. At 240
+   nothing changes.
+ * **No hitch at the clear screen.** The mod's two safety audits of the game's save used to run right on the clear
+   screen when a level ended or was left in a normal run. They now wait until the player is idle (1.5 s without input
+   in a menu, the start of the next attempt, a level being loaded, or the game exiting) and share one snapshot of the
+   save. Runs driven by the test harness keep them synchronous.
+ * **Fixes you can meet when you solve.** A level no longer reads the area files an earlier level left in the data
+   directory; the level flags file is written after the game's reset, and one that could not be written is not handed to
+   the solver; and the level export no longer reads past an object's group list when it asks the game for a save
+   string.
+ * **Thanks** to @XBribo for PR #14, which brought native spawn deduplication, nested spawn remaps, teleport dash
+   redirection, and trigger and collision fidelity fixes. The commits that carry them are kept under their author.
+
+### The model and the search
+
+ * **The model is closer to the game.** More of the game's own behaviour is measured and on by default: the trigger
+   shadow runs Timers and follows Stop triggers into them, spawn order keys, follow targets and ring re-fires come from
+   the shadow, pickups, Start Position counts and late gravity changes follow the game, and several teleport, Collision
+   Block and Touch-trigger cases are matched. A dash ring the recording has turned dashes at the recorded angle (also
+   past the recording's last row), and a turned section places its objects in the turned frame (`--dashringrot`,
+   `--noplaceturned`, on). Also on: a mode portal no longer replaces a band a Static Camera holds, objects a UI trigger
+   takes are not met by the player, the old trigger formulas no longer place an object the trigger shadow places, the
+   events a level's Event triggers listen for are recorded and handed to the shadow, and the trigger shadow's supply
+   takes an object a Toggle switches from the shadow even where the recording has a row for it. Each has a `--no-...`
+   arm: `--no-bandholdportal`, `--no-uiobjects`, `--no-evorderkey`, `--no-incuevents`, `--no-trigsupplyonrec`.
+ * **A wave meets a turned touch box by its own oriented box,** as the game does: a square of half 5 times the player's
+   scale (3.0 for a mini), with no rectangle gate in front of it, turned by the previous tick's rotation (`--touchplayerobb`,
+   on; `--no-touchplayerobb` is the off arm).
+ * **A gravity trigger that names no player writes both bodies**, as the game does: player 2 kept the anchor's factor
+   after such a trigger before (`--p2gravboth`, on; `--no-p2gravboth` is the off arm).
+ * **A saw only a Tap switches is put back on where the state says on**, and only where no Toggle, Orb, Count or Collision
+   switches any group of it (`--tapmoveron`, on; `--no-tapmoveron` is the off arm).
+ * **A level with thousands of toggled objects searches faster.** The objects a Toggle controls that a
+   recording drives are quiet objects of the search's reuse rule; the plans are the same (`--togquiet`, on;
+   `--no-togquiet` is the off arm).
+ * **A toggle ring is placed with the recording's rect** in the trigger shadow's world, not the one it had at load time
+   (`--ringlivesize`, on; `--no-ringlivesize` is the off arm).
+ * **A first change of a moving object is dated past the end of the x track** by asking the nearest controller that moves
+   it, up to 600 ticks past the track by its last speed and only after 30 constant forward steps (`--recleadsmove`, on;
+   `--no-recleadsmove` is the off arm).
+ * **An object a Toggle switches on first and a later Move moves is anchored on the Move**, not on the switch: the
+   recording's first row for such an object is the switch (position unchanged), and pairing the Move with it dated the
+   Move early by the gap between the two crossings, so the search moved the object faster than the game does
+   (`--anchortogglemove`, on; `--no-anchortogglemove` is the off arm; `--anchortogglecount` prints how many objects
+   of a level it concerns).
+ * **A solve no longer carries the trigger shadow of an earlier call.** The shadow was rebuilt only when the level
+   changed, so a call that read a different moving-geometry timeline could still run on the previous call's shadow (in a
+   long-running process one level's search reached a different deepest plan than in a fresh one). It is now built again
+   for every call (`--tslgroupsig`, on; `--no-tslgroupsig` is the off arm). The loader's result for the same level files
+   and options is kept for the next build of the process (`--shadowloadcache`, on; `--no-shadowloadcache` is the off arm),
+   and the rebuild keeps the announce a call made before its first group, so a cap ladder's attempts start from the
+   game's world (`--tslkeeplayers`, on; `--no-tslkeeplayers` is the off arm). On the nine Extreme Demons the README names,
+   a solve takes between 0.7 and 1.35 times v0.8.1's time (one run each, on a machine that had other runs going at the
+   same time), and every one of them, and the 22 official levels, still clear.
+ * **Large levels search faster, with the same plans.** Equal stepped trigger timelines of a layer are merged and stepped
+   once, the objects before a step are shared instead of copied per group, a group's setup runs on the search's threads,
+   and a ladder reuses its first replay of the shadow's timeline (`--worldmerge`, `--preshare`, `--grouppar`,
+   `--replaykeep`, on; each has a `--no-...` arm). The shadow's step memo (always on in v0.8.1) is off (`--stepmemo`
+   brings it back).
+ * **Large levels are solved in pieces, cut by the mod from the level's own data.** With nothing asked for, a level whose
+   slice keeps 42,000 or more objects (cfg `stageautogate`, 0 closes the gate) is cut into four pieces at the quantiles of
+   its object count along x (cfg `stageauto=n` asks for n pieces by hand, `stageautoobjs` for about so many objects to a
+   piece), each cut moved to the nearest x that splits no group a kept trigger reads as a position. Each piece is solved
+   cold in one game and the plan that clears it is flown first on the next; the last piece is the level itself, verified
+   as ever. Because the cuts come from the level's data alone, such a solve is counted as a cold solve (cuts given by
+   hand, `stagecuts`, are not); the result file says whether the gate opened and where the cuts went. The 22 official
+   levels keep far fewer objects than the gate asks for and run as before.
+ * **New settings, on by default** (each is a cfg key whose `=0` is the off arm): `offboardstand` (a flight that lands
+   inside the band again is not cut at the moment it left it), `slicealiasgroups` (a level slice keeps every group of an
+   object whose position is read), `stallproof` (only a strict fixed point ends a still attempt), `dpevraised` and
+   `dpevpre` (the events and the ring and pad firings before an anchor reach the shadow),
+   `orbalias3643` (the level tables name an object the game builds as id 3643 -- a touch object that acts as a Toggle Orb: it
+   fires on a press made inside it, on the press's own tick, and switches its group on and spawns it -- as a Toggle Orb, so the
+   model uses the orb's rules for it) and `dpneedgmod` (needs `dpneedspeed`: the speed question's other half -- a gravity factor the
+   plan took by touching a gravity trigger and carries to a wall is asked about like a speed change, by a search from just before the change that
+   must not cross the wall's x with that factor) and `attemptpreludeauto` (a level that opens only after a first attempt
+   that dies at once -- the first attempt writes an item the later ones need -- cannot be played with every flight
+   started as the first attempt, and every flight died on tick 1; when a level's first two deaths come on tick 2 or earlier
+   under the attempt pin, the loop now turns `attemptprelude` on by itself: the kept items the first attempt left are put
+   back at every transfer, so each flight starts as the second attempt of a session whose first attempt was empty)
+
+### Opt-in in this release (off by default)
+
+ * cfg `attemptprelude=1`: the same switch as above, asked for by hand (it is also what `attemptpreludeauto` sets).
+ * `--ladderflatstop K,W`: a cap ladder (the search that raises its state cap in steps) ends, with its best attempt as
+   the answer and no plain search after it, once K attempts after the first have left the frontier no deeper and the
+   ladder has carried W million states. W is a count of work, not seconds, so a busy machine ends the same ladder at the
+   same attempt and two runs of the same input give the same plan.
+ * `--bigsecframe`: in a turned section the big-collider and follow-object test is made in the game's frame; without it
+   a large collider the section turned could be parked as out of reach and the model flew through it.
+ * cfg `dpmrhorizon`: a model re-anchor round searches only that many ticks past the death it has to get past, instead
+   of to the end of the level.
+ * cfg `repeatgrow`: a plan that dies on the same tick again is treated as the same wall, so the backoff and the
+   section-window tries keep growing instead of starting over every round.
+ * `--dualgravtouch`: a Gravity trigger set off by touch is run inside a dual too and writes the bodies it names (both, player
+   1 only or player 2 only); player 2 takes the value one tick after the game does. Measured on one level.
+ * `--touchownoff`: a touch call does not run a trigger whose own object is switched off. Measured on one level: of the touch
+   triggers in a group a Toggle switched off at the start and never back on, none ran in the game; the model ran them.
+
+### For developers
+
+ * `tools/check_valueless_flags.py` refuses a value-less flag outside the `i < argc` loop.
+ * The tick rate is one constant in the seconds <-> ticks conversions (dp, mod and py).
+ * The takeover check can replay the model with a cold run's own solver arguments.
+ * The judge replays a solve that ended with `attemptprelude` on (by cfg, or switched on by itself and not undone) with the
+   game's own attempt handling after the same number of empty prelude attempts, without the attempt pin, which is what a
+   player meets; `attemptone` and `attemptcount` are dropped from that replay.
+ * Observation only (no effect on a plan): `--touchcalllog` prints one line per touch call with the trigger's own on/off state
+   (`touchcall: step=T uid=U own_on=0|1 skipped=0|1`); `--dynposdump` prints the placement of the moving objects of a walk.
+
 # v0.8.1
 
  * **One package for Windows and Android.** `gdsolver.solver.geode` now holds both builds, for Geometry Dash 2.2091
    on Geode 6.0.0: the Windows one and an Android one (android64). Install the same file on either. The Android
-   build is experimental. The results and solutions published here were measured on Windows (GD 2.2091, Geode 6.0.0) in a 1706x960 (16:9) window. At another resolution or texture quality, or on another platform (Android included), the same level can be solved differently and take a different time. See docs/ANDROID.md.
+   build is experimental. The results and solutions published here were measured on Windows (GD 2.2091, Geode 6.0.0) in a 2560x1440 (16:9) window. At another resolution or texture quality, or on another platform (Android included), the same level can be solved differently and take a different time. See docs/ANDROID.md.
  * **The play menu's Solve now gives the solver the trigger shadow.** A solve started from the play menu ran without
    the trigger shadow's arguments (the ones a solve started from a cfg has always had), so the model did not run the
    level's triggers and its first plan on some levels died early (on official level 22 at tick 470, where the same

@@ -62,6 +62,7 @@ namespace dp {
 // the geometry handed to it. (u,v) = R(-rot)*(X,Y), which for 90-degree
 // multiples is a pure index swap with signs -- an AABB stays an AABB with
 // hw/hh swapped.
+struct DynSample;   // dynamics.hpp
 struct RotTrig {
     double cx, cy;     // WORLD position of the trigger
     int frame;         // rot/90 mod 4
@@ -119,8 +120,15 @@ struct RotTrig {
     // A touch-activated trigger (objrects `touch`) and its half-box, for --rottouch.
     uint8_t touch = 0;
     double hw = 15.0, hh = 15.0;
+    // --rotrecbox: this touch trigger's own rows in the recording (set per call, cli.hpp); null = tested where the level places it
+    const std::vector<DynSample>* rec = nullptr;
 };
 inline std::vector<RotTrig> g_rotTrig;
+// --rotrecbox (default off; --no-rotrecbox): a touch Rotate Gameplay whose group moves is met where the recording has it on the tick, not where the level
+// places it. GD moves the objects before the collision pass reads their boxes: a custom level's channel switch (a 2900 that only changes the channel) rides
+// 100 px down from its placed spot, the player meets it there and the Teleport trigger of the new channel fires; the placed box is 98 px from the player's path.
+// The rows are the recorded attempt's, so a trigger whose motion depends on the route is where that attempt had it.
+inline bool g_rotRecBox = false;
 // --rottouch (on by default since 2026-10-14): a touch-activated 2900 also fires when the player's box overlaps its own,
 // not only when the travel coordinate crosses it. The game activates such a trigger in the collision
 // pass's object loop, so a teleport that lands the player on it turns it on that very tick. SubZero
@@ -242,6 +250,8 @@ struct RotQEntry {
     // only" from an object that has no opinion on the question.
     int chanOnly = 0;
     int rotIdx = -1;  // index into g_rotTrig
+    uint8_t skip = 0;   // not a resident of GD's crossing array (--rotqgdarray, and a spawn-triggered one no Spawn targets: g_rotSpawnOnly)
+    std::vector<int> orbBoxes;   // g_rotSpawnOnly: the touch boxes (State::trig bits) of the Toggle Orbs that spawn this one; one of them set fires it
 };
 inline std::vector<RotQEntry> g_rotQ;      // grouped by channel, sorted in it
 // channel -> [beg, end) in g_rotQ. Two arrays rather than one of size 17,
@@ -270,6 +280,28 @@ inline std::array<uint64_t, 16> g_rotQChanMask{};
 // transitions before t0; the queue needs the equivalent before it can be the
 // default, and until then it is what the flag turns on.
 inline bool g_rotQueue = false;
+// --rotqgdarray (off): the queue's x walk and the channel directions hold what GD's crossing array holds. PlayLayer::addObject (22091 base+0x50c690) puts a trigger in that array only when
+// it is neither touch (+0x5d0) nor spawn (+0x5d1) triggered, and orderSpawnObjects sorts the channels and reads their directions from the array alone, so GD's walk never meets a touch Rotate
+// Gameplay (checkSpawnObjects has a branch that would stop on one; nothing reaches it). Without the flag the walk stops on an untouched touch 2900 and the channel behind it is never consumed.
+// A queue entry of this kind stays in g_rotQ -- the object pass (--rottouch) still fires a touch one -- and is marked `skip`: the walk passes over it WITHOUT setting its State::rotSpent bit, so that
+// the bit of a touch 2900 means one thing, "this timeline has touched its box" (--camtouchrot reads it that way). Of the spawn-triggered ones only those in no group are marked: nothing can spawn
+// them (a Spawn starts the members of the group it names). A spawn-triggered one in a group keeps the old answer (the x walk stands in for the spawn chain: a custom level turns on them).
+inline bool g_rotQGdArray = false;
+// The spawn-triggered 2899 / 2900 that no Spawn trigger (1268) targets, by uid, each with the boxes of the Toggle Orbs that can spawn it (step_shared.hpp
+// rotSpawnOnly). PlayLayer::addObject (2.2091 RVA 0x50c690, 0x50c9c2..0x50ca00) puts a touch (+0x5d0) or spawn (+0x5d1) triggered trigger into the crossing
+// array only if its vtable +0x600 says so, and RotateGameplayGameObject, EffectGameObject and GameOptionsTrigger answer false (xor al,al): GD never fires a
+// spawn-triggered one by x. The walk passes these over; a spawn-triggered one a Spawn does target is still fired by the walk, as the stand-in for the spawn
+// chain the queue does not model.
+inline std::unordered_map<int, std::vector<int>> g_rotSpawnOnly;
+inline bool g_rotQDirPlain = true;   // --chandirplain (trigshadow.hpp g_chanDirPlain, set with it): a spawn-triggered 2900 that IS in a group names no channel's direction either (the walk still reads it: skip stays as it is)
+inline std::unordered_set<int> g_rotSpawnType;   // uids of the level's spawn-triggered, not touch-triggered 2899 / 2900 (level_loader.hpp)
+inline std::unordered_set<int> g_rotNotInArray;   // uids of the level's 2899 / 2900 that are touch triggered, or spawn triggered and in no group (level_loader.hpp)
+// --camtouchrot (cam_model.hpp g_camTouchRot), set by the CLI per call when the queue is on: the queue's touch Rotate Gameplay entries (their boxes; `seeded` = spent in the anchor's seed, which says
+// the entry was passed, not that it was touched), the State::rotSpent bits of the ones not spent there (a state that sets one has touched it after the anchor) and how far behind a group's x a member may be.
+struct CamTouchEnt { double cx = 0.0, cy = 0.0, hw = 15.0, hh = 15.0; bool seeded = false; };
+inline std::vector<CamTouchEnt> g_camTouchEnts;
+inline uint64_t g_camTouchNew = 0;
+inline double g_camTouchSpan = 0.0;
 // --startrotq <chan>,<revHex>[,<uid>...]: the queue's equivalent of --spentrot,
 // which is the thing the paragraph above says is missing. It seeds the three
 // per-state values the anchor scan does not: the active channel, the per-channel
@@ -611,6 +643,8 @@ inline void buildRotQueue() {
               [](const RotQEntry* a, const RotQEntry* b) { return a->uid < b->uid; });
     for (const RotQEntry* e : byUid) {
         if (!e->swarm || e->swch < 0 || e->swch > 15) continue;
+        if (e->skip) continue;                            // --rotqgdarray: not in the array the game reads the direction from
+        if (g_rotQDirPlain && (g_rotSpawnType.count(e->uid) || g_rotNotInArray.count(e->uid))) continue;   // --chandirplain: the game's array holds no touch / spawn trigger at all
         if (dir[e->swch]) continue;                       // first one wins
         if (e->rotIdx < 0 || (size_t)e->rotIdx >= g_rotTrig.size()) continue;
         const RotTrig& rt = g_rotTrig[(size_t)e->rotIdx];
@@ -695,6 +729,9 @@ inline bool loadRotQueue(const std::string& path) {
         }
         const auto it = byUid.find(e.uid);
         e.rotIdx = (it == byUid.end()) ? -1 : it->second;
+        e.skip = (g_rotQGdArray && g_rotNotInArray.count(e.uid)) ? 1 : 0;
+        e.orbBoxes.clear();
+        if (const auto so = g_rotSpawnOnly.find(e.uid); so != g_rotSpawnOnly.end()) { e.skip = 1; e.orbBoxes = so->second; }
         g_rotQ.push_back(e);
     }
     buildRotQueue();
@@ -1018,6 +1055,25 @@ inline int secondLevelAt(long long t) {
     if (g_ghostOn) return ghostLevelAt(t);
     const long long i = t - g_p2ReplayBase;
     return (i >= 0 && i < (long long)g_p2ReplayLvl.size()) ? (int)g_p2ReplayLvl[(size_t)i] : 0;
+}
+// --tapbyplayer (default off): a Touch trigger (1595) hears the buttons its own columns name (triggers.hpp tapByOf), as the game's playerButton does. [M] rig calib_p2tap, the mod's package of 2026-11-29: in a
+// two-player level, dual or not, a trigger with neither "dual mode" (89) nor "player" (198) counts the press edges of both buttons; 198 = 1 / 2 only that player's; 89 only the second player's; 89 with 198 = 1
+// none. A press of one button while the other is held counts; both on one tick are one. Without the flag every Tap is player 1's (--p2taps: the second player's, for all of them).
+inline bool g_tapByPlayer = false;
+// The edges of tick t, from the searched body's button (`own`, `ownPrev`). In a two-player level the other button is read as the shadow's pass reads it (shadow_step.hpp in2e): the ghost's plan in a swapped pass
+// (the searched body is player 2) and in a search against a ghost; the plan's bit 1 in a walk (--replay); else the one plan drives both buttons (a two-player level's search with one body writes mask 3).
+inline ButtonEdges buttonEdges(int own, int ownPrev, long long t) {
+    int a = own != 0, ap = ownPrev != 0, b = 0, bp = 0;
+    if (g_twoPlayer) {
+        if (g_swapBodies) { b = a; bp = ap; a = ghostLevelAt(t) != 0; ap = ghostLevelAt(t - 1) != 0; }
+        else if (g_ghostOn && !g_twoBodyBirthMode) { b = ghostLevelAt(t) != 0; bp = ghostLevelAt(t - 1) != 0; }
+        else if (!g_ghostOn && !g_p2ReplayLvl.empty()) { b = secondLevelAt(t) != 0; bp = secondLevelAt(t - 1) != 0; }
+        else { b = a; bp = ap; }
+    }
+    ButtonEdges e;
+    e.press = ((a && !ap) ? 1 : 0) | ((b && !bp) ? 2 : 0);
+    e.release = ((!a && ap) ? 1 : 0) | ((!b && bp) ? 2 : 0);
+    return e;
 }
 // Whether the pair is unlinked during a tick that starts at (u, v) in `frame`: a gravity portal of one body flips the other
 // (step 5's partner call) only while it is not. A two-player level is unlinked throughout, with or without --dualbornlinked (removed).

@@ -1,0 +1,25 @@
+[
+ {
+  "unit": 0,
+  "event": 32,
+  "marker_group": 100
+ },
+ {
+  "unit": 1,
+  "event": 26,
+  "marker_group": 101
+ },
+ {
+  "what": "evportal",
+  "portals": [
+   [
+    "spider",
+    1500
+   ],
+   [
+    "cube",
+    2700
+   ]
+  ]
+ }
+]

@@ -6,6 +6,7 @@
 //
 // The picture is the one py/divergence_view.py draws (boxes, not artwork; a plain silhouette per mode), in the
 // game's own coordinates: x right, y UP, which is also cocos' orientation, so nothing is flipped on the way out.
+#include "mod/tickrate.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -404,6 +405,29 @@ struct Track {
     }
     bool has(long long t) const { return t >= 0 && (size_t)t < f.size() && f[(size_t)t].valid; }
     const Frame* at(long long t) const { return has(t) ? &f[(size_t)t] : nullptr; }
+    // The frame at 	 when the path has none there (a gap between GD's last row and the plan's first, or rows a checkpoint flight did not record):
+    // the last valid frame before it and the next valid one after it, joined by a straight line in x and y. With only one side, that side's frame.
+    // The panel used to fall back to the path's FIRST frame (x 0), and the camera went to the start of the level: lv22 at t 10989 drew a bare screen.
+    // gap is set so the caller can say so. Returns false when the path has no valid frame at all.
+    bool nearest(long long t, Frame& out, bool& gap) const {
+        gap = false;
+        if (has(t)) { out = f[(size_t)t]; return true; }
+        if (first < 0) return false;
+        long long p = std::min<long long>(t, last), n = std::max<long long>(t, first);
+        while (p >= first && !has(p)) --p;
+        while (n <= last && !has(n)) ++n;
+        const bool hp = p >= first && has(p), hn = n <= last && has(n);
+        if (!hp && !hn) return false;
+        gap = true;
+        if (hp && hn) {
+            const float w = (float)(t - p) / (float)std::max<long long>(1, n - p);
+            out = f[(size_t)p];
+            out.x = f[(size_t)p].x + (f[(size_t)n].x - f[(size_t)p].x) * w;
+            out.y = f[(size_t)p].y + (f[(size_t)n].y - f[(size_t)p].y) * w;
+            out.model = f[(size_t)n].model && w > 0.5f;
+        } else out = f[(size_t)(hp ? p : n)];
+        return true;
+    }
 };
 
 // ------------------------------------------------------------------ the model's plan
@@ -523,7 +547,7 @@ struct Clock {
             tick = (double)a;
             return true;
         }
-        tick += dt * 240.0 * speed;
+        tick += dt * tickrate::kTicksPerSecond * speed;
         if (tick < (double)a) tick = (double)a;
         if (tick >= (double)z) { tick = (double)z; hold = 1.5; }
         return false;
@@ -1026,8 +1050,10 @@ inline std::string buildFrame(Scene& S, const FrameIn& in, Camera& cam) {
         S.seg(0.f, 0.3f, W, 0.3f, 0.3f, fr); S.seg(0.f, H - 0.3f, W, H - 0.3f, 0.3f, fr);
         S.seg(0.3f, 0.f, 0.3f, H, 0.3f, fr);  S.seg(W - 0.3f, 0.f, W - 0.3f, H, 0.3f, fr);
     }
+    Frame held;                                       // a tick the path has no frame for: the nearest ones (Track::nearest)
+    bool gap = false;
     const Frame* f = in.track ? in.track->at(in.t) : nullptr;
-    if (!f && in.track) f = in.track->at(in.track->first);
+    if (!f && in.track && in.track->nearest(in.t, held, gap)) f = &held;
     if (!f || !in.level) return "replay panel: nothing to show yet";
     const Level& L = *in.level;
     const Track& tr = *in.track;
@@ -1101,8 +1127,8 @@ inline std::string buildFrame(Scene& S, const FrameIn& in, Camera& cam) {
     // the moving parts: this attempt's own recording, another attempt's (then they are only close), or none
     const char* mv = !in.movers ? "as loaded" : (in.moversOfThisAttempt ? "recorded" : "another attempt's");
     char b[200];
-    std::snprintf(b, sizeof(b), "%s  t %lld/%lld  x %.0f  %d correction%s  moving parts: %s",
-                  f->model ? "planned path (the model)" : "GD path", in.t, in.z, (double)f->x, inStretch,
+    std::snprintf(b, sizeof(b), "%s%s  t %lld/%lld  x %.0f  %d correction%s  moving parts: %s",
+                  f->model ? "planned path (the model)" : "GD path", gap ? " (no row at this tick: between its neighbours)" : "", in.t, in.z, (double)f->x, inStretch,
                   inStretch == 1 ? "" : "s", mv);
     return b;
 }

@@ -46,8 +46,8 @@ CAP8 = LAB / "tmp" / "widecap8"
 CAP9 = LAB / "tmp" / "widecap9"
 # --dual: the five player-2 captures (cfg btrawp2=1 / ctrawp2=1, 10-31), each with the range it was taken for. The shadow arm runs with ST_DUAL=1 (self_test
 # steps and compares player 2), and the model arm is compared with the dump's player-2 columns as well.
-DUAL_WINDOWS = (("o_lv16_13210", 13210, 13510), ("o_lv20_17270", 17270, 17870), ("s_116791791_9298_10900", 9298, 10900),
-                ("a_113256289_18100_20700", 18100, 20700), ("c_119550490_4800_5110", 4800, 5110))
+DUAL_WINDOWS = (("o_lv16_13210", 13210, 13510), ("o_lv20_17270", 17270, 17870), ("s_custom1_9298_10900", 9298, 10900),
+                ("a_custom2_18100_20700", 18100, 20700), ("c_custom3_4800_5110", 4800, 5110))
 OPTIONAL = (("levelsettings.txt", "--levelsettings"), ("rotgameplay.txt", "--rotgameplay"),
             ("forceblocks.txt", "--forceids"), ("areas.txt", "--areas"), ("items.txt", "--items"),
             ("obb.txt", "--obb"))

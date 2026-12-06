@@ -1,4 +1,6 @@
 // PlayLayer hook: attempt boundaries, checkpoints, death / completion, cleanup.
+#include "mod/tickrate.hpp"
+#include "mod/tickrate_read.hpp"
 #include "mod/playlayer_helpers.hpp"
 #include "mod/window_guard.hpp"
 #include <Geode/modify/PauseLayer.hpp>
@@ -131,8 +133,8 @@ class $modify(PlayLayer) {
         // (1) Performance: its cost is proportional to the total object count
         // (2) Stability: during the fast loop object state changes massively and it trips
         //     an inconsistency and CTDs
-        // With render skip the display preparation itself is unnecessary. Physics and
-        // collision are independent, via GD's section scheme
+        // Ordinary collision uses the section scheme, but the spider's rect queries read
+        // m_isActivated (Win 2.2091 0x318407 / 0x3188be), so skipping this pass can change their result.
         // Note this is NOT renderSuppressed(): F8 (g_renderOff) stops the drawing but must not
         // stop the visibility pass. Skipping it leaves the visibility state stale, and the first
         // visit() after the screen comes back walks over that and crashes -- the fast loop can
@@ -186,7 +188,12 @@ class $modify(PlayLayer) {
 #endif
     }
     bool init(GJGameLevel* level, bool dontCreateObjects) {
+        gate::memaudit::runPending();   // a session-end / leave audit still waiting for the player to calm down: it speaks for the session that ended, before any level is played (record_gate.hpp)
         g_botAttempt = false;   // a new layer, a new attempt (config.hpp, recordsHeld)
+        {   // the game's physics rate for this level (tickrate_read.hpp); the Geode log says so when it is not the 240 the project was measured at
+            const std::string note = tickrate::refresh();
+            if (!note.empty()) geode::log::warn("{}", note);
+        }
         dpsolve::g_phaseLabelsLive = false;   // until start() has reset this level's labels (phase.hpp)
         // A session is configured here for the level the play menu's Start was pressed for, in
         // the mode it chose. Level selection is the game's own UI as is (custom levels included).
@@ -253,6 +260,8 @@ class $modify(PlayLayer) {
                      g_rngSeedSet ? ", from cfg rngseed" : "");
             writeResult(b);
         }
+        solver::g_levelFlagsWritten = false;   // the file on disk is another layer's until this one has been reset
+        solver::g_layerWasReset = false;
         // `swaplevel`: how long the whole swap took, measured from the command to a layer
         // that has its objects. The build of the level string is reported separately, so
         // the two together say where the cost is.
@@ -323,18 +332,26 @@ class $modify(PlayLayer) {
         // session down (g_started false, g_cfg back to its defaults), and GD's own leave-the-level
         // code, which runs after it, is what writes the platformer save and commits the play time.
         const bool drove = g_started;
+        const bool deferAudit = drove && !g_cfg.quitWhenDone && !suite::active() && !g_serveMode;   // an interactive run: the leave-audit waits for the menu (record_gate.hpp defer)
         const bool gateSaves = drove && g_cfg.saveBlock;
         const bool gateTime = drove && g_cfg.progressBlock;
         const bool saveTestAtQuit = drove && g_cfg.saveTest;   // cfg savetest, asked again at the leave (record_gate.hpp)
+        EndLap lap("onQuit");   // cfg endprof
         hwwatch::disarm(std::string(DATA_DIR));   // cfg hwwatch: never leave a debug register set on a level that is going away
         leaveLevelCleanup("level_exit", "level exit");
+        lap.lap("leaveLevelCleanup");
         g_quitDriving = gateSaves;
         g_quitProgress = gateTime;
         if (saveTestAtQuit) gate::savetest::run(true);
         PlayLayer::onQuit();
+        lap.lap("GD_onQuit");
         g_quitDriving = false;
         g_quitProgress = false;
-        if (drove) gate::memaudit::report("after leaving the level");
+        if (drove) {
+            if (deferAudit) gate::memaudit::defer([](const gate::memaudit::Snap* s) { gate::memaudit::report("after leaving the level", s); });
+            else gate::memaudit::report("after leaving the level");
+        }
+        lap.lap("memaudit");
     }
 
 #if GEODE_COMP_GD_VERSION >= 22090 && defined(GEODE_IS_WINDOWS)
@@ -381,7 +398,7 @@ class $modify(PlayLayer) {
             rngFixAfterReset(this); restoreProgress(); return;
         }
         // The attempt the bot flew, still running after its session was torn down (config.hpp, recordsHeld), ends here: this reset starts a person's attempt, which records as usual.
-        if (!g_started) endHeldAttempt(this, "a new attempt starts");
+        if (!g_started) { gate::memaudit::runPending(); endHeldAttempt(this, "a new attempt starts"); }   // an audit put off at the clear speaks for the session that ended, before a person's attempt can change the record
         hookdepth::Guard hg(hookdepth::RESET);
         stallwatch::Mark sm(stallwatch::RESET);
         // Early heap-corruption check (cfg `heapcheck=N`). Fired at attempt boundaries so
@@ -530,7 +547,7 @@ class $modify(PlayLayer) {
             if (cpflight::g_controlStarting) cpflight::startControl();
             if ((g_cfg.stopDump || (g_cfg.shadowOn())) && g_started && !g_sessionOver) solver::writeStopDump(this);   // cfg stopdump=1 (or trigshadow=1, whose shadow reads it): stopdump.txt (observation only)
             if (g_cfg.shadowOn() && g_started && !g_sessionOver) writeLevelStr(m_level, this);   // cfg trigshadow=1: levelstr.lvl, what --trigshadowopts all,cammodel=...,scale=@DATA@/levelstr.lvl reads
-            if ((g_cfg.trigExt || (g_cfg.shadowOn())) && g_started && !g_sessionOver) solver::writeTrigExt(this);   // cfg trigext=1 (or trigshadow=1): trigext.txt (observation only)
+            if ((g_cfg.trigExt || (g_cfg.shadowOn())) && g_started && !g_sessionOver) solver::writeTrigExt(this, std::find(g_cfg.dpArgs.begin(), g_cfg.dpArgs.end(), std::string("--collevent")) != g_cfg.dpArgs.end());   // cfg trigext=1 (or trigshadow=1): trigext.txt (observation only)
             if ((g_cfg.areaDump || (g_cfg.shadowOn())) && g_started && !g_sessionOver) solver::writeAreaTargets(this);   // cfg areadump=1 (or trigshadow=1): areatargets.txt (observation only; the per-call areadump.csv stays on areadump=1 alone)
             // Required for coinMode / clearance: a plain replay never runs buildPois, and
             // with g_coins / g_solids empty neither pickup detection nor sample collection
@@ -632,6 +649,9 @@ class $modify(PlayLayer) {
                 && !takeover::g_restoring)
                 windowguard::enforce("attempt", false, [](const std::string& s) { writeResult(s); });
             { RngResetScope rngScope(this); PlayLayer::resetLevel(); }
+            // levelflags.txt, now that the reset has put the bytes in (solver.hpp writeLevelFlags); for the sessions that take the level dumps above
+            solver::g_layerWasReset = true;
+            if (g_cfg.coinMode || clearance::g_on || g_cfg.dpSelfTest || g_cfg.dpSolve) solver::writeLevelFlags(this);
             g_resetMarkLayer = this;
             g_resetMarkPc = g_pcCalls;
             // The band's top that checkCollisions keeps from its last pass (layer+0x764,
@@ -1216,7 +1236,7 @@ class $modify(PlayLayer) {
                 ++g_finishedAttempts;
                 auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - g_attemptStart).count();
-                double speed = ms > 0 ? (g_tick / 240.0) / (ms / 1000.0) : 0;
+                double speed = ms > 0 ? (g_tick / tickrate::kTicksPerSecond) / (ms / 1000.0) : 0;
                 // Finalise the recordings BEFORE `death:`: the reader learns the end of the
                 // run from this line and reads dump.csv / grouptrace_last.txt right after
                 rollGroupTrace(true);
@@ -1395,8 +1415,10 @@ class $modify(PlayLayer) {
             // Everything levelComplete would record -- percentage, best score, completion,
             // orbs, diamonds, the secret key, coin achievements -- is skipped by GD itself
             // while this guard is up (see NoRecordGuard).
+            EndLap lapG("levelComplete(GD's own)");   // cfg endprof
             NoRecordGuard nr(this);
             PlayLayer::levelComplete();
+            lapG.lap("PlayLayer_levelComplete");
         }
         restoreProgress();
         if (g_started) {
@@ -1424,7 +1446,9 @@ class $modify(PlayLayer) {
             // reach the goal" without a per-level tolerance table
             float goalX = solver::g_goalX;
             if (goalX <= 0.f && m_endPortal) goalX = m_endPortal->getPositionX();
+            EndLap lapC("levelComplete(after GD)");   // cfg endprof
             rollGroupTrace();
+            lapC.lap("rollGroupTrace");
             cpflight::noteEnd(g_tick);
             // The reader takes dump.csv / trace.csv as soon as it sees `complete:`; with the session
             // kept open nothing flushes them afterwards (endSession did), as on the death path.
@@ -1489,6 +1513,10 @@ class $modify(PlayLayer) {
             // Refusing is the whole of it: the run stopped here without finishing, which is what
             // onDeath already means, so it goes down the same path a death does and the loop
             // re-anchors from where it stopped.
+            // MEASURED (2026-11-26, T220 O4, 438 saved cold logs, 738 completions): the distance gate below (more than g_clearMargin short and under 95%) refused no completion. The 31
+            // completions under 95% were all exempt by a fact, not by a number: lv22's 90.73% is a slice (levelslice::Sliced / RefFlight), and the 83.09% (lv4002, End trigger at x=30,857)
+            // and the 86.93% custom completions are End-trigger ones (endTrigLevel). The numbers are the fallback for a completion with neither fact; the 2026-08-24 false clear they
+            // were written for was never traced to a cause, so removing them would be a guess either way. They stay until a completion arrives that they alone decide.
             const float goal = (goalX > 0.f) ? goalX : maxX;
             // ...and the x-distance test alone cannot tell a false clear from a level whose
             // ENDING RUNS BACKWARDS (g_clearMargin's own comment warned of exactly this).
@@ -1581,6 +1609,7 @@ class $modify(PlayLayer) {
                          g_cfg.coinFiles ? "%s/solution_lv%d_coins.txt"
                                          : "%s/solution_lv%d_dp.txt",
                          DATA_DIR, g_cfg.levelId);
+                if (resumestore::g_active) resumestore::discard(g_cfg.levelId);   // a cleared level has no partial to go on from
                 if (writeInputsFile(name, g_cfg.inputs)) {
                     // ...and which version solved it, for the play menu (solvedWithPath).
                     writeSolvedWith(name, Mod::get()->getVersion().toVString());

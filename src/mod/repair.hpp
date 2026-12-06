@@ -1,4 +1,6 @@
 #pragma once
+#include "mod/tickrate.hpp"
+#include "mod/tickrate_read.hpp"
 #include <chrono>
 #include <ctime>         // memCensus's wall clock
 #include <mutex>         // the checkpoint death handover (g_ckMx)
@@ -136,6 +138,7 @@ struct AnchorRow {
     // press already spent" -- set by a consumer, cleared on release -- so it is
     // 0x985 && !0x986 (histPayload). -1 = no second body.
     int b985 = 0, b986 = 0, b985_2 = -1, b986_2 = -1;
+    int btn2 = -1;   // player 2's button in a two-player level, whether or not the second body is there (a Touch trigger hears it: dp --tapbyplayer); -1 in a one-player level
     // The second body's gravity factor (m_gravityMod, gdoff::kPlayerGravityMod) in 1/1000, -1 without a second body: the hist payload's version 10 `gmod2` (cfg histseed2), which dp --shadowp2grav seeds player 2's +0xb8c from
     // (a gravity trigger for player 2 only that was touched before the anchor is in no other word).
     int gmod2Milli = -1;
@@ -309,6 +312,8 @@ struct Seeds {
     std::unordered_map<int, int> portal, portal2;     // portalseed::g_first / g_first2
     std::unordered_map<int, int> touchFire;           // touchfire::g_first (--rectouch)
     std::vector<std::pair<int, int>> rings2;          // ringseed::g_fired2 (p2's rings, --spentorb2)
+    std::vector<std::pair<int, int>> fires;           // ringseed::g_all (every ring / pad firing, --evpre; empty without cfg dpevpre)
+    std::vector<std::pair<int, int>> events;          // ringseed::g_events (--evraised; empty without cfg dpevraised)
 };
 inline Seeds g_seedsDead;
 inline Seeds g_seedsDeepest;
@@ -384,7 +389,7 @@ inline void bank() {
     g_everDead.swap(g_everLive);
     g_everLive.clear(); enhForget();
     g_seedsDead = Seeds{padseed::g_first, ringseed::g_fired, touchseed::g_first,
-                        portalseed::g_first, portalseed::g_first2, touchfire::g_first, ringseed::g_fired2};
+                        portalseed::g_first, portalseed::g_first2, touchfire::g_first, ringseed::g_fired2, ringseed::g_all, ringseed::g_events};
     g_deadSerial = g_attemptSerial;   // still the ending attempt's: the next one counts it up
 }
 
@@ -434,7 +439,7 @@ inline void slopeTrace(GJBaseGameLayer* l, long long t) {
              "og=%d y=%.4f vy=%.4f",
              g_attempt, t, pb[gdoff::kPlayerOnSlope] ? 1 : 0, pb[gdoff::kPlayerUpsideDownSlope] ? 1 : 0,
              ramp ? ramp->m_uniqueID : -1, st, tt,
-             (tt - st) * 240.0, l->m_player1->m_isOnGround ? 1 : 0,
+             (tt - st) * tickrate::kTicksPerSecond, l->m_player1->m_isOnGround ? 1 : 0,
              (double)l->m_player1->getPositionY(), (double)l->m_player1->m_yVelocity);
     writeResult(b);
 }
@@ -483,7 +488,7 @@ inline void record(GJBaseGameLayer* l, long long t) {
     // points back: GD -0.0, the old form -0.81; the three the clamp already holds).
     r.dashSlope = 0.f;
     if (r.dashing && p->m_dashRing)
-        r.dashSlope = (float)*reinterpret_cast<double const*>(reinterpret_cast<char const*>(p) + gdoff::kPlayerDashY);
+        r.dashSlope = (float)p->m_dashY;
     // p2's by its ring's uid: the hist payload carries integers, and dp rebuilds the slope from
     // that ring's angle as its own dash start does.
     if (r.dual && l->m_player2 && l->m_player2->m_isDashing) {
@@ -504,6 +509,9 @@ inline void record(GJBaseGameLayer* l, long long t) {
         const float zoom = *reinterpret_cast<const float*>(reinterpret_cast<const char*>(l) + gdoff::kLayerCameraZoom);
         if (l->m_objectLayer && zoom > 0.f) {
             r.camL = -l->m_objectLayer->getPositionX() / zoom;
+#ifdef GEODE_IS_WINDOWS
+            if (g_cfg.xtrackCamPos) r.camL = *reinterpret_cast<const float*>(reinterpret_cast<const char*>(l) + 0x410);   // cfg xtrackcampos (config.hpp)
+#endif
             r.camW = cocos2d::CCDirector::sharedDirector()->getWinSize().width / zoom;
         }
     }
@@ -538,6 +546,7 @@ inline void record(GJBaseGameLayer* l, long long t) {
         r.rotCh = (ch >= 0 && ch <= 15) ? ch : -1;
         r.rotRev = ri == rv.end() ? -1 : (int)ri->second;
     }
+    r.btn2 = (l->m_levelSettings && l->m_levelSettings->m_twoPlayerMode) ? (g_btnDown2 ? 1 : 0) : -1;
     if (r.dual && l->m_player2) {
         auto const* q = reinterpret_cast<uint8_t const*>(l->m_player2);
         r.b985_2 = q[gdoff::kPlayerJumpBuffered] ? 1 : 0;
@@ -876,6 +885,22 @@ inline std::string spentOrb2Arg(long long t0) {
     return out;
 }
 
+// dp's --evpre (cfg dpevpre): every ring / pad firing of this attempt before t0, `uid:tick`, oldest first.
+inline std::string evPreArg(long long t0) {
+    std::string out;
+    for (const auto& f : anchors::seeds().fires)
+        if (f.second < t0) out += (out.empty() ? "" : ",") + std::to_string(f.first) + ":" + std::to_string(f.second);
+    return out;
+}
+
+// dp's --evraised (cfg dpevraised): every listened game event of this attempt before t0, `event:tick`, oldest first.
+inline std::string evRaisedArg(long long t0) {
+    std::string out;
+    for (const auto& f : anchors::seeds().events)
+        if (f.second < t0) out += (out.empty() ? "" : ",") + std::to_string(f.first) + ":" + std::to_string(f.second);
+    return out;
+}
+
 namespace dpsolve { inline void xtrackBtnNote(long long t0, const char* src, const std::string& path); }   // (defined below with the plans it reads)
 // dp's --xtrack, GD's x on every tick of the anchor's attempt up to t0, so dp dates
 // the autonomous triggers behind the anchor by where GD's player actually was (dp g_xTrack). The
@@ -896,7 +921,14 @@ inline std::string xtrackArg(long long t0) {
     // (only when every row has them), and the dump's world y and gframe (dp g_xTrackW: --autotrigframe, --trigshadowworld -- a crossing trigger of a vertical channel is compared on the world y).
     // ...and `btn` / `mode`: the button the game held on the row (the press latch [player+0x985] of player 1, AnchorRow::b985 -- the plan's input as the game took it) and the row's mode index (AnchorRow::mode, the ordering
     // leveldp uses). dp turns them into the Taps' presses before the anchor (cli.hpp, "the Taps' presses before the anchor": a Tap that heard its presses before the anchor, Grief's saw behind Tap 178173).
-    std::string body = cam ? "tick,x,rotch,camL,camW,y,gframe,btn,mode\n" : "tick,x,rotch,y,gframe,btn,mode\n";
+    // ...and, with dp --collevent, `prot` / `pmini`: the player's rotation and mini bit (the box dp looks the Collision Blocks with on the rows behind the anchor)
+    const bool coll = std::find(g_cfg.dpArgs.begin(), g_cfg.dpArgs.end(), std::string("--collevent")) != g_cfg.dpArgs.end();
+    std::string body = cam ? "tick,x,rotch,camL,camW,y,gframe,btn,mode" : "tick,x,rotch,y,gframe,btn,mode";
+    // `btn2` (two-player levels): player 2's button on the row
+    bool two = false;
+    for (long long t = 1; t <= t0 && !two; ++t) { const AnchorRow* r = anchors::row(t); two = r && r->btn2 >= 0; }
+    if (two) body += ",btn2";
+    body += coll ? ",prot,pmini\n" : "\n";
     long long n = 0;
     char b[224];
     for (long long t = 1; t <= t0; ++t) {
@@ -905,6 +937,8 @@ inline std::string xtrackArg(long long t0) {
         if (cam) snprintf(b, sizeof(b), "%lld,%.4f,%d,%.4f,%.4f,%.4f,%d,%d,%d\n", t, (double)r->x, r->rotCh, (double)r->camL, (double)r->camW, (double)r->y, r->gframe, r->b985 != 0 ? 1 : 0, r->mode);
         else snprintf(b, sizeof(b), "%lld,%.4f,%d,%.4f,%d,%d,%d\n", t, (double)r->x, r->rotCh, (double)r->y, r->gframe, r->b985 != 0 ? 1 : 0, r->mode);
         body += b;
+        if (two) { body.pop_back(); body += "," + std::to_string(r->btn2) + "\n"; }
+        if (coll) { body.pop_back(); snprintf(b, sizeof(b), ",%.4f,%d\n", (double)r->rot, r->mini); body += b; }
         ++n;
     }
     if (n == 0) return "";
@@ -1085,8 +1119,6 @@ inline std::string spentRotArg(long long t0) {
 // The in-process solve loop (`dpsolve`)
 // ============================================================
 namespace dpsolve {
-
-inline bool hsShadowOn();   // below, beside fixKillWorldOn
 
 // Where the search resumes from, relative to the death. 6 ticks is the driver's default: close
 // enough that the prefix keeps almost everything GD verified, and the ladder below goes deeper
@@ -1687,6 +1719,9 @@ inline int g_autoRungN = 0;
 inline double g_secEpisodeWork = 0.0;
 inline long long g_secEpisodeReach = -1;   // the furthest wall / pin the episode's rungs reached
 inline int g_secEpisodeRungs = 0;
+inline int g_secEpisodeMisses = 0;      // cfg dpsecexhaustskip: rungs in a row of this episode that found nothing
+inline int g_secSkipped = 0;             // ...and how many rungs that refused (said once per session end)
+inline double g_secSkippedWork = 0.0;
 inline double autoRungEstimate() {
     return g_autoRungN > 0 ? g_autoRungWork / g_autoRungN : 1e6 * (double)g_cfg.dpSecRungPrior;
 }
@@ -1816,6 +1851,7 @@ inline void autoRungDone(long long headTick, long long steps, bool onSnap, bool 
     g_secEpisodeWork += work;   // cfg dpsecwallbudget
     ++g_secEpisodeRungs;
     g_autoLastFound = found;
+    g_secEpisodeMisses = found ? 0 : g_secEpisodeMisses + 1;   // cfg dpsecexhaustskip
     g_autoLastCapBound = capBound;
     g_autoRoundWork = 0.0;
     // The rent was spent on this rung. If the wall still holds, a further try has to be earned
@@ -2053,6 +2089,14 @@ constexpr float kOffBoardTpDy = 100.f;
 // after a UFO's free flight. A copy of this check replayed over the dumps of every kit whose run
 // credited a death (27 kits, 1,480 attempts) drops that cutscene's credits (12 attempts) and moves
 // no other.
+// cfg `offboardstand` (on by default since 2026-12-01): A FLIGHT THAT COMES BACK AND STANDS HAD NOT LEFT. A custom level's robot waits by its floor while GD
+// moves the band a few px a tick toward the next section: the band's lower edge passes 1,200 px above the player, no single step of
+// it is a jump, and the credit fired there on every attempt, while GD teleported the player into the band about a hundred ticks later
+// and flew it on for hundreds more. Section solves past the wall succeeded and were credited back each time. So with the cfg on the
+// exit is only pending: a later row of the same flight that is inside the band, outside Free Mode and grounded drops it. Coming back
+// inside the band is not enough by itself: a camera that follows a body rising through empty sky brings the band back around it.
+inline int groundedOf(const AnchorRow& r);
+
 inline long long offBoardTick(long long upTo, float& xAt) {
     bool armed = false;
     long long outT = -1;
@@ -2062,9 +2106,22 @@ inline long long offBoardTick(long long upTo, float& xAt) {
     bool haveBand = false;
     float lastLo = 0.f, lastHi = 0.f;
     bool lastFree = false;
+    long long pendT = -1;   // cfg offboardstand: an exit not yet answered by the rest of the flight
+    float pendX = 0.f;
     for (long long t = 1; t <= upTo; ++t) {
         const AnchorRow* r = anchors::row(t);
         if (!r) continue;
+        if (pendT >= 0) {
+            if (r->pmax > r->pmin && !r->freeMode && r->y >= r->pmin && r->y <= r->pmax && groundedOf(*r)) {
+                pendT = -1;
+                armed = true;
+                outT = -1;
+            } else {
+                lastY = r->y;
+                haveY = true;
+                continue;
+            }
+        }
         if (haveY && std::fabs(r->y - lastY) > kOffBoardTpDy) {
             armed = false;
             outT = -1;
@@ -2093,14 +2150,19 @@ inline long long offBoardTick(long long upTo, float& xAt) {
         if (r->y < r->pmin - kOffBoard || r->y > r->pmax + kOffBoard) {
             if (outT < 0) { outT = t; outX = r->x; }
             if (t - outT + 1 >= kOffBoardTicks) {
-                xAt = outX;
-                return outT;
+                if (!g_cfg.offBoardStand) {
+                    xAt = outX;
+                    return outT;
+                }
+                pendT = outT;
+                pendX = outX;
             }
         } else {
             outT = -1;
         }
     }
-    return -1;
+    if (pendT >= 0) xAt = pendX;
+    return pendT;
 }
 
 // The rest of the level, beyond the collider table. buildPois already writes these next to
@@ -2314,6 +2376,9 @@ struct RotQE {
     // A touch-activated 2900 and its half-extents (dp's RotTrig). Twelve columns in rotQOrder; an older string has nine and reads as touch = 0.
     int touch = 0;
     double hw = 0.0, hh = 0.0;
+    // A thirteenth column (dp --rotqgdarray): the object is not in GD's crossing array (touch triggered, or spawn triggered and in no group). The walks below pass over it and never call it spent;
+    // a touch 2900 of these is spent only when the player's box meets its own, so that a spent touch entry means "touched". An older or flag-less string has nine or twelve columns and reads as 0.
+    int skip = 0;
 };
 inline std::vector<RotQE> g_rotQOrder;   // this level's queue in dp's order; empty = not read yet
 inline std::set<int> g_rotSurvivors;     // level F's witnesses from earlier attempts
@@ -2330,10 +2395,11 @@ inline bool rotQOrderReady() {
     std::stringstream ss(dpbridge::outcome().rotQOrder);
     for (std::string item; std::getline(ss, item, ';');) {
         RotQE e;
-        const int nf = std::sscanf(item.c_str(), "%d,%d,%lf,%lf,%d,%d,%d,%d,%d,%d,%lf,%lf", &e.ch, &e.uid, &e.px,
-                                   &e.py, &e.swarm, &e.swch, &e.chanOnly, &e.gnddir, &e.id, &e.touch, &e.hw, &e.hh);
+        const int nf = std::sscanf(item.c_str(), "%d,%d,%lf,%lf,%d,%d,%d,%d,%d,%d,%lf,%lf,%d", &e.ch, &e.uid, &e.px,
+                                   &e.py, &e.swarm, &e.swch, &e.chanOnly, &e.gnddir, &e.id, &e.touch, &e.hw, &e.hh, &e.skip);
         if (nf == 9) { e.touch = 0; e.hw = e.hh = 0.0; }
-        if ((nf == 9 || nf == 12) && e.ch >= 0 && e.ch <= 15)
+        if (nf < 13) e.skip = 0;
+        if ((nf == 9 || nf == 12 || nf == 13) && e.ch >= 0 && e.ch <= 15)
             g_rotQOrder.push_back(e);
     }
     return !g_rotQOrder.empty();
@@ -2385,7 +2451,8 @@ inline Chain walk(const std::vector<AnchorRow>& v, long long tEnd,
             const std::vector<const RotQE*>& lst = q[(size_t)w.chan];
             int k = w.ptr[w.chan];
             std::vector<int> sk;
-            while (k < (int)lst.size() && !visible(*lst[(size_t)k])) {
+            while (k < (int)lst.size() && (!visible(*lst[(size_t)k]) || (lst[(size_t)k]->skip && !near2(*lst[(size_t)k], r)))) {
+                if (lst[(size_t)k]->skip) { ++k; continue; }
                 if (lst[(size_t)k]->swarm) {
                     w.fail = "channel " + std::to_string(w.chan) + " switched by unseen uid "
                              + std::to_string(lst[(size_t)k]->uid) + " before t="
@@ -2522,6 +2589,7 @@ inline Seed seedSim(const std::vector<AnchorRow>& v, long long t0, bool touchSee
                 const std::vector<const RotQE*>& lst = q[(size_t)chan];
                 if (ptr[chan] >= (int)lst.size()) break;
                 const RotQE& e = *lst[(size_t)ptr[chan]];
+                if (e.skip) { ++ptr[chan]; continue; }                  // not in the game's array
                 if (spentSet.count(e.uid)) { ++ptr[chan]; continue; }   // spent by its touch
                 if (!passed(axis, px, py, e, rev[chan])) break;
                 ++ptr[chan];
@@ -2544,12 +2612,30 @@ inline Seed seedSim(const std::vector<AnchorRow>& v, long long t0, bool touchSee
             return turned;
         };
         int touchTurned = 0;
-        if (touchSeed && pg >= 0 && r.gframe != pg) {
+        // --rotqgdarray: a touch 2900 outside the array is spent on the first row whose box meets its own, turning or not and visible or not
+        {
+            const double half = (r.mode == 4) ? (r.mini ? 2.0 : 5.0) : (r.mode == 6) ? (r.mini ? 8.1 : 13.5) : (r.mini ? 9.0 : 15.0);
+            for (const RotQE& e : g_rotQOrder) {
+                if (!e.skip || !e.touch || e.id != 2900 || spentSet.count(e.uid)) continue;
+                if (std::fabs((double)r.x - e.px) > e.hw + half + 1e-4 || std::fabs((double)r.y - e.py) > e.hh + half + 1e-4) continue;
+                spent.push_back(e.uid);
+                spentSet.insert(e.uid);
+                if (e.swarm == 1 && e.swch >= 0 && e.swch <= 15 && (r.rotCh < 0 || r.rotCh == e.swch)) {
+                    chan = e.swch;
+                    rev[chan] = (unsigned)(e.gnddir - 2) < 2u;
+                }
+                if (visible(e) && pg >= 0 && r.gframe != pg) {
+                    ++touchTurned;
+                    s.prov += (s.prov.empty() ? "" : ",") + std::to_string(t) + ":" + std::to_string(e.uid) + "(touch)";
+                }
+            }
+        }
+        if (touchSeed && touchTurned == 0 && pg >= 0 && r.gframe != pg) {
             const double half = (r.mode == 4) ? (r.mini ? 2.0 : 5.0)
                               : (r.mode == 6) ? (r.mini ? 8.1 : 13.5)
                                                : (r.mini ? 9.0 : 15.0);
             for (const RotQE& e : g_rotQOrder) {
-                if (!e.touch || !visible(e) || spentSet.count(e.uid)) continue;
+                if (!e.touch || e.skip || !visible(e) || spentSet.count(e.uid)) continue;
                 if (std::fabs((double)r.x - e.px) > e.hw + half + 1e-4 || std::fabs((double)r.y - e.py) > e.hh + half + 1e-4) continue;
                 spent.push_back(e.uid);
                 spentSet.insert(e.uid);
@@ -2619,7 +2705,7 @@ inline Seed seedFor(const std::vector<AnchorRow>& v, long long t0, int level) {
     }
     const std::vector<const RotQE*>& act = q[(size_t)w.chan];
     for (int k = w.ptr[w.chan]; k < (int)act.size(); ++k)
-        if (passed(last->gframe, last->x, last->y, *act[(size_t)k], w.rev[w.chan])) {
+        if (!act[(size_t)k]->skip && passed(last->gframe, last->x, last->y, *act[(size_t)k], w.rev[w.chan])) {
             s.cls = "ambiguous";
             s.why = "C2 active channel " + std::to_string(w.chan) + " uid "
                     + std::to_string(act[(size_t)k]->uid) + " passed";
@@ -2647,7 +2733,7 @@ inline Seed seedFor(const std::vector<AnchorRow>& v, long long t0, int level) {
         const std::vector<const RotQE*>& lst = q[(size_t)c];
         for (int k = w.ptr[c]; k < (int)lst.size(); ++k) {
             const RotQE& e = *lst[(size_t)k];
-            if (!passed(last->gframe, last->x, last->y, e, w.rev[c])) continue;
+            if (e.skip || !passed(last->gframe, last->x, last->y, e, w.rev[c])) continue;
             bool ok = false;
             if (visible(e)) {   // A: it fires visibly later in this same attempt
                 int pg = -1;
@@ -2703,7 +2789,7 @@ inline void fold(const std::vector<AnchorRow>& v) {
         if (pg >= 0 && r.gframe != pg) {
             const std::vector<const RotQE*>& lst = q[(size_t)chan];
             int k = ptr[chan];
-            while (k < (int)lst.size() && !visible(*lst[(size_t)k]) && !lst[(size_t)k]->swarm) ++k;
+            while (k < (int)lst.size() && ((!visible(*lst[(size_t)k]) && !lst[(size_t)k]->swarm) || (lst[(size_t)k]->skip && !near2(*lst[(size_t)k], r)))) ++k;
             if (k >= (int)lst.size() || !visible(*lst[(size_t)k]) || !near2(*lst[(size_t)k], r)) break;
             const RotQE& e = *lst[(size_t)k];
             ptr[chan] = k + 1;
@@ -2812,8 +2898,26 @@ inline bool bootAutoRequested() {
     return on;
 }
 
+// Whether the next flight is the first attempt after the level was loaded, with no start position: the half of the game's condition for the camera's left floor that is not in the level string
+// (dp/src/dp/cam_model.hpp g_camFloorGd). The next reset is skipped (no physics since the last one: hooks_playlayer.cpp singlereset), so the flight starts from the layer as it stands, and the layer
+// still holds the byte a from-the-load or full reset sets (+0x332a; the next plain reset clears it). +0x3328: a start position is in use. Windows (2.2091) offsets; elsewhere the answer is no.
+inline bool camFloorFreshNext() {
+#ifdef GEODE_IS_WINDOWS
+    auto* pl = PlayLayer::get();
+    if (!pl || g_resetMarkLayer != static_cast<const void*>(pl) || g_resetMarkPc != g_pcCalls) return false;
+    const char* l = reinterpret_cast<const char*>(static_cast<GJBaseGameLayer*>(pl));
+    return l[0x332a] != 0 && l[0x3328] == 0;
+#else
+    return false;
+#endif
+}
+
 inline void addWorldArgs(std::vector<std::string>& a) {
     std::error_code ec;
+    if (g_cfg.dpCamFloor) {
+        a.push_back("--camfloorgd");
+        if (camFloorFreshNext()) a.push_back("--camfloorfresh");
+    }
     // ...and where the moving parts of it were. The static table holds their positions at level
     // entry only, so without this a sinking platform is a floor that never sinks and a level
     // built on them is planned in a world that does not exist.
@@ -3067,8 +3171,13 @@ inline void addWorldArgs(std::vector<std::string>& a) {
         a.push_back("--levelsettings"); a.push_back(lset);
     }
     const std::string lflags = std::string(DATA_DIR) + "/levelflags.txt";
-    if (hsShadowOn() && std::filesystem::exists(lflags, ec)) {
+    // Only a file known to hold this layer's values (solver.hpp g_levelFlagsWritten): one left by a failed write or by another layer is not given to the
+    // solver, which then keeps its own defaults (--hsp22's, and a spawn dedupe that does not ask who spawns), and the call says so. dp reads the file only
+    // by this argument, so it is given whether or not the shadow of the press bytes is on.
+    if (solver::g_levelFlagsWritten && std::filesystem::exists(lflags, ec)) {
         a.push_back("--levelflags"); a.push_back(lflags);
+    } else {
+        writeResult("dpsolve: levelflags unknown - not given to this call (the solver keeps its defaults)");
     }
     const std::string trig = std::string(DATA_DIR) + "/triggers.txt";
     const std::string grp = std::string(DATA_DIR) + "/objgroups.txt";
@@ -3194,7 +3303,7 @@ inline std::string snapFile(const std::string& path) {
 inline constexpr const char* kFileArgs[] = {
     "--groups", "--fixups", "--bandtrack", "--rejoinwatch", "--replay",
     "--triggers", "--objgroups", "--obb", "--levelsettings", "--rotgameplay",
-    "--forceids", "--xtrack", "--camtrack", "--items", "--areas", "--start-state", "--groupsauto", "--xtrackwalk"};
+    "--forceids", "--xtrack", "--camtrack", "--items", "--areas", "--start-state", "--groupsauto", "--xtrackwalk", "--levelflags"};
 inline bool isFileArg(const std::string& s) {
     for (const char* f : kFileArgs)
         if (s == f) return true;
@@ -3312,8 +3421,14 @@ inline int timedSolve(const std::string& csv, const std::vector<std::string>& a,
     }
     std::vector<std::string> aa;
     const std::vector<std::string>* av = &a;
-    if (g_cfg.dpSigCheck) {   // cfg dpsigcheck: dp checks its signature hits against the bytes too
+    if (tickrate::kTicksPerSecondI != tickrate::kDefaultTicksPerSecond && std::find(a.begin(), a.end(), "--tickrate") == a.end()) {   // an argv not built by baseArgs: the same rate
         aa = a;
+        aa.push_back("--tickrate");
+        aa.push_back(std::to_string(tickrate::kTicksPerSecondI));
+        av = &aa;
+    }
+    if (g_cfg.dpSigCheck) {   // cfg dpsigcheck: dp checks its signature hits against the bytes too
+        if (av == &a) aa = a;
         aa.push_back("--groupsigcheck");
         aa.push_back("--levelcachecheck");   // ...and its replay level cache against the level it stored
         av = &aa;
@@ -3325,6 +3440,8 @@ inline int timedSolve(const std::string& csv, const std::vector<std::string>& a,
         if (!lad.empty()) writeResult(std::string("dpsolve:   [ladder] ") + kind + " " + lad);
         const std::string cam = dpbridge::outcome().camy;   // --camy (default with the camera model): the call's camera counters
         if (!cam.empty()) writeResult(std::string("dpsolve:   [camy] ") + kind + " " + cam);
+        const std::string mix = dpbridge::outcome().mixed;   // --touchretimemixed: what the flag read in this call
+        if (!mix.empty()) writeResult(std::string("touchretimemixed: ") + kind + " " + mix);
         const std::string shs = dpbridge::outcome().shstep;   // --shadowstep (default): the ticks the shadow stepped and the ones it declined, by cause
         if (!shs.empty()) writeResult(std::string("dpsolve:   [shadowstep] ") + kind + " " + shs);
     }
@@ -3444,10 +3561,13 @@ inline void logSolverArgs(const std::vector<std::string>& a) {
         // multi.txt absent = every spawned trigger counts as multi-triggered) and every rung after the second differed. A
         // separate line, so the readers of `input snap` above see the same line they always did.
         bool shadowOn = false;
-        for (const std::string& x : a) if (x == "--trigshadowlive") shadowOn = true;
+        for (const std::string& x : a)
+            if (x == "--trigshadowlive") shadowOn = true;
         if (shadowOn) {
             std::string ss = "dpsolve: shadow snap";
-            for (const char* f : {"trigext.txt", "areatargets.txt", "stopdump.txt", "areaeffect.txt", "areaedit.txt", "levelflags.txt", "levelstr.lvl", "multi.txt"}) {
+            std::vector<const char*> shadowFiles = {"trigext.txt", "areatargets.txt", "stopdump.txt", "areaeffect.txt", "areaedit.txt", "levelstr.lvl", "multi.txt"};
+            if (std::find(a.begin(), a.end(), std::string("--collevent")) != a.end()) shadowFiles.push_back("collblocks.txt");
+            for (const char* f : shadowFiles) {
                 const std::string n = snapFile((std::filesystem::path(DATA_DIR) / f).string());
                 ss += std::string(" ") + std::string(f, std::strrchr(f, '.')) + "=" + (n.empty() ? "-" : n);
             }
@@ -3477,6 +3597,8 @@ inline std::vector<std::string> baseArgs(const std::string& out,
                                "--shipyq", num(tiered ? kTierYq : kYq),
                                "--shipvq", num(tiered ? kTierVq : kVq),
                                "--threads", kThreads};
+    // The game's tick rate (tickrate.hpp), when it is not the 240 the solver was measured at: dp reads it from --tickrate and the argv line the manifest records carries it. At 240 nothing is passed.
+    if (tickrate::kTicksPerSecondI != tickrate::kDefaultTicksPerSecond) { a.push_back("--tickrate"); a.push_back(std::to_string(tickrate::kTicksPerSecondI)); }
     if (g_cfg.dpPhaseProf) a.push_back("--phaseprof");   // print only (see timedSolve)
     if (g_capEnvNow) a.push_back("--capenvelope");   // cfg dpcapenvrepeat (config.hpp)
     // --groupfire: searches only, which is what the flag says to the solver -- it changes how a
@@ -4065,7 +4187,7 @@ inline std::string histSlope2Words(const AnchorRow& r, long long t0) {
     int landed = -1;
     if (r.onSlope2 > 0) {
         const double rs = r.totalTime2 - r.slopeStart2;
-        age = std::clamp<long long>(std::llround(rs * 240.0), 0, 255);
+        age = std::clamp<long long>(std::llround(rs * tickrate::kTicksPerSecond), 0, 255);
         landed = 0;
         for (long long t = t0; t >= 0; --t) {
             const AnchorRow* q = anchors::row(t);
@@ -4087,7 +4209,7 @@ inline std::string histPayload(long long t0) {
     // Ticks at 240 per second, rounded: both are the attempt clock's doubles. A stamp ahead of
     // the clock (none written this attempt) says nothing, and -1 leaves dp's default.
     const double since = r->totalTime - r->spiderStamp;
-    const long long age = (since >= 0.0) ? std::llround(since * 240.0) : -1;
+    const long long age = (since >= 0.0) ? std::llround(since * tickrate::kTicksPerSecond) : -1;
     std::string s = std::string("owns=hist;hist=") + (g_cfg.histRide ? (g_cfg.histSeed2 ? (g_cfg.histSlope2 ? (g_cfg.histCtrl ? (g_cfg.histRng ? "13|25" : "12|24") : "11|22") : "10|17") : g_cfg.histBall728 ? "7|14" : "6|13") : "3|4")
          + "|pressSpent:" + std::to_string(ps)
          + ",pressSpent2:" + std::to_string(ps2)
@@ -4098,7 +4220,7 @@ inline std::string histPayload(long long t0) {
     int landed = -1;
     if (r->onSlope) {
         const double rs = r->totalTime - r->slopeStart;
-        slopeAge = std::clamp<long long>(std::llround(rs * 240.0), 0, 255);
+        slopeAge = std::clamp<long long>(std::llround(rs * tickrate::kTicksPerSecond), 0, 255);
         // The ride's rows are the ones carrying its stamp: +0x598 is written only on the
         // air -> ramp transition, so it is the same double on every row from the contact on
         // and a different one on the row before it. Counting rows rather than subtracting
@@ -4645,15 +4767,6 @@ inline const char* fixupWhy(int w) {
 // fixupPass for what that test does and does not compare. Filed exactly as before; it only tells
 // the map and the log line which cause it is.
 // Is dp's --fixkillworld on for this run (cfg dparg=--fixkillworld, the last spelling of it or of its --no- form wins)?
-// Is dp's shadow of the press bytes (--hsshadow; on by default, --no-hsshadow turns it and the readers of it off) on for this run? Then the loop names the level's levelflags.txt (--levelflags).
-inline bool hsShadowOn() {
-    bool on = true;
-    for (const std::string& a : g_cfg.dpArgs) {
-        if (a == "--hsshadow" || a == "--ringslots") on = true;
-        else if (a == "--no-hsshadow") on = false;
-    }
-    return on;
-}
 inline bool fixKillWorldOn() {
     bool on = false;
     for (const std::string& a : g_cfg.dpArgs) {
@@ -5214,6 +5327,15 @@ inline std::vector<std::string> buildResimArgs(long long t0, const std::string& 
             const std::string so2 = spentOrb2Arg(t0);
             if (!so2.empty()) { a.push_back("--spentorb2"); a.push_back(so2); }
         }
+        // ...and every ring / pad firing before t0 for the trigger shadow's replay (evPreArg).
+        if (g_cfg.dpEvPre) {
+            const std::string ep = evPreArg(t0);
+            if (!ep.empty()) { a.push_back("--evpre"); a.push_back(ep); }
+        }
+        if (g_cfg.dpEvRaised) {
+            const std::string er = evRaisedArg(t0);
+            if (!er.empty()) { a.push_back("--evraised"); a.push_back(er); }
+        }
         // ...and GD's x up to t0 (xtrackArg).
         {
             const std::string xt = xtrackArg(t0);
@@ -5264,7 +5386,7 @@ inline void anchorSweepDump() {
         std::stringstream ss; ss << cf.rdbuf();
         if (!ss.str().empty()) { loadRotObjs(ss.str()); rotSeedLevelReset(); }
         if (!banked) {
-            anchors::g_seedsDead = anchors::Seeds{padseed::g_first, ringseed::g_fired, touchseed::g_first, portalseed::g_first, portalseed::g_first2, touchfire::g_first, ringseed::g_fired2};
+            anchors::g_seedsDead = anchors::Seeds{padseed::g_first, ringseed::g_fired, touchseed::g_first, portalseed::g_first, portalseed::g_first2, touchfire::g_first, ringseed::g_fired2, ringseed::g_all, ringseed::g_events};
             anchors::g_deadSerial = g_attemptSerial;
         }
     }
@@ -5789,7 +5911,11 @@ inline bool autoCapRetry() {
 inline int autoLevel() {
     const bool sameWallOld = g_autoTriedWall >= 0 && rungWall() >= g_autoTriedWall
                              && rungWall() < g_autoTriedWall + kAutoCreep;
-    const bool sameWall = g_autoTriedWall >= 0 && wallSame(rungKey(), g_autoTriedKey, rungWall(), g_autoTriedWall);
+    // cfg repeatgrow: after a closed void run moved the depth to beat back (voidDeeper) the rung wall carries another key than the one the tries were counted under, so a plan that
+    // dies on the same tick again starts the ladder of windows over at its first try every round -- the same window, the same search, the same answer (a custom level: 30 rounds). A round
+    // that is a deterministic repeat, at the tick window the tries were counted at, is the same wall: the next window goes further back.
+    const bool sameWall = (g_autoTriedWall >= 0 && wallSame(rungKey(), g_autoTriedKey, rungWall(), g_autoTriedWall))
+                          || (g_cfg.repeatGrow && g_roundRepeated && sameWallOld);
     wallDiff("autoLevel", sameWallOld, sameWall, rungWall());
     if (!sameWall) return 0;
     if (autoCapRetry()) return g_autoTries - 1;
@@ -5876,6 +6002,7 @@ inline bool g_needSizeRung = false;    // the forced rung is still owed
 // most kSpeedTries of them; a search that does not cross the wall's x at another speed is not taken.
 constexpr long long kSpeedReach = 14000;   // how far before the wall a speed change counts
 constexpr long long kSpeedLead = 100;      // the wall's x is the plan's x this far before its death
+constexpr long long kGmodLead = 1000;      // cfg dpneedgmod: the forced rung starts this far before the gravity-factor change
 constexpr int kSpeedTries = 6;             // speed changes asked at one wall
 constexpr long long kSpeedPast = 2500;     // the asked search runs this far past the wall's tick
 constexpr double kSpeedCross = 30.0;       // ...and must get this far past the x to count as crossing it
@@ -5883,6 +6010,9 @@ constexpr double kSpeedTakePartial = 3000.0;   // a search that DIES is taken on
 constexpr double kLaneMargin = 1000.0;     // flights in different lanes are ranked by x only when this far apart
 inline long long g_nsWall = -1;            // the wall (rungWall) the list below belongs to
 inline std::vector<long long> g_nsChanges; // the plan's speed changes before the wall, newest first
+inline std::vector<char> g_nsKind;        // ...of each: 0 = a speed change, 1 = a gravity-factor change (cfg dpneedgmod)
+inline bool g_needKindGmod = false;       // the armed question is the gravity factor's (dp --needgmod), not the speed's
+inline double g_needGmodVal = 1.0;       // ...the factor the armed searches must not have at g_needSpeedX
 inline size_t g_nsNext = 0;                // the next one to ask
 inline double g_needSpeedMul = 0.0;        // the speed the armed searches must not have at g_needSpeedX, 0 = none
 inline double g_needSpeedX = -1.0;         // ...the wall's x
@@ -5959,9 +6089,11 @@ inline bool speedArm(const char* why) {
         g_nsWall = wall;
         g_nsKey = rungKey();
         g_nsChanges.clear();
+        g_nsKind.clear();
         g_nsNext = 0;
         g_needSpeedMul = 0.0;
         g_needSpeedRung = false;
+        g_needKindGmod = false;
         if (head && head->speed > 0.5f) {
             const long long lo = std::max(2LL, h - kSpeedReach);
             for (long long t = h; t > lo && (int)g_nsChanges.size() < kSpeedTries; --t) {
@@ -5969,14 +6101,36 @@ inline bool speedArm(const char* why) {
                 const AnchorRow* p = at(t - 1);
                 if (r && p && r->speed > 0.5f && p->speed > 0.5f && std::fabs(r->speed - p->speed) > 0.05f
                     && (double)r->x > g_speedLockX)
-                    g_nsChanges.push_back(t);
+                    { g_nsChanges.push_back(t); g_nsKind.push_back(0); }
+            }
+            // cfg dpneedgmod: the gravity factor the plan has at the wall (head->gmod) came from a change before it (a touch trigger the plan reached). Each such change is a place to ask whether the wall can be crossed without it.
+            if (g_cfg.dpNeedGmod) {
+                std::vector<std::pair<long long, char>> all;
+                for (size_t i = 0; i < g_nsChanges.size(); ++i) all.push_back({g_nsChanges[i], g_nsKind[i]});
+                int ng = 0;
+                for (long long t = h; t > lo && ng < kSpeedTries; --t) {
+                    const AnchorRow* r = at(t);
+                    const AnchorRow* p = at(t - 1);
+                    if (r && p && std::fabs(r->gmod - p->gmod) > 0.005f && std::fabs(head->gmod - p->gmod) > 0.005f && (double)r->x > g_speedLockX) { all.push_back({t, 1}); ++ng; }
+                }
+                if (ng > 0) {
+                    std::sort(all.begin(), all.end(), [](const std::pair<long long, char>& a, const std::pair<long long, char>& b) { return a.second != b.second ? a.second > b.second : a.first > b.first; });   // the gravity factor's first (there is one per wall), each newest first
+                    g_nsChanges.clear(); g_nsKind.clear();
+                    for (const auto& e : all) { g_nsChanges.push_back(e.first); g_nsKind.push_back(e.second); }
+                    char gb[220];
+                    snprintf(gb, sizeof(gb), "dpsolve:   [secspeed] cfg dpneedgmod: %d gravity-factor change(s) before the wall t=%lld (factor %.2f at x=%.0f) join the speed changes", ng, wall, (double)head->gmod, (double)head->x);
+                    writeResult(gb);
+                }
             }
         }
     }
     if (!head || head->speed < 0.5f || g_nsNext >= g_nsChanges.size()) return false;
+    const size_t evIdx = g_nsNext;
     const long long ev = g_nsChanges[g_nsNext++];
     const AnchorRow* before = at(ev - 1);
-    g_needSpeedMul = head->speed;
+    g_needKindGmod = evIdx < g_nsKind.size() && g_nsKind[evIdx] == 1;
+    g_needGmodVal = (double)head->gmod;
+    g_needSpeedMul = head->speed;   // (also the armed flag of the gravity question)
     g_needSpeedX = head->x;
     g_needSpeedFrom = ev;
     g_needSpeedUntil = wall + g_cfg.dpSecMargin;
@@ -5988,6 +6142,10 @@ inline bool speedArm(const char* why) {
              why, wall, (double)head->speed, (double)head->x, (int)g_nsNext, ev,
              before ? (double)before->speed : 0.0, (double)(at(ev) ? at(ev)->speed : 0.f), wall - ev,
              (double)head->x, (double)head->speed);
+    if (g_needKindGmod) {
+        snprintf(b, sizeof(b), "dpsolve:   [secspeed] %s at the wall t=%lld: player 1 carries gravity factor %.2f at x=%.0f; its change number %d back is at t=%lld (%.2f -> %.2f), %lld ticks before the wall - the ladder tries an anchor just before it once, first, with no crossing of x=%.0f at factor %.2f (dp --needgmod)",
+                 why, wall, (double)head->gmod, (double)head->x, (int)g_nsNext, ev, before ? (double)before->gmod : 0.0, (double)(at(ev) ? at(ev)->gmod : 0.f), wall - ev, (double)head->x, (double)head->gmod);
+    }
     writeResult(b);
     // A section solve's pin makes the ladder skip every anchor before it. The forced rung starts before the speed
     // change, and a plan from there re-solves the stretch behind the pin, so for this one rung the pin is lifted;
@@ -6204,9 +6362,18 @@ inline bool autoFire(const char* why) {
         if (epiNewNow) {
             g_secEpisodeWork = 0.0;
             g_secEpisodeRungs = 0;
+            g_secEpisodeMisses = 0;
         }
         if (rungWall() >= reach) g_secEpisodeKey = rungKey();   // the episode's reach is now this wall (a pin deeper than it keeps the old key)
         g_secEpisodeReach = std::max(reach, rungWall());
+        if (g_cfg.dpSecExhaustSkip > 0 && g_secEpisodeMisses >= g_cfg.dpSecExhaustSkip) {
+            ++g_secSkipped;
+            char eb[256];
+            snprintf(eb, sizeof(eb), "dpsolve:   [secauto] %d section-solve rungs in a row found nothing at this wall (since t=%lld) - the fixup loop carries on (cfg dpsecexhaustskip; %d refused so far)",
+                     g_secEpisodeMisses, g_secEpisodeReach, g_secSkipped);
+            writeResult(eb);
+            return false;
+        }
         if (g_cfg.dpSecWallBudget > 0.0 && g_secEpisodeWork >= g_cfg.dpSecWallBudget * 1e6) {
             char eb[256];
             snprintf(eb, sizeof(eb), "dpsolve:   [secauto] the section-solve budget of this wall is spent "
@@ -6570,7 +6737,8 @@ inline bool runLadder(long long dt) {
     }
     if (g_needSpeedMul > 0.0 && g_needSpeedRung) {
         g_needSpeedRung = false;
-        const long long at = std::max(2LL, g_needSpeedFrom - kStatePad);
+        // a gravity-factor change (cfg dpneedgmod) is avoided by where the player is when it is reached, long before it: the anchor is kGmodLead ticks back, not kStatePad
+        const long long at = std::max(2LL, g_needSpeedFrom - (g_needKindGmod ? kGmodLead : kStatePad));
         if (at < dt - kBackOff) {
             rungs.insert(rungs.begin() + (std::ptrdiff_t)nForced, (int)(dt - at));
             g_spentAnchors.erase(at);   // never tried for this reason
@@ -6702,6 +6870,20 @@ inline bool runLadder(long long dt) {
         const std::string arg = startArg(t0, *r, held,
                                          swingPendingAt(g_plan, t0));
         std::vector<std::string> a = baseArgs(g_tailPath, (double)r->x);
+        // cfg dpbandwin: the recorded band is the flown route's; a far-back search may leave that route (config.hpp)
+        if (g_cfg.dpBandWin > 0) {
+            for (size_t bi = 0; bi + 1 < a.size(); ++bi) {
+                if (a[bi] != "--bandtrackend") continue;
+                const long long lim = (long long)t0 + g_cfg.dpBandWin;
+                if (lim < std::atoll(a[bi + 1].c_str())) {
+                    char bb[200];
+                    snprintf(bb, sizeof(bb), "dpsolve:   [bandwin] anchor t=%lld: the recorded band is read to t=%lld, not to t=%s (cfg dpbandwin=%d)",
+                             (long long)t0, lim, a[bi + 1].c_str(), g_cfg.dpBandWin);
+                    writeResult(bb);
+                    a[bi + 1] = std::to_string(lim);
+                }
+            }
+        }
         // The forcing slit rides ONLY the forced rung (the hint's re-anchor); every other
         // rung and every later solve is free to answer differently.
         if (rungIdx == 0 && portalForced && !forceBand.empty()) {
@@ -6717,8 +6899,13 @@ inline bool runLadder(long long dt) {
         // there; the asked one runs far enough past the wall to see it (the ladder's horizon is a few thousand
         // ticks, and the change can be farther back than that).
         if (g_needSpeedMul > 0.0 && (double)r->x < g_needSpeedX) {
-            a.push_back("--needspeed");
-            a.push_back(num(g_needSpeedX) + ":!" + num(g_needSpeedMul));
+            if (g_needKindGmod) {
+                a.push_back("--needgmod");
+                a.push_back(num(g_needSpeedX) + ":!" + num(g_needGmodVal));
+            } else {
+                a.push_back("--needspeed");
+                a.push_back(num(g_needSpeedX) + ":!" + num(g_needSpeedMul));
+            }
             if (rungIdx == speedRung) {
                 const long long need = (dt - t0) + kSpeedPast;
                 if (need > (long long)horizonFor((double)r->x)) {
@@ -6774,6 +6961,14 @@ inline bool runLadder(long long dt) {
                 if (!so.empty()) { a.push_back("--spentorb"); a.push_back(so); }
                 const std::string so2 = spentOrb2Arg(t0);
                 if (!so2.empty()) { a.push_back("--spentorb2"); a.push_back(so2); }
+            }
+            if (g_cfg.dpEvPre) {
+                const std::string ep = evPreArg(t0);
+                if (!ep.empty()) { a.push_back("--evpre"); a.push_back(ep); }
+            }
+            if (g_cfg.dpEvRaised) {
+                const std::string er = evRaisedArg(t0);
+                if (!er.empty()) { a.push_back("--evraised"); a.push_back(er); }
             }
             // ...and GD's x up to t0, as the resim does.
             {
@@ -7400,6 +7595,8 @@ inline void modelReanchor() {
             sa = withArg(sa, "--start-state", stateF);
             // The track g_mrArgs carries is the base call's: it ends at the base anchor, and this call starts later. The replay that dumped the state has the model's x for every tick in between.
             if (std::filesystem::exists(replayOut + ".trace.csv", ec)) sa = withArg(sa, "--xtrackwalk", replayOut + ".trace.csv");
+            // cfg dpmrhorizon: the search goes this far past the death it is to get past (the horizon counts from the call's own start)
+            if (g_cfg.dpMrHorizon > 0) sa = withArg(sa, "--horizon", std::to_string((tm2 - ts) + (long long)g_cfg.dpMrHorizon));
             std::filesystem::remove(g_tailPath, ec);
             logSolverArgs(sa);
             const int src = timedSolve(g_csv, sa, "mranchor");
@@ -7558,6 +7755,20 @@ inline void spawn(int kind, long long arg, const char* phase) {
         bool ok = false;
         try {
             if (kind == JobFirstSolve) {
+                // A job started from inside a layer's first reset hook is ahead of that reset, and levelflags.txt is written when the reset returns
+                // (solver.hpp writeLevelFlags): wait for it, so the first call reads this layer's values. The main thread is not waiting on this one.
+                if (!solver::g_levelFlagsWritten) {
+                    constexpr auto kLimit = std::chrono::seconds(10);
+                    const auto from = std::chrono::steady_clock::now();
+                    while (!solver::g_levelFlagsWritten && gen == g_generation.load()
+                           && std::chrono::steady_clock::now() - from < kLimit)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
+                    writeResult(solver::g_levelFlagsWritten
+                                    ? "dpsolve: levelflags wait " + std::to_string(ms) + " ms"
+                                    : "dpsolve: levelflags wait gave up after " + std::to_string(ms)
+                                          + " ms - the level flags are unknown to this solve");
+                }
                 // A refuted checkpoint (cfg `dpcheck`) cancels this search; learn from it and
                 // solve again, as a ladder rung does. The argv is rebuilt each time: the first
                 // record creates the fixups file, and baseArgs only passes a file that exists.
@@ -7569,6 +7780,10 @@ inline void spawn(int kind, long long arg, const char* phase) {
                     // From the start of the level (cfg dpcontenthorizon reads where that is).
                     std::vector<std::string> a0 = baseArgs(g_planPath, g_startX);
                     addFirstStart(a0);   // ...or from GD's own tick 1 (prepareFirstStart)
+                    if (g_cfg.dpRotSeedHead && g_cfg.dpRotSeed > 0 && !rotQueueRequested()) {   // cfg dprotseedhead (config.hpp)
+                        a0.insert(a0.end(), {"--rotqueue", "--startrotq", "0,0"});
+                        writeResult("dpsolve: rotseed: site=head queue=given seed=0,0 (cfg dprotseedhead)");
+                    }
                     logSolverArgs(a0);
                     g_rc = timedSolve(g_csv, a0, "first");
                     g_autoRoundWork += workDpCall()
@@ -7810,6 +8025,9 @@ inline void addFirstStart(std::vector<std::string>& a) {
 
 inline void beginFirstAttempt() {
     prepareFirstStart();
+    if (resumestore::g_resumed)
+        writeResult("resumed: this solve goes on from the partial solution a stopped one saved (" + g_cfg.dpSeedPlan
+                    + ") - an explicit resume of the same lineage, not a cold solve");
     if (!g_cfg.dpSeedPlan.empty()) {
         writeResult("dpsolve: seeding the plan from " + g_cfg.dpSeedPlan
                     + " instead of solving for it - the game still verifies it for real");
@@ -7970,6 +8188,16 @@ inline void start(GJBaseGameLayer* l) {
                 for (const auto& e : std::filesystem::directory_iterator(DATA_DIR, ec))
                     if (e.path().filename().string().rfind("dp_camtrack_", 0) == 0) std::filesystem::remove(e.path(), ec);
             } catch (const std::exception&) {}
+        }
+        // areavar.txt is written only under cfg areavar=1, and the shadow takes one over the values it computes: a run without the key removes what an earlier one left.
+        if (!g_cfg.areaVar) {
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(DATA_DIR) / "areavar.txt", ec);
+        }
+        // collblocks.txt is written only for a run whose dp arguments hold --collevent (solver::writeTrigExt, which has run for this layer by now); one left by such a run is removed for a run without it.
+        if (std::find(g_cfg.dpArgs.begin(), g_cfg.dpArgs.end(), std::string("--collevent")) == g_cfg.dpArgs.end()) {
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(DATA_DIR) / "collblocks.txt", ec);
         }
     }
     // The level table. In the reset that built the POIs it was already made, for objrects.txt, from the same
@@ -8206,6 +8434,8 @@ inline void start(GJBaseGameLayer* l) {
     g_secEpisodeWork = 0.0;
     g_secEpisodeReach = -1;
     g_secEpisodeRungs = 0;
+    g_secEpisodeMisses = 0;
+    g_secSkipped = 0;
     g_autoRungWork = 0.0;
     g_autoRungN = 0;
     g_autoHead = -1;
@@ -8237,6 +8467,8 @@ inline void start(GJBaseGameLayer* l) {
     g_needSizeRung = false;
     g_nsWall = -1;           // cfg dpneedspeed
     g_nsChanges.clear();
+    g_nsKind.clear();
+    g_needKindGmod = false;
     g_nsNext = 0;
     g_needSpeedMul = 0.0;
     g_needSpeedX = -1.0;
@@ -8311,6 +8543,12 @@ inline void start(GJBaseGameLayer* l) {
                                        : cfgDiffLine(g_cfgDefaults, eff)));
         writeResult("dpdefaults: " + dpbridge::defaultsProfile());
     }
+    {   // The game's own tick rate (tickrate_read.hpp), read before the first call of this level builds its arguments; 240 says nothing else. The manifest reads the line.
+        const std::string note = tickrate::refresh();
+        if (secsolve::g_dt == 1.0 / tickrate::kDefaultTicksPerSecond) secsolve::g_dt = 1.0 / tickrate::kTicksPerSecond;   // the section search steps the game one tick at a time
+        writeResult("tickrate: " + std::to_string(tickrate::kTicksPerSecondI) + " steps a second");
+        if (!note.empty()) { writeResult(note); geode::log::warn("{}", note); }
+    }
     // A carried plan is flown as it is, on the attempt this reset is starting: the game is the
     // one to say how far it gets here, and the loop goes on from that death as from any other.
     if (carry) {
@@ -8324,6 +8562,8 @@ inline void start(GJBaseGameLayer* l) {
                     + std::to_string(g_fixupCount) + " fixups kept");
         return;
     }
+    // A start on a layer that has already been reset writes its levelflags.txt here; one made from inside the first reset hook leaves it to the hook.
+    if (solver::g_layerWasReset) solver::writeLevelFlags(l);
     // On a level with moving parts, look before solving: one input-free pass records what the
     // level does by itself, and the first search then plans in a world that moves. Without it
     // the first plan is made against geometry frozen where it started, and on a level whose
@@ -9598,6 +9838,24 @@ inline void onDeath(long long dt, float deathX) {
     // kill fixup and the phantom veto still see it where it happened (physDt / physX).
     const long long physDt = dt;
     const float physX = deathX;
+    // cfg attemptpreludeauto (config.hpp g_attemptPreludeAuto): a level the attempt pin cannot start (its first two deaths on tick 2 or earlier) gets attemptprelude on by itself.
+    if (g_attemptPreludeAuto && g_attemptAutoKeeps && attemptPinActive() && !g_preludeWatchDone) {
+        if (g_preludeAutoOn) {
+            if (physDt <= 2) {   // the kept items did not help: back to the pin as it was
+                g_attemptPrelude = g_attemptPreludeCfg; g_preludeAutoOn = false; g_preludeHave = false; g_preludeKept.clear(); g_preludeWatchDone = true;
+                writeResult("attemptprelude: automatic switch undone: the level still dies on tick " + std::to_string((long long)physDt) + " with the first attempt's kept items put back");
+            } else {
+                g_preludeWatchDone = true;
+            }
+        } else if (physDt <= 2) {
+            if (++g_preludeTinyDeaths >= 2 && g_attemptPrelude == 0) {
+                g_attemptPrelude = 1; g_preludeAutoOn = true; g_preludeHave = false; g_preludeKept.clear();
+                writeResult("attemptprelude: on by itself: the level's first two deaths were on tick " + std::to_string((long long)physDt) + " or earlier under the attempt pin; every attempt now starts as the second of a session whose first attempt was empty (the kept items the first attempt left are put back at every transfer)");
+            }
+        } else {
+            g_preludeWatchDone = true;   // a death after tick 2 before the switch: not a level that dies at once
+        }
+    }
     // cfg routeprereq: the box this death was ranked at, if its coin's prerequisite was not met --
     // filed with the refused clear (fileCoinMissPost), or by scoreByPostCoins just below.
     const int filedNeed = g_routeNeedDeath;
@@ -9934,6 +10192,14 @@ inline void onDeath(long long dt, float deathX) {
         }
         g_roundRepeated = repeatSame;
     }
+    // T220 O3: the count (sameDeaths >= 8) is kept as evidence (cfg repeatonly=1 is the measured worse arm, config.hpp). Below, the one place the count and the deterministic repeat (repeatSame) give different answers to
+    // checkPhantom below. A cold that never prints this line says the count never decided anything there.
+    if (sameDeaths >= 8 && !repeatSame) {
+        char r8[200];
+        snprintf(r8, sizeof(r8), "dpsolve:   [repeat8] the same wall %d times (t=%lld key=%s) and the plan is not a repeat of an earlier one: %s",
+                 sameDeaths, (long long)dt, wallKey.c_str(), g_cfg.repeatOnly ? "cfg repeatonly: not forced" : "the count forces the phantom check, repeatSame would not");
+        writeResult(r8);
+    }
     if (coinMiss) {
         // ...and ask the next plans to be that much further inside the coin. The
         // model believed it collected this one; the game says it was outside, so
@@ -9956,8 +10222,8 @@ inline void onDeath(long long dt, float deathX) {
     }
     else {
         checkPhantom(postScored ? physDt : dt, postScored ? (double)physX : (double)deathX,
-                     wasWedged || sameDeaths >= 8,
-                     sameDeaths >= 8 || repeatSame);
+                     wasWedged || (!g_cfg.repeatOnly && sameDeaths >= 8),
+                     (!g_cfg.repeatOnly && sameDeaths >= 8) || repeatSame);
         checkVoidRun(dt, (double)deathX);   // cfg voidband
     }
     // A wedge IS the signature the missed-portal hint waits for -- a run alive past a mode
@@ -10106,7 +10372,9 @@ inline void onDeath(long long dt, float deathX) {
     // wall creeping, a few ticks at a time -- Grief a custom level died at t=34211, 34211, 34211, 34213, 34213, 34213, 34215, 34215, 34221 on one object, and every step of it was credited as progress: the backoff went back to 6, the grace of
     // a followed branch came back, the cap classes were handed back, so the ladder never reached the 600-tick rung that got past (iteration 14 of 15). A creep still moves the deepest plan and its rows (they are real, verified, deeper), but it is
     // the wall again: nothing that was turned on for it is given back, and the backoff grows as it does for a death that gained nothing.
-    const bool creep = g_bestDeath >= 0 && wallSame(wallKey, g_bestKey, dt, g_bestDeath);
+    // cfg repeatgrow: a deterministic repeat the loop would credit as deeper (the closed void run moved the depth to beat back) is the same wall again, whatever the key says.
+    const bool repeatCreep = g_cfg.repeatGrow && deeper && repeatSame && g_bestDeath >= 0;
+    const bool creep = (g_bestDeath >= 0 && wallSame(wallKey, g_bestKey, dt, g_bestDeath)) || repeatCreep;
     if (deeper && creep) {
         const int before = g_curBackoff;
         g_curBackoff = std::min(g_curBackoff * 4, 3600);
@@ -10114,6 +10382,7 @@ inline void onDeath(long long dt, float deathX) {
         snprintf(cb, sizeof(cb), "dpsolve:   [wallkey] t=%lld is deeper than the best (t=%lld) but has the wall's own key (%s): the same wall creeping, not progress - backoff %d -> %d, nothing given back",
                  (long long)dt, (long long)g_bestDeath, wallKey.c_str(), before, g_curBackoff);
         writeResult(cb);
+        if (repeatCreep) writeResult("dpsolve:   [repeatgrow] the same plan died on the same tick as the round before (a deterministic repeat): counted as the same wall (cfg repeatgrow)");
     }
     if (deeper) {
         // The run got deeper. Whatever was turned on to get it moving has done its job, so the
@@ -10170,6 +10439,9 @@ inline void onDeath(long long dt, float deathX) {
         }
         g_routeNeedUid = deathNeed;
         g_best = g_plan;
+        // A menu Solve keeps its deepest plan on disk, so a stop (the level left, the game closed) does not lose it.
+        if (resumestore::g_active && !resumestore::save(g_cfg.levelId, resumestore::g_key, g_best, dt))
+            log::warn("resume: could not save the partial solution of lv{}", g_cfg.levelId);
         if (!creep) g_spentAnchors.clear();     // a different wall; nothing is known about its anchors
         // ...and the run has crossed ground it had not crossed before, so there may be a mode
         // portal in it that it did not take. The hint is once per wall, not once per run.
@@ -10463,11 +10735,15 @@ inline void onDeath(long long dt, float deathX) {
             spawn(JobRestorePlan, 0, "flying the plan a ceiling flight replaced");
             return;
         }
-        writeResult("dpsolve:   [skydeath] the ceiling flight was the run's first death: the deepest slot is emptied");
-        g_best.clear();
-        g_bestDeath = -1;
-        g_bestKey.clear();
-        g_bestDeathX = 0.f;
+        if (g_cfg.skyDeathKeep) {
+            writeResult("dpsolve:   [skydeath] the ceiling flight was the run's first death and no plan is behind it: the deepest slot keeps it, for the section solve (cfg skydeathkeep)");
+        } else {
+            writeResult("dpsolve:   [skydeath] the ceiling flight was the run's first death: the deepest slot is emptied");
+            g_best.clear();
+            g_bestDeath = -1;
+            g_bestKey.clear();
+            g_bestDeathX = 0.f;
+        }
     }
     // cfg dpneedspeed: the plan a speed switch replaced (RetiredBest). A switched plan that gets past it has made
     // it redundant; one that stands short of it, round after round, was the model's mistake, and the plan GD proved

@@ -1,8 +1,11 @@
 #pragma once
+#include <cstdlib>
+#include <atomic>
 #include "dp/modifiers.hpp"
 #include <cstdarg>
 #include <cstdio>
 #include <map>
+#include <vector>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -370,6 +373,46 @@ inline bool g_touchOwnOff = true;
 // 37,200 spawns a Toggle that switches off the group holding the rig's 60-degree Rotate and the Toggle that
 // brings its spikes in, and GD's cube passes where the model's met the spikes.
 inline bool g_tapDisarm = true;
+// --touchvisited (off): loadTouchTriggers' spawn-chain walk skips an item whose whole state (group, offset, duration, lock, remap, ...) it has already walked, so a group that holds
+// the trigger that targets it ends the walk instead of running it to the 4096-step bound (guardHit: lv22 uid 1192 / group 36 cycles between two states). Off = the bound as it was.
+inline bool g_touchVisited = false;
+// --stepmemo (off; --nostepmemo is the default): the trigger shadow keeps a memo of this layer's stepped timelines (trigshadow_live.hpp stepNow: a group whose parent timeline, owed touch calls and inputs are an
+// earlier group's takes that group's stepped timeline). Off by default since 2026-11-26 (T221): over the 22 official levels (209.8M groups) and a custom level (559.3M) the memo never gave a timeline back, and
+// storing and clearing it cost ~10% of the dp wall on the heavy custom calls (4 standalone calls: 8.5 - 11.7%). On the one level where it is taken (Grief version 3: 979,892 of 11.2M stores) the cold's [fp]
+// lines and time are the same with it and without it.
+// DP_GROUPCENSUS (env, print only): for every layer of a search, how many more groups each part of the group key makes (the layer's groups less the groups without that part).
+inline const bool g_groupCensus = std::getenv("DP_GROUPCENSUS") != nullptr;
+inline bool g_noStepMemo = true;
+// --preshare (on by default since 2026-11-27, T221; --no-preshare is the other arm): the objects as they stood before a step (TrigLive::supPre, read by the supply and hashed into dupbatch's key) are ONE object per step, handed by pointer to the group's view, the step
+// memo and the groups that share the step, and hashed once. Off: each of them holds its own copy of the page table. The values read are the same.
+// Only in a layer of two or more groups (TrigLive::shareSteps, dupbatch's layers): there are readers and a step memo to share the object between; a layer of one group keeps the cheaper assignNear
+// into the live copy (a full page table copied per step cost 34 s on a level whose layers are mostly one group, T221).
+inline bool g_preShare = true;
+// --worldmerge (on by default since 2026-11-27, T221; --no-worldmerge is the other arm): in a layer the groups' stepped timelines are hashed anyway (dupbatch's key); the ones whose content and track (and last step tick) are equal are made ONE object for the next
+// layer's parents, so that the step memo gives the groups that then have equal inputs one step (the memo is on for this, and also compares the parents' camera states, which no timeline holds, and compares the game events the step is given instead of the digests of their chains).
+// --worldmergecheck: --worldmerge with every merged pair compared member by member (a hash collision) and every shared step also made from the line's own unmerged timeline and compared.
+inline bool g_worldMerge = true;
+inline bool g_worldMergeCheck = false;
+// --grouppar (on by default since 2026-11-30, T221; --no-grouppar is the other arm): the trigger shadow's step and the timeline hashes of a layer's groups run on the search's threads, planned and committed in the serial order (trigshadow_live.hpp batch*).
+// --groupparcheck (test): every step made in parallel is made again from the same parent serially and compared. --groupparbreak (test): one in two parallel steps is perturbed, which the check must report.
+// --prevown (off): prepareGroup builds the previous place of a group's movers (the pass at t-1) for every group, also one whose key is the one the Dynamics placed last, so that what a group's tick
+// is does not hang on which group was placed before it (model.hpp; the step before preparing groups in parallel). A tick that is not the Dynamics' own or the next one keeps the old carry.
+inline bool g_prevOwn = false;
+// --lockxtick (off): a lock's held x written on a tick is read by that same group build only; another build of the tick reads the value before the tick (dynamics.hpp AutoTrig::lockRead)
+inline bool g_lockXTick = false;
+// --replaykeep (on by default since 2026-12-01, T221; --no-replaykeep is the other arm): the parentless timeline replayed for a ladder's first search is kept for the later searches of the same ladder, which run the same inputs (trigshadow_live.hpp freshTimeline).
+// --replaykeepcheck: replay anyway at such a reuse and compare with the kept one. g_ladderSerial names the ladder in progress (0: none); it is no setting and no reset clears it.
+inline bool g_replayKeep = true, g_replayKeepCheck = false;
+inline long long g_ladderSerial = 0, g_ladderSerials = 0;
+// --supview (off): each group's turn in the search installs a view of its own timeline for its reads (trigshadow_live.hpp ViewScope): the same values by another road
+inline bool g_supView = false;
+inline bool g_groupPar = true;
+inline bool g_groupParCheck = false;
+inline bool g_groupParBreak = false;
+// DP_WMNOCAM (env, a test only: --worldmergecheck's positive control): the memo does not compare the parents' camera states.
+inline const bool g_wmNoCam = std::getenv("DP_WMNOCAM") != nullptr;
+// DP_WMNOEVG (env, a test only: a second positive control): the memo does not compare the game events the two steps are given.
+inline const bool g_wmNoEvg = std::getenv("DP_WMNOEVG") != nullptr;
 inline int g_nanSlopeDropped = 0;   // how many the loader left out (printed after the load)
 // --nocolone (on by default since 2026-10-07; --no-nocolone is the off arm): a MOVING solid (it has a
 // recorded timeline) whose [obj+0x515] byte is set
@@ -410,6 +453,64 @@ inline bool g_capHoldPair = false;
 // (--shadowsupply=check, which ran it at the old tick's position and counted the differences from the old tick's result, went when there was no old tick to compare with.)
 inline uint32_t g_shadowStepModes = 0;          // bit m: the model's mode m (0 cube, 1 ship, 2 ball, 3 ufo, 4 wave, 5 robot, 6 spider, 7 swing) is stepped by the shadow
 inline bool g_shadowSupply = true;
+// --shadowareay auto | <uid> (default off, -1; T219): a mover an Area centred on the player moves by the distance from the player is placed in the shadow's hazard pass at the state's own displacement. The Area
+// reads the player's world y of the tick before; a live group has none and the timeline's step used 0, so every state of the group stood on the place for y = 0. `auto` (-2) takes every hazard that exactly
+// one Area reaches, when that Area is a constant Area Move centred on the player whose displacement reads y (TrigShadow::areaYSole); a uid (>= 0) takes that one, for a measurement.
+// --supsizepastrec (off): past the end of the moving-geometry recording (g_groupsEndT), a supplied object's size is the loaded rect times the trigger timeline's scale ratio (shadow_step.hpp
+// shadowPlaceMovers), not the recording's held last row.
+inline bool g_supSizePastRec = false;
+inline std::atomic<long long> g_supSizePastRecPlaced{0};   // printed only
+// --dashringrot (off): a dash ring (type 37 / 38) the recording's rows turn takes the row's angle as its dash angle (Obj::rot) even where its recorded rect is not square (dynamics.hpp turnedBox
+// returns before it writes the angle for a non-square ORB). Only within the recording (a row at or before the tick); past its end the loaded angle stays.
+inline bool g_dashRingRot = true;   // --no-dashringrot is the off arm
+// --bigsecframe (off): the section test that decides whether a --bigsection collider (or a Follow Player Y group member) is out of the player's reach (step_shared.hpp followPassPlan, farCell) is made in the
+// game's own frame. In a turned frame (State::frame 1..3: the 2899 / 2900 rotate-gameplay sections) the player's place (K.x, s.y) and the objects' (cx, cy) are the model's turned frame while the filed y of a
+// collider (FollowRef::y0) is the level's own: the two were compared as if they were one frame, every big collider read as far and was parked (a custom level at t=21343, a saw of radius 128 the model flew through).
+inline bool g_bigSecFrame = false;
+// --tapmoveron (on; --no-tapmoveron is the off arm): a hazard mover that sits in a group a Tap (Touch trigger 1595) switches is held ON in the shadow's world while the state's own toggle bits say its groups are on. shadowApplyTapGates only ever switched
+// such a mover OFF, so the recording's off (the recording flight's presses; shadowPlaceMovers writes inactive from it) stood for a flight whose presses leave the group on: a custom level, uid 31533 / 31730 (id 1705, a saw), the model
+// did not kill where GD does (kill-only). Not for a group a Random / Advanced Random's Toggle may have switched (g_tapRandomUids, collected whenever this flag is on), whose state the shadow does not know; not for the onNew lag the placement keeps in inactive (ShadowThread::recOffOnly).
+inline bool g_tapMoverOn = true;
+inline std::unordered_set<int> g_tapRandomUids;
+// --tslgroupsig (on; --no-tslgroupsig is the off arm): the trigger shadow (trigshadow_live.hpp), which a process builds once and keeps while its dump files' size / time hold, is built again when the moving-geometry timeline of the call is another one
+// (g_groupLayersGen moved). The mod keeps one process over a whole solve and rewrites dp_groups.txt between calls: the shadow built at the first call (a recording in which a group had one row) kept the first call's
+// chain for every later call, where a CLI call, a new process, builds it from the call's own recording. Grief t=16531: the loop's fixup pass died at 16547, the same inputs in a fresh process at 16532 (GD's +1).
+inline bool g_tslGroupSig = true;   // (on; --no-tslgroupsig is the off arm)
+// --shadowloadcache (on; --no-shadowloadcache is the off arm): the trigger shadow's loader (loadTrigShadow, its result and g_areaWhy) is run once for the same inputs -- the bytes of every file it reads, its options, g_collEvent, g_spawnBySource -- and a later build in the process starts from a copy of that load (trigshadow_live.hpp ensure()). Off: every build loads.
+inline bool g_shadowLoadCache = true;   // (on; --no-shadowloadcache is the off arm)
+// --tslkeeplayers (on; --no-tslkeeplayers is the off arm): with --tslgroupsig, the shadow is built again for each attempt of a cap ladder, and resetLevel() threw away the layers the ladder's witness walk left (prev / cur / lastT): the next attempt's first group
+// then had no parent timeline, and where the call has no x track (a boot call: nothing to replay from) its world stayed at the load -- every moved or toggled object back where the level string has it, at the anchor.
+// With the flag, the layers (and the announce the attempt had made before its first group) are kept across that rebuild while the ladder (g_ladderSerial) and the moving-geometry generation are the same as when they were made.
+inline bool g_tslKeepLayers = true;   // (on; --no-tslkeeplayers is the off arm)
+inline unsigned long long g_groupLayersGen = 0;   // (cli.hpp groupLayersFor bumps it every time it builds the timeline instead of handing back the one it has)
+// --hazrandomunknown (off): the hazards in a group a Toggle that switches OFF (togon 0) targets, where that Toggle is spawn-triggered by a Random (1912) / Advanced Random (2068) the shadow does not run, are not
+// there for the pass past the end of the moving-geometry recording (g_groupsEndT): what the game's draw decided is not known, and the recording is where it is written. shadow_step.hpp shadowApplyHazRandom; the uids are
+// the loader's (trigshadow_live.hpp, TrigShadow::randomOffUids). Value-less: cli.hpp's first loop.
+inline bool g_hazRandomUnknown = false;
+// --recleadsmove (on; --no-recleadsmove is the off arm): --recleads asks whether the recording moves an object before the player has reached ANY autonomous controller the walk found; a controller that only switches (the Toggle root) counts there, so an object that a
+// Toggle crossed early and something the walk does not run (a Random's Move, spawn-started) then moved is read as formula-driven and its recording's displacement is dropped. With this flag the question is asked against the nearest controller
+// that MOVES it (an offset, a move-to, a lock, an orbit): a recording that moves the object before any of those can have fired is something the walk does not see, and is read as the recording (level_loader.hpp recLeads).
+// a custom level, hazard uid 46487 (Toggle at x 15585, Moves at x 15855, Random 438 -> Move 439 -510 at t=10707): the model had it at home 1599 + the recording's drift, 500 px above GD's.
+inline bool g_recLeadsMove = true;
+// --anchortogglemove (on; --no-anchortogglemove is the off arm): an object whose earliest autonomous controller is a Toggle root (a switch, no motion) and which a later controller moves is anchored on the mover, and the recording's on/off flip is not its first motion (level_loader.hpp). Pairing the move with the switch's row dates it early by the gap between the two crossings.
+inline bool g_anchorToggleMove = true;
+inline int g_anchorTogN = 0;   // printed only
+inline bool g_anchorTogCount = false;   // --anchortogglecount: print the candidate count with the flag off (observation only; --anchortogglemove prints it too)
+inline std::unordered_set<int> g_hazRandomUids;
+inline std::atomic<long long> g_hazRandomSkipped{0};   // printed only
+inline int g_shadowAreaYUid = -1;
+inline bool shadowAreaYWants(int uid, int type) { return g_shadowAreaYUid == -2 ? type == 2 : (g_shadowAreaYUid >= 0 && uid == g_shadowAreaYUid); }
+struct AreaYStats {
+    std::atomic<long long> calls{0};        // shadow steps of states that asked (frame 0, at least one stamped mover in the group's lists)
+    std::atomic<long long> placed{0};       // movers placed again at the state's displacement
+    std::atomic<long long> moved{0};        // ... at a place other than the group's
+    std::atomic<long long> ctlSameY{0};     // control: the group's place is the one the state's y gives (a walk: the timeline had the state's y)
+    std::atomic<long long> ctlSame0{0};     // control: ... the one y = 0 gives (a live group)
+    std::atomic<long long> ctlNeither{0};   // control: ... neither: the pieces or the formula are not the timeline's
+    std::atomic<long long> ns{0};           // time of the placement
+    void reset() { calls = 0; placed = 0; moved = 0; ctlSameY = 0; ctlSame0 = 0; ctlNeither = 0; ns = 0; }
+};
+inline AreaYStats g_areaYStats;
 // --shadowspiderjump (default off), P9 STALE fields / restructure draft 7.26: State::spiderJumpT (the search key inside the grace window) from the shadow body's own spider stamp (+0x828) and the PHASE the stamp was written in. The old tick counts from 0 at the fire and
 // adds one at the end of that tick; the body's age (clock - stamp) is one more when the stamp was written by the collision pass (an orb or a pad touched in the pass: the head of the next step then ages it) and equal when a button wrote it (the pushButton ring scan). The phase is
 // not in the stamp's value, so the shadow's own firing path writes one bit (ShadowLite::flags2 kSlSpiderPass) on the tick the stamp changes: the pass sets it, a head clears it, and it persists with the stamp. The old tick is not read.
@@ -488,6 +589,9 @@ inline bool g_holdRecBox = true;
 inline bool g_hsMergeAudit = false;
 inline std::atomic<long long> g_hsMergeDropped{0}, g_hsMergeDroppedDistinct{0}, g_hsMergeReplaced{0}, g_hsMergeReplacedDistinct{0}, g_hsMergeStored{0};
 inline int g_hsP22 = 1;
+// the layer's byte GJBaseGameLayer::spawnGroup tests (--levelflags' spawnGroupBySource, or its enable22Changes on a file without that line): 0 / 1, -1 = no file
+// named or neither line in it, which the trigger shadow takes as 0. Only the file the call names is read: one lying beside the level dumps may be another layer's.
+inline int g_spawnBySource = -1;
 // --tracecontact (default off, a diagnostic): the replay trace gains the columns snapuid, slopeuid, gunid -- the unique IDs of the solid stood on
 // (State::snapObj), the ramp ridden (State::slopeUidNow) and the stick re-land's solid (State::groundUid) -- beside the clamp columns it already has,
 // which the contact comparison against the game's own record (mod cfg ctrace=1, tools/contact_cmp.py) reads. Not an input to anything.
@@ -546,6 +650,81 @@ inline double g_seedGmod2X = 0.0;
 inline bool g_seedSlope2 = false;
 // --shadowdashage (off; with --shadowstep, --shadowseeddash, --spinseed-style hist payload version 9): an anchor inside a dash starts with the age GD's dash action has, not 0. The payload's `dashAge` is the number of ticks since the dash's first row (0 = the anchor's own tick is that row, -1 = not said); the frames the action has run since, one head each after the first (which counts nothing), are summed at the anchor's warp (--shadowdashsched) into the shadow's dashElapsed / dashRot. a custom level t=20600: the dash began at t=20582 and GD hands 96 at the stop, the unseeded shadow 16.
 inline bool g_shadowDashAge = false;
+// --noplaceformula (on; --no-noplaceformula off; E9): for an object the trigger shadow places (formulaGoneFor, dynamics.hpp: a supply slot and no camera reader), the model places nothing from the old trigger formulas -- an object on the touch formula
+// (Dynamics::formula, 1 and --boxparts' 2) takes the recording's row at t (the --formularec read), and an autonomously controlled object outside the recording-driven branch (the closed form, and one with no recorded fire) keeps what seek() read from
+// the recording at t. Every other object keeps the formulas, and so does a whole level with a 2900 that turns the gameplay frame (cli.hpp) when --no-noplaceturned. The old chain's on / off (togEv) are as before.
+inline bool g_noPlaceFormula = true;
+// --noplaceturned (on; --no-noplaceturned off; E9): --noplaceformula also on a level whose gameplay frame can turn (a 2900 with a frame of its own): the supply places the objects in the turned frame too (search_dp.hpp supplyPlaceMovers) and the level keeps the flag (cli.hpp). --no-noplaceturned: as before, the formulas stay on such a level.
+inline bool g_noPlaceTurned = true;
+// --p2gravboth (on by default since 2026-12-03; --no-p2gravboth is the off arm): a gravity trigger (id 2066) that names no player (objrects gpl 0: none of m_targetPlayer1 / m_targetPlayer2 / m_followCPP) writes BOTH bodies' m_gravityMod. [R] EffectGameObject::triggerObject (0x4a5f30, case 0x4a6e1c): with m_followCPP clear, +0x6a5 (player 2 only) clear writes player 1 and +0x6a4 (player 1 only) clear writes player 2, so both clear writes both. The loader queued only gpl&2 triggers for the shadow's second body, so after such a trigger player 2 kept the anchor's factor (a custom level: a dual mini cube 0.92 -> 1 at x=15735; player 2's vy step stayed 0.198 against GD's 0.215, its y apart by up to 2 px, a fixup on every transition).
+inline bool g_p2GravBoth = true;
+// --dualgravtouch (off): a Gravity trigger set off by TOUCH (id 2066, touch=1) is tested against player 1's body also while a dual is running, and its value reaches player 2's factor (+0xb8c) too, when --p2gravboth says the trigger writes both bodies.
+// Measured (a custom level, GD flight, one touch trigger met by player 1 in a dual, player 2 far above): m_gravityMod 1 -> 0.5 on the row of the touch (t=7641); player 2's step of that tick already falls at half the rate (vy -8.345, -8.453, -8.561: 0.108 a tick),
+// player 1's from the next tick (-6.534, -6.749, -6.857). Without it a dual never runs the touch boxes (shadow_step.hpp t_gravLoopRan) and both bodies kept falling at the full rate. The model gives player 2 the value from the next tick, as player 1's, one tick after the game does (the second body's step is not reordered here). NOT MEASURED: a touch trigger met by player 2 alone (the box test runs at player 1's body only); the measurement above has player 1 meeting it.
+inline bool g_dualGravTouch = false;
+// --dynposdump T[,T...] (observation only, default none; model.hpp dynPosDump): the ticks of a walk at which the moving objects of the group's windows are printed as the placement leaves them.
+inline std::vector<long long> g_dynPosDumpT;
+// --ringlivesize (ON; --no-ringlivesize is the off arm): the shadow's world places a toggle ring (1594) a trigger moves at the recording's centre for the tick but at its LOAD-TIME size. The recording's rows carry the ring's own rect
+// (scaled by the group's Scale, 36 -> 37.2 on a custom level), and GD's hit test uses that: a held button entering the ring was fired by GD one tick before the load-size box reached the player (0.07 px of overlap), and the
+// ring never fired in the model. With the flag the ring is placed with its recorded half sizes.
+inline bool g_ringLiveSize = true;
+// --shadowringobb (OFF by default): a toggle ring (1594) the recording turns is placed in the shadow's world as a turned box (rotation = the row's, size solved from the recorded bound), not as the bound's rect at the load angle.
+// GD tests a turned object by its rect (the bound, as recorded) AND the two oriented boxes (collisionCheckObjects); the world kept the load angle (a right angle), so the second test never ran and the ring fired as soon as the bound
+// met the player (a custom level, rings turned -7 / 150 degrees by a Rotate: GD fires 5.2 px further in than the bound does, rig: 675 units, 63 -> 10 off).
+inline bool g_shadowRingObb = false;
+// --incuevents (ON; --no-incuevents is the off arm; speed only): a K1 slot whose controllers have not fired is active at the ticks around its recording's rows and across the gaps the seek interpolates, not across the whole stretch from
+// its second row to its last (incAddSlot's u0 / u1). Between two rows far apart an unfired object holds its row's bytes, so a placement there writes what is already written.
+inline bool g_incUEvents = true;
+// --shadowareaxy0 (off): an Area Move with XY mode off runs in the shadow although its XY values are not 0. [R] 22091 GJBaseGameLayer::processAreaMoveGroupAction (base+0x22a4d0): with the Area's XY byte (+0x7c4) clear it reads only the distance and its
+// variance (instance +0x34 / +0x38), the angle or the centre -> object line (+0x788, faded under +0x78c): moveX / moveY and their variances (+0x44 .. +0x50) are read on the other branch only. (A custom level: an Area Move with moveY 60 and XY mode off kept its group on the recording.)
+inline bool g_shadowAreaXy0 = false;
+// --shadowfollowtrig (default on, --no-shadowfollowtrig is the off arm): the shadow runs the Follow trigger (1347), where trigext.txt gives its X / Y Mod (flxmod / flymod). [R] 22091 GJBaseGameLayer::processFollowActions (base+0x230580), called from processMoveActionsStep (base+0x22b5d0) after the rotations and the Moves and before the Areas:
+// once per (target group, centre group) pair in a step (commands of one pair do not add: trigshadow.hpp stepCommands), the leader is the centre group's main object (its registered parent, else its only member; none = nothing); delta = (the leader's place now - its place at the start of the step) * (X Mod, Y Mod), added to every object of the
+// target group (x not onto an object whose +0x2c8 is set). A mod of 0 is 0.
+inline bool g_shadowFollowTrig = true;
+// --shadowrandom (off): the live trigger shadow runs Random (1912) and Advanced Random (2068), as --trigshadowopts randompin: the trigger LCG is drawn in the shadow, the first step's draws on the in-reset seed and the
+// stream from 0 after it. That is the game under the mod's cfg rngearly / rngfix (both on by default); with either off the draws do not match. Not run on a level whose string has a draw the shadow does not make
+// (trigshadow_load.hpp countOtherDraws). Without it a Random's groups count as started by something the shadow does not run, and what they move is not covered.
+inline bool g_shadowRandom = false;
+// --shadowringrefire (default on, --no-shadowringrefire is the off arm): the game events of a ring that fired in a pass are taken from the calls the pass made, not from a change of the head of the body's fired-ring record: a ring that fires again while it is
+// still the head (a multi-activate ring pressed again, nothing else fired between) leaves the record as it was and raised nothing. [R] 22091 PlayerObject::ringJump: every activation that passes the press's used-ring set
+// calls GJBaseGameLayer::gameEventTriggered (OrbActivated, then the ring type's event); gameEventTriggered 0x33ac80 spawns a listener once a step for each (event, key).
+inline bool g_shadowRingRefire = true;
+// --trigsupplyonrec (on by default; --no-trigsupplyonrec is the off arm): with --trigsupply-all, an object a Toggle controls takes the trigger shadow's on / off (trigshadow_live.hpp supplyOnHook) also where the recording holds rows for it. Without it only an
+// object with no recorded motion does (T29), and a recording's on / off is read by its tick: a recording of another flight (the first call's start-up recording runs the level at another pace) switches the object
+// on and off at that flight's ticks while the supply places it for this state. The object list: triggers.hpp loadToggleControlled (what a Toggle Block reaches is left to the recording); the reads: dynamics.hpp togRec.
+inline bool g_supplyOnRec = true;
+// --touchplayerobb (on by default; --no-touchplayerobb is the off arm): a WAVE meets a TURNED touch box (TouchTrig::obb) by the player's OUTER oriented box -- the square 30 x scale (half 15, mini 9) turned by the sprite rotation State::rot -- as
+// GJBaseGameLayer::collisionCheckObjects does (the player's getOrientedBox against the box's, OBB2D::overlaps1Way both ways, after an AABB test), not by the wave's axis-aligned kill half (2.0 mini). A custom level, the mini
+// wave at t=16,373 (rot -59.7, the model's State::rot equals the game's dump to 3 decimals) and a box of 30 x 52 turned 45: the game entered it on t=16,373, the model on t=16,377; the first overlap of the turned half-9
+// square is t=16,373 (any half between 6.4 and 9.7 fits; the axis-aligned 2.0 first meets at t=16,377), and the Toggle the box fires then switches a hazard on at the tick the game does (--trigsupplyonrec takes its on / off
+// from this latch). Only a wave and only a turned box (obb) with no rows of its own (rb): every other mode and box is as before.
+// MEASURED (a rig, 32 turned touch boxes per size, 63 x 63 turned -26, a wave climbing and sinking; the game's first-fire tick per box from trigfire.csv, one GD run per box): the player's box is the SQUARE of half 5 x the player's scale
+// -- 5.0 for an unscaled wave, 3.0 for a mini one (best fit 30 of 32 and 31 of 32 exact ticks; a half of 9 or 15 fits 5 and 9) -- turned by the previous tick's rotation, against the box's own oriented box, with NO rect gate in front of it
+// (a gate of the unturned rect 63 x 63 plus the player's reach drops 23 of the 32 fires the game makes). The first version of this flag used 9 / 15 (the player's outer square, 15 x scale) and a gate of 1.4143 x that: a wave
+// entered a turned box up to 9 px early (Grief's box: the game fires on trigfire tick 16373; half 3..6 gives that tick, half 9 one tick before it, the old axis-aligned 2.0 four after). Rig files: lab tmp/gd04/rig_obb.
+// NOT MEASURED: an un-turned box for a wave (the AABB of the game's player rect), and a cube or other mode against a turned box (they keep the axis-aligned half, the cube's measured to 1 px on un-turned boxes only).
+inline bool g_touchPlayerObb = true;
+// --togquiet (on by default; --no-togquiet is the off arm; no effect on what is placed, only on which objects a group's walks pass by): an object a Toggle controls with recorded rows, that an autonomous trigger
+// anchors and that the recording drives (Dynamics::sqQClass), is a quiet object of the K1 rule (dynamics.hpp sq) whose mark holds through the groups of one tick: --trigsupplyonrec made such objects
+// non-pure (their on / off is the supply's for the group being placed), so every group's walks placed all of them again (3,335 objects, 1.77e9 visits in one search of a custom level).
+inline bool g_togQuiet = true;
+// --tapnarrowgate (off): the objects a Count switches, where the Count reads an item a NARROW Tap feeds (a Pickup in its group), take no on / off from the trigger shadow: a narrow Tap hands the timeline no calls
+// (trigshadow_live.hpp), so the shadow's Count never fires and its "off" overrode the model's own gate (State::tapsX, --worldgates), which counts the presses per state. [M] Grief: a spike a Count turns on
+// at the sixth press stayed off in the model under the supply, and the game died on it.
+inline bool g_tapNarrowGate = false;
+// --touchquiet (off): where the level's touch boxes do not fit the window (kTouchBits), a box in the window that reaches nothing the model or the player reads (triggers.hpp TouchQuiet states the test) takes no
+// bit, and a box past the window's end takes it. Other boxes in the window mean other keys, so a call's output is not the one without the flag.
+inline bool g_touchQuiet = false;
+// --trigsupplycentre (off): a Rotate / Scale / Area of a group about an outside centre does not read the group as a whole for the partial supply (TrigShadow::partialSupplyOk): each member is placed from its own place and the centre object
+// (processRotationActions / processAreaMoveGroupAction read no other member). It still does about its own centre, an uncovered centre object, or an Area with a target-group index (parents move their children).
+inline bool g_supplyCentre = false;
+// --shadowtimecover (off, prototype): a trigger the shadow does not run keeps its objects off the supply only from the moment it fires, where the shadow sees it fire (a crossing trigger in its channel's queue, or a spawn-triggered one whose
+// activators all run): each timeline marks the objects blind at its own firing. A touch trigger, a spawn behind an activator that is not run, and what an Edit Area / Area Stop / remapping Spawn reaches stay unvouched for from the start.
+inline bool g_shadowTimeCover = false;
+// --shadowcamfire (off): the camera model (cammodel=) takes the firing of a spawn-fired camera trigger from the trigger shadow, when the shadow sees every call of it, instead of holding the camera X unknown from
+// the earliest x its chain could start (CamModel::fed, TrigShadow::spawnSeen). Touch-triggered camera triggers keep the old answer.
+inline bool g_shadowCamFire = false;
 inline bool g_seedDashAgeKnown = false;
 inline int g_seedDashAge = -1;
 inline long long g_seedDashAgeT = -1;

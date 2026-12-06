@@ -62,6 +62,10 @@ static_assert(kObjMiddleSectionIndex == 0x27c && kObjOuterSectionIndex == 0x278 
 static_assert(kObjGroupDisabled == 0x28e && kObjPassable == 0x515 && kObjLastPosition == 0x4d0 && kObjLastFrameStamp == 0x4dc);
 static_assert(kPlayerStateHitHead == 0xb84 && kPlayerStateFlipGravity == 0xb88 && kPlayerUpsideDown == 0x9c7 && kPlayerPlatformer == 0xb78);
 static_assert(kPlayerCurrentSlope == 0x680 && kEffSpecialTarget == 0x614);
+// The layer's target-group map (m_targetGroups, the Area triggers' key -> (index, count); solver.hpp writeAreaTargets walks it by its member now, where it read the node list at layer+0x1060 by hand).
+static_assert(offsetof(GJBaseGameLayer, m_targetGroups) == 0x1060);
+// removeObjectFromSection (0x32f9f0, 0x32fbce..0x32fbec) swaps the last entry of the cell into the slot at +0x274 and reads the cell from +0x278 / +0x27c: hooks_gamelayer.cpp reads the three by member.
+static_assert(offsetof(GameObject, m_innerSectionIndex) == 0x274 && offsetof(GameObject, m_outerSectionIndex) == 0x278 && offsetof(GameObject, m_middleSectionIndex) == 0x27c);
 #endif// Sizes. A class the mod allocates through an inline create() is allocated at sizeof(), and the game's constructor then writes every byte the game has.
 #if GEODE_COMP_GD_VERSION >= 22090 && defined(GEODE_IS_WINDOWS)
 // 2.209's GJGameLevel is 0x840 bytes. Bindings that stop short of it make the first level the mod creates itself (the slice's copy) overflow the heap.

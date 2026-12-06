@@ -250,6 +250,7 @@ class $modify(AppDelegate) {
     // mid-solve -- it has to be given back here, or the player's next launch is silent for a
     // reason nothing on screen explains.
     void trySaveGame(bool p0) {
+        gate::memaudit::runPending();   // the session-end / leave audit, if an interactive run put it off a few frames: the app is going away first
         audio::restoreVolumes();
         AppDelegate::trySaveGame(p0);
     }

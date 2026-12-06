@@ -127,7 +127,7 @@ Aggregated from `data/itermap_lv*.txt`. The same size of pillar diagnoses opposi
 
 lv16's x=19,725 is the textbook case. Eleven deaths, ten of them rewound — and not one fixup within
 90 px, so the model was right about the physics there. The back-off ran all the way up
-(6 → 96 → 240 → 384 → 1536) and the ladder ended up anchoring 2,098 px upstream. That is the
+(that run's back-off went 6, 96, 240, 384, 1,536 ticks: the loop's own steps are the 6 → 24 → 96 → 384 → 1536 of the Tail paragraph, and 240 is a rung of the anchor ladder) and the ladder ended up anchoring 2,098 px upstream. That is the
 signature of *the model is right and there is no route*, and the place to fix it is not that
 pillar. lv21's x=14,625 is a pillar of the same size with 26 fixups sitting on it: there, the wall
 is the fidelity hole, and the place to fix it is exactly where the pillar stands.

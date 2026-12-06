@@ -211,6 +211,24 @@ static void testModelTrace() {
     in.ghosts = &ring; in.focus = g.get(); in.t = 101;
     Camera cam3;
     CHECK(buildFrame(S, in, cam3).find("planned path") == 0);        // and a whole frame with a ring still builds
+
+    // a tick the path has no frame for (a gap between GD's last row and the plan's first): the panel holds the nearest rows, joined by a line, and says so --
+    // it used to fall back to the path's FIRST frame, put the camera at x 0 and draw a bare screen (lv22 at t 10989)
+    Track hole;
+    hole.f.resize(200);
+    for (size_t i = 0; i < hole.f.size(); ++i) if (i < 120 || i >= 140) { hole.f[i].x = 1000.f + (float)i; hole.f[i].y = 50.f; hole.f[i].valid = true; }
+    hole.finish();
+    Frame nf; bool gp = false;
+    CHECK(hole.nearest(130, nf, gp) && gp);
+    NEAR(nf.x, 1130.0, 1.0);                                          // halfway between 1119 and 1140
+    CHECK(hole.nearest(50, nf, gp) && !gp);
+    Track empty;
+    CHECK(!empty.nearest(5, nf, gp));
+    in.track = &hole; in.a = hole.first; in.z = hole.last; in.t = 130;
+    Camera cam4;
+    const std::string held = buildFrame(S, in, cam4);
+    CHECK(held.find("no row at this tick") != std::string::npos);
+    CHECK(held.find("x 0 ") == std::string::npos);
 }
 static void testRotation() {
     float q[8];

@@ -97,6 +97,7 @@ inline void resetSessionState() {
     // and a `held` column read that way looks exactly like a measurement. A
     // launch per level cannot reach it, so no per-level regression will.
     g_btnDown = false;
+    g_btnDown2 = false;
     g_practiceOn = false; g_restoreDone = false; g_restorePending = false;
     g_restoreLoopDone = false;
     solver::g_log.clear();

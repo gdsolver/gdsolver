@@ -1,4 +1,5 @@
 #pragma once
+#include "dp/tickrate.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -10,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <type_traits>
 
 namespace dp {
@@ -128,7 +131,7 @@ struct TrigCtl {          // one object a trigger ends up moving
 inline std::unordered_map<int, double> g_spawnableX;
 inline int spawnLagTicks(double seconds) {
     if (seconds <= 0.0) return 0;
-    return std::max(0, (int)std::ceil(seconds * 240.0 - 1e-9) - 1);
+    return std::max(0, (int)std::ceil(seconds * kTicksPerSecond - 1e-9) - 1);
 }
 // Touch boxes a re-anchor caught with their move ALREADY RUNNING (see the
 // `init.trig` block at the --start handling). The "has it moved past half its
@@ -367,6 +370,9 @@ inline bool g_offAfter = true;
 // --trigsupply-all (gd-04, T29): the shadow's on/off of an object for the tick being placed (trigshadow_live.hpp supplyOnHook). Null without the supply. Read where the per-tick `on` is made, for an object the
 // recording knows nothing about (one row: its state at load): its collision-time state is the shadow's disable counter before this tick's step (a Toggle that fires in step c acts on the collisions of step c + 1).
 inline bool (*g_supplyOnHook)(int uid, int& on) = nullptr;
+// --noplaceformula: true for an object the trigger shadow places (it has a supply slot and no camera reader acts on it). Only those leave the formulas: every other object keeps them, as without the flag.
+inline bool (*g_supplyCoversHook)(int uid) = nullptr;
+inline bool formulaGoneFor(int uid) { return g_noPlaceFormula && g_supplyCoversHook && uid >= 0 && g_supplyCoversHook(uid); }
 // K1 (Dynamics::sqHead): the answers g_supplyOnHook would give for the movers `uids` (0 off, 1 on, 2 no answer) are kept in `v`, one per uid, from call to call; the hook below brings `v` to the group
 // being placed and lists (in `changed`, as places in `uids`) the movers whose answer is not the one `v` held. `st` is the reader's own state (search_dp.hpp supplyOnSync); a copy of a mirror starts clean.
 struct SupOnMirror {
@@ -390,6 +396,19 @@ inline SupObsStat g_supObsStat;
 inline uint8_t recOnAt(const std::vector<DynSample>& sm, size_t k, int tt) {
     if (g_offAfter && sm[k].on == 0 && sm[k].t == tt && k > 0 && sm[k - 1].on) return 1;
     return sm[k].on;
+}
+// The on/off the recording has in force at tick 	, unshifted (the row in force at t).
+inline uint8_t recOnAtTick(const std::vector<DynSample>& sm, int t) {
+    size_t lo = 0, hi = sm.size();
+    while (lo + 1 < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (sm[mid].t <= t) lo = mid; else hi = mid;
+    }
+    return recOnAt(sm, lo, t);
+}
+// --recendtail: the tick from which an object's switches are the tail's. The recording's end on the clock its on/off is read on: the model's (end + shift) for an object whose recording is re-timed by its Move, the recording's own (unshifted) for one anchored on the Move that its Toggle precedes (--anchortogglemove), whose on/off is read unshifted.
+inline int tailOnAfter(int recEnd, bool onUnshifted, int shiftUsed) {
+    return recEnd + (onUnshifted ? 0 : shiftUsed);
 }
 inline int recLagUpN(int bestN, int lag, double full, double moved, double dur, int ease,
                      double erate) {
@@ -468,6 +487,13 @@ struct AutoTrig {
     // Where the player was on the last tick this trigger's lock was still open.
     // Trails px while the window runs so the object can hold that x afterwards.
     double lockLastX = 0;
+    // --lockxtick (off, constants.hpp): a group's build does not read a lock x another build of its layer wrote -- the groups are the search's own split of a tick, and which was built first
+    // is not the game's. The layer is the build's tick (t_lockLayer), not the pass's: the previous-place pass places tick t - 1 inside the build of t. lockPrevX is the value before the layer's
+    // first write, lockBy the build that wrote last in layer lockTick (-1: no build's write stands, lockLastX is read).
+    double lockPrevX = 0;
+    long long lockTick = -1, lockBy = 0;
+    void lockWrite(double px);
+    double lockRead() const;
     // --lockmod (triggers.hpp): the lock's Move m_moveModX, the multiplier on the player's step (1 unless the level sets one)
     double lockModX = 1.0;
     // Ticks between the crossing and the move actually starting.
@@ -566,6 +592,13 @@ struct AutoSpreadOpen { size_t i; long long leadT; size_t behind, of; };
 inline std::vector<AutoSpreadOpen> g_autoSpreadOpen;
 // Per g_autoTrig entry: how many ticks after its fire its movers can still be moving.
 inline std::vector<double> g_autoRun;
+inline thread_local long long t_lockBuild = 0, t_lockLayer = -1;   // this thread's group build and its tick (model.hpp prepareGroup)
+inline std::atomic<long long> g_lockBuildNo{0};
+inline void AutoTrig::lockWrite(double px) {
+    if (g_lockXTick) { if (lockTick != t_lockLayer) { lockPrevX = lockLastX; lockTick = t_lockLayer; } lockBy = t_lockBuild; }
+    lockLastX = px;
+}
+inline double AutoTrig::lockRead() const { return (g_lockXTick && lockTick == t_lockLayer && lockBy != t_lockBuild) ? lockPrevX : lockLastX; }
 struct AutoOwnGuard {
     std::vector<std::pair<size_t, int>> saved;
     AutoOwnGuard() = default;
@@ -998,6 +1031,8 @@ inline std::vector<std::pair<int, double>> g_xTrack;
 // --xtrack's `btn` / `mode` columns (the mod's, repair.hpp xtrackArg; one per row, -1 = the column is not in the file): the button the game held on the row (the press latch [player+0x985], the plan's input as the game took it) and the row's mode
 // index. The anchor's Tap history (cli.hpp, "the Taps' presses before the anchor") is read from them.
 inline std::vector<int8_t> g_xTrackBtn, g_xTrackMode;
+inline std::vector<int8_t> g_xTrackBtn2;   // the second player's button on the row (the `btn2` column, two-player levels; -1: none): --tapbyplayer
+inline std::vector<std::pair<float, uint8_t>> g_xTrackRot;   // --xtrack's prot / pmini columns beside the rows: the player's rotation and mini bit (--collevent's history looks)
 // --xtrackwalk <trace.csv> (cli.hpp): the rows of a model walk's own trace (tick, x, y, frame) that carry --xtrack on from its last row to the anchor, for a call anchored past the end of its track.
 inline std::string g_xTrackWalkPath;
 // The camera track (--camtrack <file>, or camL / camW columns on --xtrack): rows "tick,x,camL,camW" of ONE attempt -- the player's x, the left edge of the view in object
@@ -1294,6 +1329,7 @@ inline int xRefCross(double cx) {
     return v[n - 1].first + (int)std::ceil((cx - v[n - 1].second) / step - 1e-9);
 }
 inline int g_recLeadsN = 0;   // objects it re-routed in the last load (printed only)
+inline int g_recLeadsPast = 0;   // ...of which dated past the end of the x track (--recleadsmove; printed only)
 inline int g_touchRecLeadsN = 0;   // objects it re-routed in the last load (printed only)
 inline int g_recAnchorXN = 0;   // objects it re-paired in the last load (printed only)
 // Autonomous lag: an object moved by a touch box AND an autonomous
@@ -1333,12 +1369,56 @@ inline std::unordered_set<int> g_touchEntered;
 // ceiling's slow descent -- so its target-mode slam had long finished at a t0=2,651
 // anchor where GD's ceiling is still coming down 3 px a tick.
 inline std::unordered_map<int, int> g_touchEnteredT;
+// --evpre uid:tick,... ("-" = none; default empty): every firing of a ring or pad by player 1 in the anchor's attempt before the anchor, in fire order (a ring that fired again is listed again). The replay of a timeline with
+// no parent raises their game events at step tick + 1, the step the search's own pass files a firing under (trigshadow_live.hpp replayInto); without it no game event raised before the anchor reaches the shadow.
+// Player 2's firings are not carried.
+inline std::vector<std::pair<int, long long>> g_evPre;
+// --evraised event:tick,... ("-" = none; default not given): every game event an Event trigger listens for that the game raised in the anchor's attempt before the anchor, whatever raised it (a mode
+// portal's, a landing's, a gravity flip's as well as a ring's or a pad's). Given, the replay raises these and not the events it derives from --evpre's firings.
+inline std::vector<std::pair<int, long long>> g_evRaised;
+inline bool g_evRaisedGiven = false;
+inline long long g_evPreAnchor = std::numeric_limits<long long>::max();   // the call's anchor tick: a listed firing at or past it is the search's own to raise and is not replayed
 // --rectouch uid:tick,... (read under --slambox, constants.hpp): the touch triggers GD itself fired in the
 // attempt the call's recording (--groups) comes from -- the mod's touchfire map, written by
 // playerTouchedTrigger and banked with that attempt -- each dated by the attempt's whole recorded rows
 // with markTouched's own test, the date --touchentered gives up to t0 (-1 = the rows never enter it), so
 // that the date and the state's entry tick come from one test. Filled per call by bit into g_recTouchBit.
 inline bool g_recTouchGiven = false;
+// --touchretimecause: --touchretime shifts a recording's clock by the state's entry into a box. For an
+// object the box chains move nowhere, whose recording moved it before the recorded attempt entered that
+// box (or without ever entering it), the box did not start the motion: the clock is not shifted
+// (Dynamics::recOwnMove). A custom level's spike driven by an Area Move that starts on tick 3 also sits
+// on the chains of nine boxes, one of them at tick 1; entering a later one replayed its recording from
+// the start and left it 120 px above the place the game kills the player at. On by default;
+// --no-touchretimecause is the off arm.
+inline bool g_touchRetimeCause = true;
+// --touchretimemixed (off): an object an autonomous controller reaches (autoReach) and a box's chain also moves has ONE clock, and --touchretime leaves it on the recording's (the autonomous first change is what
+// the recording starts with). The part the box starts follows the box: from the state's entry on, its rows are read on a clock moved by (the state's entry - the recording's own, --rectouchentered).
+// A custom level's pad (a yellow pad that a touch chain flies away, also moved by x-crossing Moves earlier) started one tick late in a replay of a plan that enters the box a tick before the recording's attempt did.
+inline bool g_touchRetimeMixed = false;
+// what --touchretimemixed read (printed per call by the flag only): evaluations of an object it can act on, and per uid the reads moved by a non-zero gap (count, first tick, the gap)
+inline std::atomic<long long> g_mixedEvals{0};
+struct MixedStat { long long shifted = 0; int firstT = 0, gap = 0; };
+inline std::mutex g_mixedMu;
+inline std::map<int, MixedStat> g_mixedStat;
+inline bool g_mixedPrinted = false;
+inline std::string mixedSummary() {   // one line; the mod relays it into result.txt (dp's printf does not reach it): evaluations, reads on a moved clock, per object uid:reads@first tick/gap (40 at most)
+    std::lock_guard<std::mutex> lk(g_mixedMu);
+    long long shifted = 0;
+    for (const auto& kv : g_mixedStat) shifted += kv.second.shifted;
+    std::string s = std::to_string((long long)g_mixedEvals.load()) + " placements of an object it can act on, " + std::to_string(shifted) + " read on a moved clock, " + std::to_string(g_mixedStat.size()) + " object(s)";
+    int shown = 0;
+    for (const auto& kv : g_mixedStat) {
+        if (shown++ >= 40) break;
+        char b[96];
+        std::snprintf(b, sizeof b, " %d:%lld@%d/%+d", kv.first, kv.second.shifted, kv.second.firstT, kv.second.gap);
+        s += b;
+    }
+    return s;
+}
+// a replay run never reaches the search's end: report once at exit when the flag was on and nothing printed it
+struct MixedAtExit { MixedAtExit() { std::atexit([] { if (g_touchRetimeMixed && !g_mixedPrinted) std::printf("touchretimemixed: %s\n", mixedSummary().c_str()); }); } };
+inline MixedAtExit g_mixedAtExit;
 inline std::atomic<long long> g_statHoldRecBoxHits{0};   // --holdrecbox: (box, tick) pairs the punch hold left out (printed only; reset per invocation)
 inline std::unordered_map<int, int> g_recTouch;
 inline std::array<int, kTouchBits> g_recTouchBit = [] {
@@ -1664,7 +1744,9 @@ struct IncState {
         int force = INT_MIN;           // placed through this tick whatever the spans say
         uint32_t p0 = 0, p1 = 0;       // its Moves: pPartTrig / pPartDur [p0, p1)
         uint32_t w0 = 0, w1 = 0;       // its switches past the recording's end: pSwTrig / pSwAt [w0, w1)
+        uint32_t v0 = 0, v1 = 0;       // --incuevents: the ticks of its rows' neighbourhoods and interpolated gaps: pUA / pUB [v0, v1), ascending and disjoint
     };
+    std::vector<int> pUA, pUB;
     // A slot's on/off switches past the recording's end (Dynamics::tailOnEv), one entry a switch and one for the recording's end itself: the g_autoTrig entry whose fire tick dates it and
     // what is added to that tick (the switch's delay and lag), or -1 and the tick itself.
     std::vector<int> pSwTrig;
@@ -2030,6 +2112,7 @@ struct Dynamics {
     // that recorded it still sees the right shape at the right offset.
     // Shared by the touch and the autonomous machinery.
     std::vector<int> trigRecFire;
+    std::vector<uint8_t> tgMv;   // --anchortogglemove: the object's anchor was moved from a Toggle root to the Move that moves it; its recorded on/off stays on the recording's own clock (the Toggle's), only its position is re-timed by the Move
     // --touchretimebox: per touch bit, the tick the RECORDING entered that box, estimated from
     // the earliest first motion among the objects only it moves (-1 = none; empty = flag off).
     // Filled by the loader.
@@ -2076,6 +2159,9 @@ struct Dynamics {
     // it, and the recording moves it before the recorded attempt entered any of its boxes. Fired from the
     // recording's first change on its own clock, and kept out of --touchretime and its box-entry estimate.
     std::vector<uint8_t> touchLeads;
+    // --touchretimecause: the tick of the recording's first change of position, for a touch-controlled object
+    // the box chains move nowhere and no autonomous controller moves; -1 = any other object (or the flag off).
+    std::vector<int> recOwnMove;
     // Also reached by an autonomous controller (level_loader.hpp). Read only by
     // --touchretime, which leaves such objects on the recording's clock.
     std::vector<uint8_t> autoReach;
@@ -2141,10 +2227,10 @@ struct Dynamics {
             lockEnd = std::min(lockEnd, touchStopTick(mask, fireB, (int)L[2] != 0 ? (int)L[2] : A.uid));
             const double from = std::isnan(L[3]) ? A.fireX : L[3];
             if (t >= lockT0 && t <= lockEnd) {
-                A.lockLastX = px;
+                A.lockWrite(px);
                 cx += (px - from) * lockMod(A);
             } else if (t > lockEnd) {
-                cx += (A.lockLastX - from) * lockMod(A);
+                cx += (A.lockRead() - from) * lockMod(A);
             }
         }
     }
@@ -2258,6 +2344,9 @@ struct Dynamics {
         std::vector<TrBox> trBox;
         std::vector<uint32_t> mK;                 // the eligible objects whose placement asks the supply's on/off (the anchored ones and the touch-inert ones): places in `s`, ascending
         std::vector<int> aUid;                    // the uids of mK, in the same order
+        // --togquiet (sqQClass): the eligible objects a recording drives that an autonomous trigger anchors and a Toggle controls. Per eligible object qc = 1; qK their places in `s`. Not stable across a tick (the
+        // recording moves them): the mark is given by a walk that left the bytes as it found them, and taken off at the next tick, at another autonomous clock (qFire at tick qT) or a flip of the supply's on / off (mK).
+        std::vector<uint8_t> qc; std::vector<uint32_t> qK; int qT = INT_MIN; std::vector<int> qFire;
         std::vector<uint32_t> todoA;              // the ones of them to do in the open call (objects, ascending): the seek and the first applyTriggers walk them as well
         std::vector<uint8_t> woke;                // scratch: per slot, the dates changed under it
         SupOnMirror mir;                          // the supply's on/off of aUid as the walks last left it
@@ -2381,6 +2470,7 @@ struct Dynamics {
             || (i < areaArmed.size() && areaArmed[i]) || (i < areaAdd.size() && areaAdd[i]) || (i < disarmDep.size() && disarmDep[i]) || (i < armDep.size() && armDep[i]))
             return false;   // (isPureButSupply's other clauses, but tailOnBox)
         if (i >= samples.size() || samples[i].size() < 2) return false;
+        if (g_supplyOnHook && togRec(i)) return false;   // --trigsupplyonrec: its on/off is the supply's for the group being placed, which this rule does not watch
         const auto& sm = samples[i];
         for (const DynSample& r : sm) if (r.cx != sm[0].cx || r.cy != sm[0].cy || r.hw != sm[0].hw || r.hh != sm[0].hh || !(r.rot == sm[0].rot)) return false;
         if (i >= trigRecFire.size() || trigRecFire[i] < 0) return false;
@@ -2406,6 +2496,7 @@ struct Dynamics {
     bool sqEligible(size_t i) const {
         if (isPure(i)) return false;
         if (!isPureButSupply(i)) return sqTouchInert(i) || sqTouchRec(i);   // non-pure for the supply's clause alone, or for a touch that moves nothing
+        if (i < samples.size() && samples[i].size() > 1 && togRec(i) && ((i < autoAnchor.size() && autoAnchor[i] >= 0) || (i < autoParts.size() && !autoParts[i].empty()))) return k1SlotClass(i) || sqQClass(i);   // --trigsupplyonrec: a Toggle's anchored object with recorded rows (k1SlotClass; sqQClass: the recording-driven ones, --togquiet)
         if (i >= samples.size() || samples[i].size() > 1) return false;
         if ((i < autoAnchor.size() && autoAnchor[i] >= 0) || (i < autoParts.size() && !autoParts[i].empty())) return k1SlotClass(i);   // (K1: the anchored ones have their own rule, sqHead; k1SlotClass has the same exclusions)
         if (i < obbLatchT.size() && obbLatchT[i] >= 0) return false;
@@ -2470,6 +2561,16 @@ struct Dynamics {
             sq.stable[k] = 0;
             if (!sq.check) { sq.skip[sq.s[k]] = 0; sq.todo.push_back((uint32_t)k); sqIxDel(k); }
         };
+        // --togquiet: the objects a recording drives hold their bytes through the groups of one tick only, and only while the autonomous clocks they read are the ones they were placed under
+        if (!sq.qK.empty()) {
+            bool chg = sq.qT != t || sq.qFire.size() != g_autoTrig.size();
+            for (size_t b = 0; !chg && b < g_autoTrig.size(); ++b) chg = g_autoTrig[b].fireT != sq.qFire[b];
+            if (chg) {
+                for (const uint32_t k : sq.qK) unst((size_t)k);
+                sq.qT = t; sq.qFire.resize(g_autoTrig.size());
+                for (size_t b = 0; b < g_autoTrig.size(); ++b) sq.qFire[b] = g_autoTrig[b].fireT;
+            }
+        }
         // the slots this tick reaches, in one pass over them (incProcList takes the same list, sq.sel, instead of making it again)
         // The pass was every slot for every call (8,491 slots on a search of a level with 25,921 moving objects: 9 of the call's 333 s). What it reads is the tick, each slot's spans and force (incPActive), and the dates
         // against the ones the objects were last placed under (woke) -- nothing of the group: a group's latch, its touch ticks and its events reach a slot only as a date (g_autoTrig[].fireT).
@@ -2494,7 +2595,9 @@ struct Dynamics {
                         if (k >= 0 && sq.anch[(size_t)k]) unst((size_t)k);
                     }
                     if (s.force >= t) edge = std::min(edge, (long long)s.force + 1);
-                    span(s.e0, s.e1); span(s.u0, s.u1); span(s.d0, s.d1);
+                    span(s.e0, s.e1); span(s.d0, s.d1);
+                    if (incPUseEv(s)) { const int uq = incPUFind(s, t); if (uq >= 0) span(inc.pUA[(size_t)uq], inc.pUB[(size_t)uq]); }   // (--incuevents: the nearest interval is the first edge)
+                    else span(s.u0, s.u1);
                     for (uint32_t w = s.w0; w < s.w1; ++w) { const int c = incPSwTick(w); if (c != INT_MIN && c > INT_MIN + 8 && c < INT_MAX - 8) span(c - kPSwLo, c + kPSwHi); }
                 }
                 if (!allWoke && !anyWoke) { sq.selMut = pSlotMut; sq.selBuilds = incBuilds; sq.selLo = t; sq.selHi = edge - 1; }
@@ -2536,10 +2639,11 @@ struct Dynamics {
                 for (size_t i = 0; i < objs.size(); ++i)
                     if (sqEligible(i)) { sq.slot[i] = (int32_t)sq.s.size(); sq.s.push_back((uint32_t)i); }
             const size_t m = sq.s.size();
-            sq.anch.assign(m, 0); sq.res.assign(m, 0); sq.gres.assign(m, 0);
+            sq.anch.assign(m, 0); sq.res.assign(m, 0); sq.gres.assign(m, 0); sq.qc.assign(m, 0);
             for (size_t k = 0; k < m; ++k) {
                 const size_t i = sq.s[k];
                 if (k1SlotClass(i)) { sq.anch[k] = 1; sq.aK.push_back((uint32_t)k); sq.mK.push_back((uint32_t)k); sq.aUid.push_back(objs[i].uid); }
+                else if (sqQClass(i)) { sq.qc[k] = 1; sq.qK.push_back((uint32_t)k); sq.mK.push_back((uint32_t)k); sq.aUid.push_back(objs[i].uid); }
                 else if (trigMask[i] && samples[i].size() > 1) {   // (sqTouchRec: sqEligible let it in)
                     int b = 0; while (b < kTouchBits && !trigMask[i].test(b)) ++b;
                     Quiet::TrBox* B = nullptr; for (Quiet::TrBox& x : sq.trBox) if (x.box == b) { B = &x; break; }
@@ -2598,7 +2702,7 @@ struct Dynamics {
         sq.epochHead = seekEpoch;
         auto snapOne = [&](size_t k) { const size_t i = sq.s[k]; std::memcpy(&sq.snap[k], &objs[i], sizeof(Obj)); sq.snapOn[k] = on[i]; sq.snapPcy[k] = i < prevCy.size() ? prevCy[i] : 0.f; };
         if (sq.check) { for (size_t k = 0; k < m; ++k) snapOne(k); }   // (every object is walked and compared; `stable` is the rule's word, `skip` stays 0)
-        else for (const uint32_t k : sq.todo) snapOne(k);
+        else { const bool willSeek = t != lastT; for (const uint32_t k : sq.todo) { if (willSeek && k < sq.qc.size() && sq.qc[k]) continue; snapOne(k); } }   // (--togquiet: the objects a recording drives are given the mark at the walk that seeks them whatever the bytes did, so no copy is held for them there)
         // the non-pure walks' list for this call
         sq.walkOn = false;
         if (!sq.check && sq.todo.size() != m && inc.valid && inc.gen == g_dynPlaceGen && byBucketN == objs.size()) {
@@ -2632,7 +2736,8 @@ struct Dynamics {
         for (size_t q = 0; q < nDo; ++q) {
             const size_t k = sq.check ? q : (size_t)sq.todo[q];
             const size_t i = sq.s[k];
-            const bool same = sqSame(k, i);
+            const bool qk0 = k < sq.qc.size() && sq.qc[k];
+            const bool same = (qk0 && sought && !sq.check) ? true : sqSame(k, i);
             if (sq.check && sq.cmp && sq.stable[k]) {
                 ++checked;
                 if (!same) {
@@ -2653,14 +2758,14 @@ struct Dynamics {
                 }
             }
             // Only walks WITH a one-tick seek show that the walks leave it: a later group of the tick does not seek (its walks are the step from the held place alone), so it can take the mark away, not give it.
-            const bool st = sought ? (lastStep1 && same) : (sq.stable[k] && same);
+            const bool qk = k < sq.qc.size() && sq.qc[k]; const bool st = sought ? (lastStep1 && (same || qk)) : ((sq.stable[k] || qk) && same);   // (--togquiet: an object a recording drives is given the mark by a later call of the tick that left it as it found it)
             sq.stable[k] = st ? 1 : 0;
             // (an anchored one also where the previous place seekOne keeps is not this place's float: a call that seeks it writes that, and prevCy is held with the bytes)
-            if (st) { const bool rs = objs[i].dcx != 0.0 || objs[i].dcy != 0.0 || !(objs[i].pcy == (float)objs[i].cy) || (sq.anch[k] && i < prevCy.size() && !(prevCy[i] == (float)objs[i].cy));
+            if (st) { const bool rs = objs[i].dcx != 0.0 || objs[i].dcy != 0.0 || !(objs[i].pcy == (float)objs[i].cy) || ((sq.anch[k] || qk0) && i < prevCy.size() && !(prevCy[i] == (float)objs[i].cy));
                       if (rs && !sq.res[k]) sq.resList.push_back((uint32_t)k); sq.res[k] = rs ? 1 : 0; } else sq.res[k] = 0;
             // what a call without groupPrevApply writes for an anchored object at rest that it seeks and places: prevCy = pcy = (float)cy, dcx = cx - (float)cx (seekOne's old place is a float; the
             // row's own x cancels), dcy = cy - prevCy. One that only places it writes dcy alone, which is the same value once prevCy is that float. Held otherwise: not left out of such a call.
-            if (st && sq.anch[k]) {
+            if (st && (sq.anch[k] || qk0)) {   // (--togquiet: a held step another kind of call writes otherwise is the same question for an object a recording drives)
                 const float fy = (float)objs[i].cy;
                 const bool nfix = i < prevCy.size() && prevCy[i] == fy && objs[i].pcy == fy && objs[i].dcx == objs[i].cx - (double)(float)objs[i].cx && objs[i].dcy == objs[i].cy - (double)fy;
                 if (!nfix && !sq.gres[k]) sq.gresList.push_back((uint32_t)k);
@@ -2809,8 +2914,21 @@ struct Dynamics {
     int pureT = -1;                      //   seek epoch, tick,
     std::vector<int> pureFire;           //   and every AutoTrig::fireT
     bool isPure(size_t i) const {
-        // --trigsupply-all (T29): the on/off of an object with no recording is the shadow's for the group being placed (g_supplyOnHook), so it is not the same for two groups of one tick
-        return isPureButSupply(i) && !(g_supplyOnHook && i < samples.size() && samples[i].size() <= 1);
+        // --trigsupply-all (T29): the on/off of an object with no recording is the shadow's for the group being placed (g_supplyOnHook), so it is not the same for two groups of one tick (nor a togRec one's)
+        return isPureButSupply(i) && !(g_supplyOnHook && i < samples.size() && (samples[i].size() <= 1 || togRec(i)));
+    }
+    // --trigsupplyonrec (constants.hpp): per object, 1 = a Toggle controls it. Filled by the CLI once the level is loaded, under the flag only (empty without it).
+    std::vector<uint8_t> togCtl;
+    bool togRec(size_t i) const { return i < togCtl.size() && togCtl[i] && i < samples.size() && samples[i].size() > 1; }   // such an object with recorded rows
+    // ...its on / off from the shadow for the group being placed, where the placement ends before the recording branch (no controller of the model's; the area pass). No answer: it stands as seek() read it.
+    void supplyOnRead(size_t i) {
+        int so = 0;
+        if (objs[i].uid < 0 || !g_supplyOnHook(objs[i].uid, so)) return;
+        const uint8_t v = (uint8_t)((so && !(bucket[i] == NEAR && objs[i].type != 0 && objs[i].hw <= 0.f && objs[i].hh <= 0.f)) ? 1 : 0);   // (--zerosaw)
+        on[i] = v;
+        objs[i].recOn = v;
+        objs[i].onNew = 0; objs[i].onPrev = 1;
+        objs[i].pendOff = 0;
     }
     bool isPureButSupply(size_t i) const {
         return !trigMask[i]
@@ -3079,9 +3197,11 @@ struct Dynamics {
                                                                                   : (long long)samples[i].back().t;
                 const bool lockObj = i < formulaLock.size() && formulaLock[i];
                 const bool lockRead = lockObj && t <= lockReach;
-                if (formulaRecProvOk(t) || lockRead) {
+                // --noplaceformula: no formula places it -- the recording's row at t stands (the read below), whatever the boxes and the attempt say
+                const bool noFormula = formulaGoneFor(objs[i].uid);
+                if (noFormula || formulaRecProvOk(t) || lockRead) {
                     bool agree = true;
-                    for (int b = 0; b < kTouchBits && agree; ++b) {
+                    for (int b = 0; b < kTouchBits && agree && !noFormula; ++b) {
                         if (!(m & touchBit(b))) continue;
                         const int rec = g_touchRecEntry[(size_t)b];
                         const bool st = fireB && (mask & touchBit(b));
@@ -3367,9 +3487,11 @@ struct Dynamics {
                         objs[i].hh = ahh;
                         recEndAxis(i, arot);
                     }
+                    if (g_supplyOnHook && togRec(i)) supplyOnRead(i);   // --trigsupplyonrec
                     continue;
                 }
             }
+            if (!m && aA < 0 && g_supplyOnHook && togRec(i)) { supplyOnRead(i); continue; }   // --trigsupplyonrec: a Toggle's object with recorded rows and no controller of the model's (the place stays seek()'s)
             if (!m && aA < 0 && g_supplyOnHook && !gdev::g_supplyEventUids.empty() && objs[i].uid >= 0 && gdev::g_supplyEventUids.count(objs[i].uid) && i < samples.size() && samples[i].size() == 1) {
                 // an object only an Event trigger's chain (a game event spawns a group whose Toggle switches it) acts on: no touch box and no crossing trigger of its own, so it never came this far and stood on
                 // for the model whatever the shadow's timeline held. The shadow's on / off for the group being placed, as for an object an autonomous trigger controls (below, T29)
@@ -3410,6 +3532,7 @@ struct Dynamics {
             // the re-timing branch was not taken at all, which is the same thing
             // as "reads the recording on its own clock".
             int shiftUsed = 0;
+            int mixedD = 0, mixedFb = -1;   // --touchretimemixed
             if (m) {
                 fired = (mask & m).any();
                 anchor = fireHi; recAnchor = trigRecFire[i];
@@ -3522,12 +3645,39 @@ struct Dynamics {
                         // -- the recorder samples after the whole tick, and the
                         // model's clamp for tick t wants the row labelled t+1
                         // -- not a residual to be removed.
-                        if (fb >= 0 && (long long)fb >= g_touchRetimeFrom)
+                        const bool ownClock =   // --touchretimecause: this box did not start the recorded motion
+                            fbBox >= 0 && i < recOwnMove.size() && recOwnMove[i] >= 0
+                            && (g_recTouchBit[(size_t)fbBox] <= 0 || recOwnMove[i] < g_recTouchBit[(size_t)fbBox]);
+                        if (fb >= 0 && (long long)fb >= g_touchRetimeFrom && !ownClock)
                             anchor = (boxEntry >= 0)
                                 ? fb + (trigRecFire[i] - boxEntry)
                                 : fb + kTouchRetimeLat
                                       + ((i < recLag.size())
                                              ? std::max(0, recLag[i] - 1) : 0);
+                    }
+                    // --touchretimemixed: an object an autonomous controller reaches AND a box's chain moves (autoReach: the
+                    // block above leaves it on the recording's clock, whose first change is the autonomous one). The part the
+                    // box starts is read on a clock moved by the gap between the state's entry and the recording's own
+                    // (--rectouchentered): from the state's entry on, not before it.
+                    if (g_touchRetimeMixed && fireB && g_recTouchEnteredGiven && autoAnchor[i] < 0
+                        && !(i < recAuto.size() && recAuto[i]) && i < autoReach.size() && autoReach[i]
+                        && !lead && !(g_recPhase & m)) {
+                        int fb2 = -1, fbBox2 = -1;
+                        const TouchMask mm2 = m & mask;
+                        if (mm2.any()) for (int b = 0; b < kTouchBits; ++b)
+                            if (mm2.test(b) && (int)fireB[b] > fb2) { fb2 = (int)fireB[b]; fbBox2 = b; }
+                        if (fbBox2 >= 0 && fb2 >= 0 && g_recOwnEntry[(size_t)fbBox2] > 0) {
+                            mixedD = fb2 - g_recOwnEntry[(size_t)fbBox2];
+                            mixedFb = fb2;
+                            g_mixedEvals.fetch_add(1, std::memory_order_relaxed);
+                            if (mixedD != 0) {
+                                std::lock_guard<std::mutex> lk(g_mixedMu);
+                                MixedStat& ms = g_mixedStat[objs[i].uid];
+                                if (ms.shifted++ == 0) { ms.firstT = t; ms.gap = mixedD; }
+                            }
+                            if (g_dynDbg == objs[i].uid && mixedD != 0)
+                                std::printf("mixed uid=%d t=%d box=%d stateEntry=%d recEntry=%d shift=%d\n", objs[i].uid, t, fbBox2, fb2, g_recOwnEntry[(size_t)fbBox2], mixedD);
+                        }
                     }
                 }
             } else {
@@ -3631,6 +3781,7 @@ struct Dynamics {
                     const int shift = (anchor >= 0) ? (anchor - recAnchor) : 0;
                     shiftUsed = shift;
                     int tt = t - shift;
+                    if (mixedD != 0 && t >= mixedFb) tt = t - mixedD;   // --touchretimemixed: the rows from the state's entry on
                     // NOT frozen forever: an eternal freeze let ANY grazed box
                     // hold the whole descent open and the anchored solve
                     // crossed the sealed band with zero punches (a phantom
@@ -3710,7 +3861,7 @@ struct Dynamics {
                         if (sm[mid].t <= tt) lo = mid; else hi = mid;
                     }
                     const DynSample& s = sm[lo];
-                    cx = s.cx; cy = s.cy; hw = s.hw; hh = s.hh; onv = recOnAt(sm, lo, tt);   // --offafter
+                    cx = s.cx; cy = s.cy; hw = s.hw; hh = s.hh; onv = (i < tgMv.size() && tgMv[i]) ? recOnAtTick(sm, t) : recOnAt(sm, lo, tt);   // --offafter (--anchortogglemove: the Toggle's clock, unshifted)
                     rotv = s.rot;
                     // --moverextend (see seek): past the last row of a constant-velocity mover the
                     // retimed tick goes on at that velocity (this placement overwrites seek()'s).
@@ -4002,10 +4153,10 @@ struct Dynamics {
                         lockEnd = std::min(lockEnd, touchStopTick(mask, fireB, i < lockMover.size() ? lockMover[i] : A.uid));
                         cx = s0.cx;
                         if (t >= lockT0 && t <= lockEnd) {
-                            A.lockLastX = px;
+                            A.lockWrite(px);
                             cx += (px - A.fireX) * lockMod(A);
                         } else if (t > lockEnd) {
-                            cx += (A.lockLastX - A.fireX) * lockMod(A);
+                            cx += (A.lockRead() - A.fireX) * lockMod(A);
                         }
                         addExtraLocks(i, t, px, mask, fireB, cx);   // --multilock
                         if (g_dynDbg == objs[i].uid && (t % 40 == 0))
@@ -4051,10 +4202,10 @@ struct Dynamics {
                         // --lockstop: ...and so does one in a touch chain this world fired.
                         lockEnd = std::min(lockEnd, touchStopTick(mask, fireB, i < lockMover.size() ? lockMover[i] : A.uid));
                         if (t >= lockT0 && t <= lockEnd) {
-                            A.lockLastX = px;
+                            A.lockWrite(px);
                             cx += (px - A.fireX) * lockMod(A);
                         } else if (t > lockEnd) {
-                            cx += (A.lockLastX - A.fireX) * lockMod(A);
+                            cx += (A.lockRead() - A.fireX) * lockMod(A);
                         }
                         addExtraLocks(i, t, px, mask, fireB, cx);   // --multilock
                     }
@@ -4066,7 +4217,7 @@ struct Dynamics {
                             const size_t mid = (lo + hi) / 2;
                             if (sm[mid].t <= tt) lo = mid; else hi = mid;
                         }
-                        hw = sm[lo].hw; hh = sm[lo].hh; onv = recOnAt(sm, lo, tt);   // --offafter
+                        hw = sm[lo].hw; hh = sm[lo].hh; onv = (i < tgMv.size() && tgMv[i]) ? recOnAtTick(sm, t) : recOnAt(sm, lo, tt);   // --offafter (--anchortogglemove: the Toggle's clock, unshifted)
                         rotv = sm[lo].rot;
                     }
                     if (recAutoObj) {
@@ -4283,6 +4434,11 @@ struct Dynamics {
                 }
             }
             boxBase(i);   // --obbscale
+            // --noplaceformula: an autonomous object the formulas would place (not the recording-driven branch) keeps seek()'s place and step, unless an armed Area places it.
+            // Only the place: the box's halves stay the ones computed above (the supply places the object and writes no axis box, and past the recording's end seek()'s halves are the last row's:
+            // a rotating portal's box then stood at the width of that row and was met two ticks late).
+            bool formulaOff = formulaGoneFor(objs[i].uid) && !m && autoAnchor[i] >= 0 && !(trigRecFire[i] >= 0 && !autoClosed[i]);
+            if (formulaOff) { double ax = 0.0, ay = 0.0, ahw = hw, ahh = hh, arot = std::nan(""); if (areaPlace(i, ax, ay, &ahw, &ahh, &arot)) formulaOff = false; else { cx = objs[i].cx; cy = objs[i].cy; } }
             if (lastStep1) objs[i].dcx += cx - (double)objs[i].cx;   // --dcxfinal (constants.hpp): dcx from the final position, as dcy below
             objs[i].cx = cx; objs[i].cy = cy; objs[i].hw = hw; objs[i].hh = hh;
             // dcy from the FINAL analytic position, not the raw samples (see
@@ -4290,7 +4446,7 @@ struct Dynamics {
             // the raw dcy reads 0 on those ticks while the face still moves).
             // Only on a 1-tick advance -- an anchor jump keeps seek's
             // row-based value, same reasoning as seek's step1 gate.
-            if (lastStep1 && i < prevCy.size())
+            if (!formulaOff && lastStep1 && i < prevCy.size())
                 objs[i].dcy = (double)cy - (double)prevCy[i];
             // If the recording says "gone by this tick", the analytic side must
             // not bring it back. The live recording is this very run's own GD
@@ -4310,7 +4466,7 @@ struct Dynamics {
                         }
             }
             if (!offBoxHeld && cur[i] < sm.size() && sm[cur[i]].t <= t
-                && recOnAt(sm, cur[i], t - shiftUsed) == 0)   // --offafter: the row's own clock
+                && ((i < tgMv.size() && tgMv[i]) ? recOnAtTick(sm, t) : recOnAt(sm, cur[i], t - shiftUsed)) == 0)   // --offafter: the row's own clock (--anchortogglemove: unshifted)
                 onv = 0;
             // ...and the mirror for the ON direction, for objects nothing
             // MOVES (a pure toggle). The shifted search above re-times the
@@ -4358,7 +4514,7 @@ struct Dynamics {
             // it. The recording's end, not the object's last row: the recorder writes a row whenever anything
             // changes, so an object whose last row is older stood as that row until the end, switched or not.
             if (i < tailOnEv.size() && !tailOnEv[i].empty()) {
-                const int after = std::max(sm.back().t, tailRecEnd) + shiftUsed;
+                const int after = tailOnAfter(std::max(sm.back().t, tailRecEnd), i < tgMv.size() && tgMv[i], shiftUsed);
                 if (t > after)
                     onv = resolveOnAfter(sm.back().on != 0, after, tailOnEv[i].data(), tailOnEv[i].size(),
                                          mask, fireB, t) ? 1 : 0;
@@ -4475,10 +4631,13 @@ struct Dynamics {
             // --zerosaw: a hazard whose rect is empty at this tick (scale 0) hurts nothing
             if (onv && bucket[i] == NEAR && objs[i].type != 0 && objs[i].hw <= 0.f && objs[i].hh <= 0.f)
                 onv = 0;
-            // --trigsupply-all (T29): no recording behind it -> the shadow's on/off for this tick
-            if (g_supplyOnHook && sm.size() <= 1 && objs[i].uid >= 0) {
+            // --trigsupply-all (T29): no recording behind it -> the shadow's on/off for this tick; --trigsupplyonrec: also a Toggle's object the recording has rows for
+            if (g_supplyOnHook && (sm.size() <= 1 || togRec(i)) && objs[i].uid >= 0) {
                 int so = 0;
-                if (g_supplyOnHook(objs[i].uid, so)) { onv = (uint8_t)(so ? 1 : 0); onNewV = 0; onPrevV = 1; }
+                if (g_supplyOnHook(objs[i].uid, so)) {
+                    onv = (uint8_t)(so ? 1 : 0); onNewV = 0; onPrevV = 1;
+                    if (sm.size() > 1 && onv && bucket[i] == NEAR && objs[i].type != 0 && objs[i].hw <= 0.f && objs[i].hh <= 0.f) onv = 0;   // --zerosaw (above) holds over the shadow's on
+                }
             }
             objs[i].onPrev = onPrevV;   // --onlag
             objs[i].onNew = onNewV;
@@ -4806,10 +4965,15 @@ struct Dynamics {
     }
     // K1: an object that is non-pure for the supply's on/off clause alone, has one row (so its on/off is the supply's whenever the placement reaches the hook) and that the anchored slots would
     // take were it pure. Its place is the same closed form, so outside a slot's span a placement writes the bytes it holds; what the clause adds, its on/off, is Dynamics::sqHead's to watch.
-    bool k1SlotClass(size_t i) const {
-        return g_supplyOnHook && g_supplyOnSyncHook && g_incAnchor && !isPure(i) && isPureButSupply(i) && i < samples.size() && samples[i].size() == 1 && incAnchorBody(i);
+    // --togquiet: a Toggle's object with recorded rows that an autonomous trigger anchors and the recording drives (the K1 slots do not take it: incAnchorBody refuses the recording-driven branch). Pure but
+    // for the supply's on/off, so what its placement reads is the tick, the autonomous clocks (g_autoTrig[].fireT) and that on/off: sqGateAnchored takes the mark off it where one of the three changed.
+    bool sqQClass(size_t i) const {
+        return g_togQuiet && g_supplyOnHook && g_supplyOnSyncHook && !isPure(i) && isPureButSupply(i) && togRec(i) && objs[i].uid >= 0 && incAnchorBody(i, true) && trigRecFire[i] >= 0 && !autoClosed[i];   // (the recording-driven branch named: with --no-incanchor k1SlotClass is false for a closed-form object too, which this class must not take)
     }
-    bool incAnchorBody(size_t i) const {
+    bool k1SlotClass(size_t i) const {
+        return g_supplyOnHook && g_supplyOnSyncHook && g_incAnchor && !isPure(i) && isPureButSupply(i) && i < samples.size() && (samples[i].size() == 1 || togRec(i)) && incAnchorBody(i);   // (--trigsupplyonrec: ...or a Toggle's object with recorded rows: its on/off is the supply's at the same hook, its rows are the slot's span)
+    }
+    bool incAnchorBody(size_t i, bool allowRecDriven = false) const {
         if (i >= autoAnchor.size() || autoAnchor[i] < 0 || (size_t)autoAnchor[i] >= g_autoTrig.size()) return false;
         if (i >= samples.size() || samples[i].empty() || i >= trigRecFire.size() || i >= autoClosed.size()
             || i >= autoDur.size() || i >= autoParts.size())
@@ -4834,7 +4998,7 @@ struct Dynamics {
         if (i < extOk.size() && extOk[i]) return false;
         if (i < recOk.size() && recOk[i]) return false;
         if (objs[i].pendBox >= 0) return false;
-        if (trigRecFire[i] >= 0 && !autoClosed[i]) return false;   // the recording-driven branch
+        if (!allowRecDriven && trigRecFire[i] >= 0 && !autoClosed[i]) return false;   // the recording-driven branch (--togquiet: sqQClass takes it, its rows driving the place)
         for (const AutoPart& p : autoParts[i])
             if (p.trig < 0 || (size_t)p.trig >= g_autoTrig.size()) return false;
         return true;
@@ -4852,6 +5016,24 @@ struct Dynamics {
         s.e0 = sm[0].t - kSpanEdgeLo + g_incNarrow[0];
         s.e1 = sm[0].t + kSpanEdgeHi - g_incNarrow[1];
         if (sm.size() > 1) { s.u0 = sm[1].t - kSpanRowsLo + g_incNarrow[2]; s.u1 = sm.back().t + kSpanRowsHi - g_incNarrow[3]; }
+        s.v0 = (uint32_t)inc.pUA.size();
+        if (g_incUEvents && sm.size() > 1) {   // --incuevents: the row neighbourhoods and the gaps the seek interpolates (incBuild's `vol`, a superset), merged
+            int a = 0, b = 0; bool have = false;
+            const auto add = [&](int lo, int hi) {
+                if (have && lo <= b + 1) b = std::max(b, hi);
+                else { if (have) { inc.pUA.push_back(a); inc.pUB.push_back(b); } a = lo; b = hi; have = true; }
+            };
+            for (size_t k = 0; k < sm.size(); ++k) {
+                int hi = sm[k].t + kSpanRowsHi;
+                if (k + 1 < sm.size()) {
+                    const bool vol = sm[k + 1].t - sm[k].t <= kRecInterpGap || (g_recInterpSlow && recGapLikeNeighbours(sm, k)) || recSizeGapOk(sm, k);
+                    if (vol) hi = sm[k + 1].t + kSpanRowsHi;
+                }
+                add(sm[k].t - kSpanRowsLo, hi);
+            }
+            if (have) { inc.pUA.push_back(a); inc.pUB.push_back(b); }
+        }
+        s.v1 = (uint32_t)inc.pUA.size();
         s.p0 = (uint32_t)inc.pPartTrig.size();
         if (autoParts[i].empty()) {
             inc.pPartTrig.push_back(s.anchor);
@@ -4973,8 +5155,21 @@ struct Dynamics {
     // is also what the tick after it holds as its previous tick (the previous-place pass places at t - 1, the step is taken from the bytes of t - 1), so c + 1 is the first tick whose both
     // sides have the new answer: placed at c + 1 as well. These are the two ticks the switches of an object with no controller are given (incBuild: c, c + 1 and after + 1, after + 2).
     static constexpr int kPSwLo = 0, kPSwHi = 1;
+    // --incuevents: the slot's rows' stretch as ticks (pUA / pUB) while none of the dates it reads has fired (d0 = INT_MAX: incPRecompute); u0 / u1 otherwise
+    bool incPUseEv(const IncState::PSlot& s) const { return g_incUEvents && s.v1 > s.v0 && s.d0 == INT_MAX; }
+    // the first interval of the slot's with its end at t or later, or -1
+    int incPUFind(const IncState::PSlot& s, int t) const {
+        const auto b = inc.pUB.begin() + s.v0, e = inc.pUB.begin() + s.v1;
+        const auto it = std::lower_bound(b, e, t);
+        return it == e ? -1 : (int)(it - inc.pUB.begin());
+    }
+    bool incPUActive(const IncState::PSlot& s, int t) const {
+        if (!incPUseEv(s)) return t >= s.u0 && t <= s.u1;
+        const int q = incPUFind(s, t);
+        return q >= 0 && t >= inc.pUA[(size_t)q];
+    }
     bool incPActive(const IncState::PSlot& s, int t) const {
-        if (s.force >= t || (t >= s.e0 && t <= s.e1) || (t >= s.u0 && t <= s.u1) || (t >= s.d0 && t <= s.d1)) return true;
+        if (s.force >= t || (t >= s.e0 && t <= s.e1) || incPUActive(s, t) || (t >= s.d0 && t <= s.d1)) return true;
         return incPSwActive(s, t);
     }
     bool incPSwActive(const IncState::PSlot& s, int t) const {
@@ -5357,7 +5552,8 @@ struct Dynamics {
         std::vector<float> prevCy;
         std::vector<uint8_t> on;
         std::vector<size_t> cur;
-        std::vector<double> lockX;
+        std::vector<double> lockX, lockXPrev;
+        std::vector<long long> lockXTick, lockXBy;
         uint64_t pureEpoch = 0;
         int pureT = 0;
         std::vector<int> pureFire;
@@ -5367,14 +5563,14 @@ struct Dynamics {
         s.objs.resize(objs.size() * sizeof(Obj));
         if (!objs.empty()) std::memcpy(s.objs.data(), objs.data(), s.objs.size());
         s.prevCy = prevCy; s.on = on; s.cur = cur;
-        s.lockX.resize(g_autoTrig.size());
-        for (size_t k = 0; k < g_autoTrig.size(); ++k) s.lockX[k] = g_autoTrig[k].lockLastX;
+        s.lockX.resize(g_autoTrig.size()); s.lockXPrev.resize(g_autoTrig.size()); s.lockXTick.resize(g_autoTrig.size()); s.lockXBy.resize(g_autoTrig.size());
+        for (size_t k = 0; k < g_autoTrig.size(); ++k) { const AutoTrig& a = g_autoTrig[k]; s.lockX[k] = a.lockLastX; s.lockXPrev[k] = a.lockPrevX; s.lockXTick[k] = a.lockTick; s.lockXBy[k] = a.lockBy; }
         s.pureEpoch = pureEpoch; s.pureT = pureT; s.pureFire = pureFire;
     }
     void incPut(const IncSnap& s) {
         if (!objs.empty()) std::memcpy(objs.data(), s.objs.data(), s.objs.size());
         prevCy = s.prevCy; on = s.on; cur = s.cur;
-        for (size_t k = 0; k < g_autoTrig.size() && k < s.lockX.size(); ++k) g_autoTrig[k].lockLastX = s.lockX[k];
+        for (size_t k = 0; k < g_autoTrig.size() && k < s.lockX.size(); ++k) { AutoTrig& a = g_autoTrig[k]; a.lockLastX = s.lockX[k]; a.lockPrevX = s.lockXPrev[k]; a.lockTick = s.lockXTick[k]; a.lockBy = s.lockXBy[k]; }
         pureEpoch = s.pureEpoch; pureT = s.pureT; pureFire = s.pureFire;
     }
     // Compare what two runs left (objs bytes, prevCy, on); returns the number of differing objects and prints a few.
@@ -5544,6 +5740,7 @@ struct Dynamics {
                           bool everRot = false, double ohw0 = 0.0, double ohh0 = 0.0, double kScale = 1.0) {
         if (bucketOf == ORB) {
             o.rotTurned = everRot ? 1 : 0;
+            if (g_dashRingRot && (o.type == 37 || o.type == 38)) o.rot = rotDeg;
             // (always on: the switch --ringturn is removed)
             // --ringturn (removed): a RING its group turns is tested as its turned box too (dynamics.hpp turnedBox), redrawn
             // every tick from the recording: the angle, and the size out of the bound, since a Scale can grow it
@@ -5632,6 +5829,15 @@ struct Dynamics {
         if (o.oriented) {
             if (g_obbScale && ohw0 > 0.0 && ohh0 > 0.0) { o.ohw = ohw0 * kScale; o.ohh = ohh0 * kScale; }   // --obbscale: a Scale trigger has resized the box (see boxScale)
             const double th2 = rotDeg * 3.14159265358979 / 180.0;
+            // --portalobbinv (speed.hpp): boxScale refuses a bound whose two halves did not grow by the same factor, which is what a Rotate AND a Scale at once do to a bound (the angle changes the bound too), and the
+            // box then stayed at its loaded size. The box's real halves come back out of the bound at the angle it has now, as the unloaded portal's do (the inversion below).
+            if (g_portalObbInv && kScale == 1.0 && g_obbScale && ohw0 > 0.0 && ohh0 > 0.0) {
+                const double ci = std::fabs(std::cos(th2)), si = std::fabs(std::sin(th2)), det = ci * ci - si * si;
+                if (std::fabs(det) >= 0.1) {
+                    const double Wi = ((double)o.hw * ci - (double)o.hh * si) / det, Hi = ((double)o.hh * ci - (double)o.hw * si) / det;
+                    if (Wi > 0.5 && Hi > 0.5) { o.ohw = Wi; o.ohh = Hi; o.hasGc = 0; }   // (the game's dumped corners are the loaded size's)
+                }
+            }
             o.rc = std::cos(-th2); o.rs = std::sin(-th2);
             return;
         }

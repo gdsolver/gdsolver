@@ -104,10 +104,10 @@ int main(int argc, char** argv) {
             objs.push_back(o);
             rt.arr.push_back(r.uid);
         }
-        rt.now = pre.touched;
+        rt.now = dp::FlatSet<int>(pre.touched.begin(), pre.touched.end());
         c.objs = &objs;
         c.p22 = true;
-        std::set<int> used = pre.used;
+        dp::FlatSet<int> used(pre.used.begin(), pre.used.end());
         ButtonsBody b;
         b.c = &c;
         b.touch = &rt;
@@ -139,11 +139,11 @@ int main(int argc, char** argv) {
         }
         std::string holdMine = "---";
         for (int k = 1; k <= 3; ++k) holdMine[(size_t)k - 1] = b.holding[k] ? '1' : (pre.hold[(size_t)k - 1] == '-' && !b.holding[k]) ? '-' : '0';
-        bool setsOk = used == post.used;
+        bool setsOk = std::set<int>(used.begin(), used.end()) == post.used;
         std::vector<int> postArr;
         for (const auto& r : post.arr) postArr.push_back(r.uid);
         if (fn != 5) setsOk = setsOk && rt.arr == postArr;
-        else setsOk = setsOk && rt.arr == postArr && rt.now == post.touched;
+        else setsOk = setsOk && rt.arr == postArr && std::set<int>(rt.now.begin(), rt.now.end()) == post.touched;
         if (fn == 1 || fn == 2) setsOk = setsOk && (ret < 0 || myRet == ret);
         setsOk = setsOk && holdMine == post.hold;
         if (hooked) {

@@ -1,4 +1,5 @@
 #pragma once
+#include <bitset>
 namespace orbtrace {
 inline long long g_lastPress = -1; // most recent press tick
 inline int g_lines = 0;            // total log lines (cap against flooding)
@@ -99,5 +100,21 @@ namespace ringseed {
 inline std::vector<std::pair<int, int>> g_fired;   // (ring uid, tick), p1, oldest first
 inline std::vector<std::pair<int, int>> g_fired2;  // ...p2's
 inline int g_calls = 0;   // ringJump calls on p1 -- a denominator for a zero
-inline void reset() { g_fired.clear(); g_fired2.clear(); g_calls = 0; }
+// cfg `dpevpre` only (empty otherwise): EVERY firing of a ring or pad by p1 outside dual, (uid, tick), oldest first, a ring fired again listed again -- dp --evpre, whose replay raises the game events of the firings before an
+// anchor. p2's firings are not recorded.
+inline std::vector<std::pair<int, int>> g_all;
+inline void noteAll(int uid, int tick) { if (g_all.empty() || g_all.back() != std::pair<int, int>{uid, tick}) g_all.push_back({uid, tick}); }
+// cfg `dpevraised` only (empty otherwise): every game event an Event trigger of the level listens for, as GJBaseGameLayer::gameEventTriggered raises it for material 0 and player 0 (a raise for a
+// player calls itself again with player 0), (GJGameEvent, tick), once a tick for each event, oldest first, whatever raised it -- a ring, a pad, a portal, a landing, a gravity flip, a teleport --
+// dp --evraised, which takes the place of --evpre's firings. g_listened: the events of the level's Event triggers (3604), read at the attempt's first raise.
+inline std::vector<std::pair<int, int>> g_events;
+inline std::bitset<128> g_listened;
+inline bool g_listenedRead = false;
+inline void noteEvent(int event, int tick) {
+    if (event < 0 || event >= 128 || !g_listened.test((size_t)event)) return;
+    for (auto it = g_events.rbegin(); it != g_events.rend() && it->second == tick; ++it)
+        if (it->first == event) return;
+    g_events.push_back({event, tick});
+}
+inline void reset() { g_fired.clear(); g_fired2.clear(); g_all.clear(); g_events.clear(); g_listened.reset(); g_listenedRead = false; g_calls = 0; }
 }

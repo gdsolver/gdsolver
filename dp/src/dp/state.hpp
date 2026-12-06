@@ -248,6 +248,9 @@ struct State {
     // index + 1 into g_gravTouchBoxes (modifiers.hpp gravModOf). It accumulates; seeded at an anchor from
     // --startgmod through an entry of its own when GD's value there is not the crossing triggers'.
     uint8_t gravTouch = 0;
+    // --dualgravtouch only (0 otherwise): the same for player 2's own value -- the touch-triggered gravity trigger of gpl 0 or 2 (player 2 only) this branch fired last, as index + 1 into
+    // g_gravTouchBoxes. A player-2-only box is never player 1's (gravTouch), a player-1-only one never player 2's. Accumulates; not seeded. In the padding after gravTouch: sizeof is unchanged.
+    uint8_t gravTouch2 = 0;
     // --tptouch only (0 otherwise): the touch-triggered teleport box this branch fired last (index + 1 into
     // g_tpTouchBoxes), which does not fire again while it is the last. It accumulates and is not seeded.
     uint8_t tpTouch = 0;
@@ -1386,6 +1389,16 @@ struct State {
     // move (GB 23283: y 559.418, vy -4.49 after the pad, the move was -1.69 from 561.109), and the search has no parent to ask. -1e30 = not known (an anchor, a state file): the seed then keeps PrevX = x,
     // PrevY = y as before. Not in the dedupe key (see the note at the key), never printed or read from a state file. At the END on purpose (positional State{...}); adds 8 bytes.
     float prevWX = -1e30f, prevWY = -1e30f;
+    // The touch boxes whose call was made in the BUTTON phase of the game's update (bit b = box b, as `trig`): a Toggle Orb's push (pushButton -> ringJump), as against a call of the collision pass
+    // (a touch trigger, a ring's contact with the button held). One tick of GJBaseGameLayer::update runs updateSpawnTriggers, then the button phase, then the collision pass, so a Spawn queued by
+    // a button-phase call is counted for the first time one update later than one queued by the pass before it: the timeline has to be told which (TrigShadow::fireTouch). Written with fireB
+    // (markTouched, the spawn ring of shadow_step.hpp), in the world key (worldkey.hpp) and the group signature while its box's bit is set. At the END on purpose (positional State{...}).
+    uint32_t trigBtn = 0;
+    // --collevent: which block IDs' Collision Blocks player 1 overlapped after the step that made this state (bit = slot, game_event.hpp g_collIds; kCollUnknown = not looked at yet, a call's anchor). A change adds a
+    // token to evgate's chain and to evKey, so the bits are a function of the key (they need no term of their own); 0 on a level with no modelled P1 Collision trigger. In the tail padding: sizeof is as it was.
+    uint8_t collOn = 0;
+    // --tapedgekey: bit = chain Tap slot, set while the newest edge that Tap heard was a press (game_event.hpp g_tapEdgeKey); 0 without the switch. Seeded by the anchor with tapN. In the tail padding: sizeof is as it was.
+    uint8_t tapDown = 0;
 };
 
 
@@ -1531,7 +1544,7 @@ struct State {
 constexpr size_t kStateBytes =
     (680u +(size_t)(kTouchBits - 32) * sizeof(uint16_t)
           + (sizeof(TouchMask) - sizeof(uint32_t))
-          + 2u * (sizeof(GravLatch) - sizeof(Bits<128>)) + 7u) / 8u * 8u + 8u + 8u + 16u + 8u + 8u + 8u + 8u + 8u + 8u + 8u + 8u + 8u;
+          + 2u * (sizeof(GravLatch) - sizeof(Bits<128>)) + 7u) / 8u * 8u + 8u + 8u + 16u + 8u + 8u + 8u + 8u + 8u + 8u + 8u + 8u + 8u + 8u;
 static_assert(sizeof(State) == kStateBytes,
               "State changed size. If the new field ACCUMULATES over ticks, "
               "seed it in the --start anchor scan, print it in --seeddump, and "

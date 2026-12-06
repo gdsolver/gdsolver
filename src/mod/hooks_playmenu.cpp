@@ -1,6 +1,7 @@
 // The play menu: the popup a level's play button opens, where the session's mode is chosen.
 #include "mod/playlayer_helpers.hpp"
 #include "mod/level_warnings.hpp"
+#include "mod/tickrate_read.hpp"
 #include "mod/window_guard.hpp"
 #include "mod/gd_compat.hpp"
 #include <Geode/modify/LevelInfoLayer.hpp>
@@ -8,6 +9,7 @@
 #include <Geode/modify/EditLevelLayer.hpp>
 #include <Geode/modify/CCMenuItemSpriteExtra.hpp>
 #include <Geode/ui/Popup.hpp>
+#include <Geode/ui/GeodeUI.hpp>
 #include "mod/ui_popup.hpp"   // the layout helpers, and on 2.209 the popup base and the scroll window: see that file
 #include <algorithm>
 #include <cmath>
@@ -63,6 +65,7 @@ inline bool holdOpens() {
 // 1329 (user), the two the solver collects (solver.hpp) -- so a local level is judged by what it
 // is now rather than by fields its last save or the server filled in.
 struct LevelFacts {
+    uint64_t hash = 0;   // of the level's stored string (resume_store.hpp); 0 = none
     bool platformer = false;
     int coins = 0;
     bool random = false;   // uses the game's random numbers (isRandomObject)
@@ -140,6 +143,7 @@ inline LevelFacts readLevel(GJGameLevel* level, bool mainLevel) {
     const size_t b = s.find_first_not_of(" \t\r\n");
     const size_t e = s.find_last_not_of(" \t\r\n");
     s = (b == std::string::npos) ? std::string() : s.substr(b, e - b + 1);
+    f.hash = s.empty() ? 0 : resumestore::hashText(s);
     s = gdcompat::rawLevelString(std::move(s));    // the stored, compressed form: gzip ("H4sI") or zlib ("eJ", a level made before 2.0)
     if (s.empty()) {
         // No string to read (not expected on a level that can start): fall back to the fields.
@@ -226,12 +230,44 @@ inline const char* describeSearch(int s) {
     }
 }
 
-// The saved Avoid glitches choice. It used to be a checkbox (the saved bool "play-glitch"): a saved on
-// reads as "Glitches only", an off as "Off"; the new key ("play-glitch-mode") wins once there is one.
+// The Solve choices are mod settings (mod.json, Geode's settings page): the Options button opens that page. They used to be the
+// play menu's own saved values ("play-glitch-mode" / "play-glitch", "play-secsolve", "play-search", "play-replaystep"); the first
+// launch of this version copies those into the settings (migrateSavedChoices) so a player's choices are not lost.
 inline int savedGlitchMode() {
-    const int m = Mod::get()->getSavedValue<int>("play-glitch-mode", -1);
-    if (m >= 0) return std::clamp(m, 0, UI_GLITCH_COUNT - 1);
-    return Mod::get()->getSavedValue<bool>("play-glitch", false) ? UI_GLITCH_ONLY : UI_GLITCH_OFF;
+    const std::string s = Mod::get()->getSettingValue<std::string>("solve-glitch");
+    for (int g = 0; g < UI_GLITCH_COUNT; ++g)
+        if (s == uiGlitchName(g)) return g;
+    return UI_GLITCH_OFF;
+}
+inline bool savedSecSolve() { return Mod::get()->getSettingValue<bool>("solve-section-search"); }
+inline int savedSearch() {
+    const std::string s = Mod::get()->getSettingValue<std::string>("solve-search");
+    for (int i = 0; i < UI_SEARCH_COUNT; ++i)
+        if (s == uiSearchName(i)) return i;
+    return UI_SEARCH_DP;
+}
+inline bool savedReplayStep() { return Mod::get()->getSettingValue<bool>("replay-fixed-step"); }
+
+// Once: the play menu's old saved choices into the settings that replace them. A setting the player has already changed is not
+// overwritten (only a setting still at its default takes the old value); the marker says it was done.
+inline void migrateSavedChoices() {
+    auto* mod = Mod::get();
+    if (mod->getSavedValue<bool>("choices-in-settings", false)) return;
+    int glitch = -1;
+    if (mod->hasSavedValue("play-glitch-mode")) glitch = std::clamp(mod->getSavedValue<int>("play-glitch-mode", 0), 0, UI_GLITCH_COUNT - 1);
+    else if (mod->hasSavedValue("play-glitch")) glitch = mod->getSavedValue<bool>("play-glitch", false) ? UI_GLITCH_ONLY : UI_GLITCH_OFF;
+    if (glitch > 0 && savedGlitchMode() == UI_GLITCH_OFF) mod->setSettingValue<std::string>("solve-glitch", uiGlitchName(glitch));
+    if (mod->hasSavedValue("play-secsolve") && !mod->getSavedValue<bool>("play-secsolve", true) && savedSecSolve())
+        mod->setSettingValue<bool>("solve-section-search", false);
+    if (mod->hasSavedValue("play-search")) {
+        const int s = std::clamp(mod->getSavedValue<int>("play-search", UI_SEARCH_DP), 0, UI_SEARCH_COUNT - 1);
+        if (s != UI_SEARCH_DP && savedSearch() == UI_SEARCH_DP) mod->setSettingValue<std::string>("solve-search", uiSearchName(s));
+    }
+    if (mod->hasSavedValue("play-replaystep") && mod->getSavedValue<bool>("play-replaystep", false) && !savedReplayStep())
+        mod->setSettingValue<bool>("replay-fixed-step", true);
+    mod->setSavedValue<bool>("choices-in-settings", true);
+    log::info("play menu: the saved Solve choices copied into the mod settings (glitch {}, section search {}, search {}, fixed replay step {})",
+              savedGlitchMode(), savedSecSolve() ? 1 : 0, savedSearch(), savedReplayStep() ? 1 : 0);
 }
 
 // What each Avoid glitches choice is: the detail behind Options' (i) button, and the Solve menu's one line.
@@ -360,7 +396,7 @@ protected:
 
     void keyDown(cocos2d::enumKeyCodes key, double p1) override {
         if (key == cocos2d::enumKeyCodes::KEY_Enter) { onOk(nullptr); return; }
-#if GEODE_COMP_GD_VERSION >= 22090 && !defined(GDSOLVER_GEODE6)
+#if GEODE_COMP_GD_VERSION >= 22090
         // The text scrolls from the keyboard too (a touch drag is the other way).
         if (m_scroll) {
             using K = cocos2d::enumKeyCodes;
@@ -378,250 +414,94 @@ inline void showInfo(const char* title, const std::vector<std::string>& paragrap
     if (auto* p = InfoPopup::create(title, paragraphs)) p->show();
 }
 
-// ---- Options: the settings the mod has that a player might want ----------------------------------
-// A second popup over the menu, opened by its Options button (Solve only). Two kinds of rows. The choices about how Solve searches --
-// whether it may hand a wall to the section search, Avoid glitches (off, the glitch margins, or those plus the wave's behaviour) and
-// which search answers the calls -- go back to the menu at once (onChange), which shows its warnings; nothing of them is kept until
-// the menu's Start. And one of the mod's own settings (mod.json), "play-menu", shown here as its inverse (Hold Play to open this menu)
-// and written to the setting as it is changed: Geode's settings page is not there on every game version the mod runs on. What each
-// row means is behind an (i) button next to it. No key list and no way to rebind keys is shown here: the keys are the settings
-// page's. Solve faster is not a setting at all any more (cfg dpplainbeside=3 still starts it).
-class Options : public PopupBase {
+// ---- The question a saved partial solution asks at Start ----
+// Its own window rather than geode::createQuickPopup: an FLAlertLayer takes Escape as its LEFT button, so with "Start Over" on the left, Escape
+// started a Solve from the start. Here only a press of "Start Over" or "Resume" chooses; Escape, the X and a click away close the window with
+// answer 0 (cancel), and the caller then starts nothing.
+class ResumePopup : public PopupBase {
 public:
-    using Change = std::function<void(int, int, bool)>;   // glitch mode, search, section search
-    using ReplayChange = std::function<void(bool)>;        // the Replay form: fixed replay step on or off
-    // The form a Replay has: the fixed replay step and the Hold Play row; the choices about how Solve searches are not in it.
-    static Options* createReplay(bool replayStep, ReplayChange onChange) {
-        auto* r = new Options();
-        r->m_replayForm = true;
-        if (r->initReplay(replayStep, std::move(onChange))) { r->autorelease(); return r; }
-        delete r;
-        return nullptr;
-    }
-    static Options* create(int glitch, int search, bool secSolve, Change onChange) {
-        auto* r = new Options();
-        if (r->init(glitch, search, secSolve, std::move(onChange))) { r->autorelease(); return r; }
+    // answer: 0 = cancelled, 1 = start over, 2 = resume
+    static ResumePopup* create(const std::string& text, std::function<void(int)> answer) {
+        auto* r = new ResumePopup();
+        if (r->init(text, std::move(answer))) { r->autorelease(); return r; }
         delete r;
         return nullptr;
     }
 
 protected:
-    int m_glitch = UI_GLITCH_OFF;
-    int m_search = UI_SEARCH_DP;
-    bool m_secSolve = true;
-    bool m_replayForm = false;
-    bool m_replayStep = false;
-    ReplayChange m_onReplay;
-    CCMenuItemToggler* m_stepToggle = nullptr;
-    Change m_onChange;
-    CCMenuItemToggler* m_secToggle = nullptr;
-    CCMenuItemToggler* m_menuToggle = nullptr;
-    cocos2d::CCLabelBMFont* m_menuNote = nullptr;
-    cocos2d::CCLabelBMFont* m_glitchValue = nullptr;
-    cocos2d::CCLabelBMFont* m_searchValue = nullptr;
+    static constexpr float kW = 340.f, kH = 180.f, kTextW = 300.f;
+    std::function<void(int)> m_answer;
+    bool m_done = false;
 
-    // Top to bottom: the title; the Section search row; Avoid glitches (title, value between arrows); Search (the same); the Hold Play row and,
-    // when it is checked, its note; OK. 284 high, inside GD's design height (320; the popup's close button rises above its frame).
-    static constexpr float kW = 300.f, kH = 284.f;
-
-    // A checkbox with its label and its (i) button, the three centred as a row (as the menu's rows are).
-    CCMenuItemToggler* addToggleRow(const char* id, const char* text, float y, bool on, cocos2d::SEL_MenuHandler handler, int infoWhat) {
-        using namespace cocos2d;
-        auto* toggle = CCMenuItemToggler::createWithStandardSprites(this, handler, .6f);
-        toggle->toggle(on);
-        toggle->setID((std::string(Mod::get()->getID()) + "/" + id + "-toggle").c_str());
-        auto* label = CCLabelBMFont::create(text, "bigFont.fnt");
-        label->setScale(.45f);
-        label->setAnchorPoint({0.f, .5f});
-        label->setID((std::string(Mod::get()->getID()) + "/" + id + "-label").c_str());
-        const float boxW = 18.f, gap = 6.f, infoGap = 16.f;
-        const float labelW = ui::scaledContentWidth(label);
-        // the checkbox, the label and the (i) button as one row, centred
-        const float left = -(boxW + gap + labelW + infoGap + 8.f) / 2.f;
-        ui::addChildAtPosition(m_buttonMenu, toggle, Anchor::Top, ccp(left + boxW / 2.f, y));
-        ui::addChildAtPosition(m_mainLayer, label, Anchor::Top, ccp(left + boxW + gap, y));
-        infoButton(id, left + boxW + gap + labelW + infoGap, y, infoWhat);
-        return toggle;
-    }
-
-    // An (i) button at (x, y) from the top edge: the game's own information icon, which opens `what`.
-    void infoButton(const char* id, float x, float y, int what) {
-        using namespace cocos2d;
-        auto* spr = CCSprite::createWithSpriteFrameName("GJ_infoIcon_001.png");
-        spr->setScale(.6f);
-        auto* btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(Options::onInfo));
-        btn->setTag(what);
-        btn->setID((std::string(Mod::get()->getID()) + "/" + id + "-info").c_str());
-        ui::addChildAtPosition(m_buttonMenu, btn, Anchor::Top, ccp(x, y));
-    }
-
-    // A choice between names: its title (with its (i) button), and its value between two arrows (as the
-    // game's own resolution choice is). The arrows' tag is the direction.
-    cocos2d::CCLabelBMFont* choiceRow(const char* title, const char* id, float y, cocos2d::SEL_MenuHandler onArrow,
-                                      cocos2d::CCLabelBMFont*& value, int infoWhat) {
-        using namespace cocos2d;
-        // node ids carry the mod's id, as `"..."_spr` does for a literal
-        const std::string base = std::string(Mod::get()->getID()) + "/" + id;
-        auto* t = CCLabelBMFont::create(title, "goldFont.fnt");
-        t->setScale(.7f);
-        t->setID((base + "-title").c_str());
-        ui::addChildAtPosition(m_mainLayer, t, Anchor::Top, ccp(0, y));
-        infoButton(id, ui::scaledContentWidth(t) / 2.f + 16.f, y, infoWhat);
-        value = CCLabelBMFont::create("", "bigFont.fnt");
-        value->setID((base + "-value").c_str());
-        ui::addChildAtPosition(m_mainLayer, value, Anchor::Top, ccp(0, y - 24.f));
-        for (int dir : {-1, 1}) {
-            auto* spr = CCSprite::createWithSpriteFrameName(dir < 0 ? "edit_leftBtn_001.png"
-                                                                    : "edit_rightBtn_001.png");
-            spr->setScale(.9f);
-            auto* btn = CCMenuItemSpriteExtra::create(spr, this, onArrow);
-            btn->setTag(dir);
-            btn->setID((base + (dir < 0 ? "-left" : "-right")).c_str());
-            ui::addChildAtPosition(m_buttonMenu, btn, Anchor::Top, ccp(95.f * dir, y - 24.f));
-        }
-        return t;
-    }
-
-    // The Replay form: 190 high; the fixed replay step row (with its (i)), the Hold Play row and its note, OK.
-    bool initReplay(bool replayStep, ReplayChange onChange) {
-        using namespace cocos2d;
-        if (!PopupBase::init(kW, 190.f)) return false;
-        this->setID("play-menu-options"_spr);
-        m_replayStep = replayStep;
-        m_onReplay = std::move(onChange);
-        this->setTitle("Options");
-        m_stepToggle = addToggleRow("replay-step", "Fixed replay step", -50.f, m_replayStep, menu_selector(Options::onReplayStep), 4);
-        m_menuToggle = addToggleRow("menu", "Hold Play to open this menu", -86.f, !Mod::get()->getSettingValue<bool>("play-menu"),
-                                    menu_selector(Options::onMenuSetting), 3);
-        m_menuNote = CCLabelBMFont::create("", "chatFont.fnt");
-        m_menuNote->setScale(.55f);
-        m_menuNote->setColor(kWarnYellow);
-        m_menuNote->setID("menu-note"_spr);
-        ui::addChildAtPosition(m_mainLayer, m_menuNote, Anchor::Top, ccp(0, -104.f));
-        auto* okSpr = ButtonSprite::create("OK", "goldFont.fnt", "GJ_button_01.png", .8f);
-        auto* ok = CCMenuItemSpriteExtra::create(okSpr, this, menu_selector(Options::onOk));
-        ok->setID("ok-button"_spr);
-        ui::addChildAtPosition(m_buttonMenu, ok, Anchor::Bottom, ccp(0.f, 26.f));
-        showMenuNote(!Mod::get()->getSettingValue<bool>("play-menu"));
-        return true;
-    }
-
-    // CCMenuItemToggler calls its target before it flips its own state (see the menu's onCoins).
-    void onReplayStep(CCObject*) {
-        m_replayStep = !m_stepToggle->isToggled();
-        if (m_onReplay) m_onReplay(m_replayStep);
-    }
-
-    bool init(int glitch, int search, bool secSolve, Change onChange) {
+    bool init(const std::string& text, std::function<void(int)> answer) {
         using namespace cocos2d;
         if (!PopupBase::init(kW, kH)) return false;
-        this->setID("play-menu-options"_spr);
-        m_glitch = std::clamp(glitch, 0, UI_GLITCH_COUNT - 1);
-        m_search = std::clamp(search, 0, UI_SEARCH_COUNT - 1);
-        m_secSolve = secSolve;
-        m_onChange = std::move(onChange);
-        this->setTitle("Options");
-
-        m_secToggle = addToggleRow("section-search", "Section search", -50.f, m_secSolve, menu_selector(Options::onSecSolve), 0);
-        choiceRow("Avoid glitches", "glitch", -86.f, menu_selector(Options::onGlitch), m_glitchValue, 1);
-        choiceRow("Search", "search", -146.f, menu_selector(Options::onSearch), m_searchValue, 2);
-        // The setting is stored as "play-menu" (on: a click on Play opens the menu); this row is its inverse, "hold Play to open the
-        // menu", checked when the setting is off.
-        m_menuToggle = addToggleRow("menu", "Hold Play to open this menu", -204.f, !Mod::get()->getSettingValue<bool>("play-menu"),
-                                    menu_selector(Options::onMenuSetting), 3);
-        m_menuNote = CCLabelBMFont::create("", "chatFont.fnt");
-        m_menuNote->setScale(.55f);
-        m_menuNote->setColor(kWarnYellow);
-        m_menuNote->setID("menu-note"_spr);
-        ui::addChildAtPosition(m_mainLayer, m_menuNote, Anchor::Top, ccp(0, -222.f));
-
-        auto* okSpr = ButtonSprite::create("OK", "goldFont.fnt", "GJ_button_01.png", .8f);
-        auto* ok = CCMenuItemSpriteExtra::create(okSpr, this, menu_selector(Options::onOk));
-        ok->setID("ok-button"_spr);
-        ui::addChildAtPosition(m_buttonMenu, ok, Anchor::Bottom, ccp(0.f, 26.f));
-
-        refresh();
-        showMenuNote(!Mod::get()->getSettingValue<bool>("play-menu"));
+        m_answer = std::move(answer);
+        this->setID("play-menu-resume"_spr);
+        this->setTitle("Saved partial solution");
+        auto* label = CCLabelBMFont::create(text.c_str(), "chatFont.fnt", kTextW / .7f, kCCTextAlignmentCenter);
+        label->setScale(.7f);
+        label->setID("resume-text"_spr);
+        ui::addChildAtPosition(m_mainLayer, label, Anchor::Center, ccp(0, 8.f));
+        auto* overSpr = ButtonSprite::create("Start Over", "goldFont.fnt", "GJ_button_01.png", .8f);
+        auto* over = CCMenuItemSpriteExtra::create(overSpr, this, menu_selector(ResumePopup::onStartOver));
+        over->setID("start-over-button"_spr);
+        ui::addChildAtPosition(m_buttonMenu, over, Anchor::Bottom, ccp(-62.f, 26.f));
+        auto* goSpr = ButtonSprite::create("Resume", "goldFont.fnt", "GJ_button_01.png", .8f);
+        auto* go = CCMenuItemSpriteExtra::create(goSpr, this, menu_selector(ResumePopup::onResume));
+        go->setID("resume-button"_spr);
+        ui::addChildAtPosition(m_buttonMenu, go, Anchor::Bottom, ccp(62.f, 26.f));
         return true;
     }
 
-    void showMenuNote(bool hold) {
-        m_menuNote->setString(hold ? "Play starts the level at once. Hold it to open this menu." : "");
+    void choose(int a) {
+        if (m_done) return;
+        m_done = true;
+        auto cb = std::move(m_answer);
+        PopupBase::onClose(nullptr);
+        if (cb) cb(a);
+    }
+    void onStartOver(CCObject*) { choose(1); }
+    void onResume(CCObject*) { choose(2); }
+
+public:
+    // Diagnostic (cfg `uiresume=esc|over|resume`, default none; `go` is still read as `resume`): the answer is given 5 s after the window shows, through the route a press takes -- Escape
+    // as the game's own back-key dispatch, the two buttons as their selectors -- so a check on a worker needs no real input.
+    void answerLater(const std::string& what) {
+        m_diag = what;
+        this->scheduleOnce(schedule_selector(ResumePopup::diagAnswer), 5.f);
     }
 
-    // The mod setting this page keeps, written as it is changed. CCMenuItemToggler calls its target before it flips
-    // its own state (see the menu's onCoins), so the state the press leads to is the opposite of isToggled().
-    void onMenuSetting(CCObject*) {
-        const bool hold = !m_menuToggle->isToggled();
-        Mod::get()->setSettingValue<bool>("play-menu", !hold);
-        showMenuNote(hold);
+protected:
+    std::string m_diag;
+    void diagAnswer(float) {
+        log::info("play menu: cfg uiresume={}", m_diag);
+        if (m_diag == "esc")
+            cocos2d::CCDirector::sharedDirector()->getKeypadDispatcher()->dispatchKeypadMSG(cocos2d::kTypeBackClicked);
+        else if (m_diag == "over") onStartOver(nullptr);
+        else if (m_diag == "resume" || m_diag == "go") onResume(nullptr);
     }
 
-    void refresh() {
-        m_glitchValue->setString(uiGlitchName(m_glitch));
-        ui::limitNodeWidth(m_glitchValue, 150.f, .6f, .3f);
-        m_glitchValue->setColor(m_glitch == UI_GLITCH_OFF ? kWhite : kWarnYellow);
-        m_searchValue->setString(m_search == UI_SEARCH_DP ? "DP (default)" : uiSearchName(m_search));
-        ui::limitNodeWidth(m_searchValue, 150.f, .6f, .3f);
-        m_searchValue->setColor(m_search == UI_SEARCH_DP ? kWhite : kWarnRed);
-        if (m_onChange) m_onChange(m_glitch, m_search, m_secSolve);
-    }
-
-    // CCMenuItemToggler calls its target before it flips its own state (see the menu's onCoins).
-    void onSecSolve(CCObject*) {
-        m_secSolve = !m_secToggle->isToggled();
-        refresh();
-    }
-
-    void onGlitch(CCObject* sender) {
-        const int dir = static_cast<cocos2d::CCNode*>(sender)->getTag();
-        m_glitch = (m_glitch + dir + UI_GLITCH_COUNT) % UI_GLITCH_COUNT;
-        refresh();
-    }
-
-    void onSearch(CCObject* sender) {
-        const int dir = static_cast<cocos2d::CCNode*>(sender)->getTag();
-        m_search = (m_search + dir + UI_SEARCH_COUNT) % UI_SEARCH_COUNT;
-        refresh();
-    }
-
-    void onOk(CCObject*) { this->onClose(nullptr); }
-
-    // The (i) buttons: 0 Section search, 1 Avoid glitches, 2 Search -- every value of the choice, named -- and 3 Hold Play.
-    void onInfo(CCObject* sender) {
-        switch (static_cast<cocos2d::CCNode*>(sender)->getTag()) {
-            case 0: showInfo("Section search", secSolveDetails()); break;
-            case 1: showInfo("Avoid glitches", glitchDetails()); break;
-            case 3: showInfo("Hold Play to open this menu", holdPlayDetails()); break;
-            case 4: showInfo("Fixed replay step", replayStepDetails()); break;
-            default: showInfo("Search", searchDetails()); break;
+    // Escape, the X: nothing is chosen.
+    void onClose(CCObject* sender) override {
+        if (!m_done) {
+            m_done = true;
+            auto cb = std::move(m_answer);
+            PopupBase::onClose(sender);
+            if (cb) cb(0);
+            return;
         }
+        PopupBase::onClose(sender);
     }
 
-    // The arrow keys move the search, as they did when it was the only choice here; the glitch choice
-    // takes the up and down keys.
+    // Enter does not choose either: the answer is a press.
     void keyDown(cocos2d::enumKeyCodes key, double p1) override {
-        if (m_replayForm) {
-            if (key == cocos2d::enumKeyCodes::KEY_Enter) { onOk(nullptr); return; }
-            PopupBase::keyDown(key, p1);
-            return;
-        }
-        if (key == cocos2d::enumKeyCodes::KEY_Left || key == cocos2d::enumKeyCodes::KEY_Right) {
-            m_search = (m_search + (key == cocos2d::enumKeyCodes::KEY_Left ? -1 : 1)
-                        + UI_SEARCH_COUNT) % UI_SEARCH_COUNT;
-            refresh();
-            return;
-        }
-        if (key == cocos2d::enumKeyCodes::KEY_Up || key == cocos2d::enumKeyCodes::KEY_Down) {
-            m_glitch = (m_glitch + (key == cocos2d::enumKeyCodes::KEY_Up ? -1 : 1)
-                        + UI_GLITCH_COUNT) % UI_GLITCH_COUNT;
-            refresh();
-            return;
-        }
-        if (key == cocos2d::enumKeyCodes::KEY_Enter) { onOk(nullptr); return; }
+        if (key == cocos2d::enumKeyCodes::KEY_Enter) return;
         PopupBase::keyDown(key, p1);
     }
 };
+
+// ---- Options: the Options button opens the mod's settings page (Geode's), where every Solve choice is a setting ----
 
 class Popup : public PopupBase {
 public:
@@ -655,6 +535,7 @@ protected:
     cocos2d::CCLabelBMFont* m_yellowNote = nullptr;
     cocos2d::CCLabelBMFont* m_attemptNote = nullptr;
     cocos2d::CCLabelBMFont* m_twoNote = nullptr;
+    cocos2d::CCLabelBMFont* m_tpsNote = nullptr;   // the game steps at another rate than 240 (tickrate_read.hpp)
     cocos2d::CCLabelBMFont* m_versionNote = nullptr;
     // ONE line for everything Options changed (Avoid glitches, no section search, another search), red if
     // the search is an experiment and yellow otherwise, with an (i) button for what each costs.
@@ -709,7 +590,7 @@ protected:
                             || (m_facts.coins > 0 && !olderSolve(true).empty())) ? 1 : 0;
         // ...and one row kept for the line about what Options changed, which comes and goes with the
         // choices (it is one line however many of them there are, with an (i) button for the detail).
-        return std::max(unsolved, solved) + (m_facts.random ? 1 : 0) + 1;
+        return std::max(unsolved, solved) + (m_facts.random ? 1 : 0) + 1 + (tickrate::verified() ? 0 : 1);
     }
 
     cocos2d::CCLabelBMFont* makeNote(const std::string& text, const cocos2d::ccColor3B& color,
@@ -728,6 +609,7 @@ protected:
         using namespace cocos2d;
         m_facts = facts;
         m_levelId = level->m_levelID.value();
+        tickrate::refresh();   // the game may have been changed since the last level (another mod): the note below and the rate the solve passes on are this reading
         if (!PopupBase::init(kW, kH + kNoteRow * (float)std::max(0, noteCount() - 1)))
             return false;
         // ...and the stored solutions the version line is decided from.
@@ -819,16 +701,15 @@ protected:
         }
         // Options: Avoid glitches and the search, choices about how Solve searches, so the button
         // is only shown there. They keep the last Start's choices (saved values), like Coins.
-        m_glitch = savedGlitchMode();
-        m_secSolve = Mod::get()->getSavedValue<bool>("play-secsolve", true);
-        m_replayStep = Mod::get()->getSavedValue<bool>("play-replaystep", false);
-        m_search = std::clamp(Mod::get()->getSavedValue<int>("play-search", UI_SEARCH_DP), 0,
-                              UI_SEARCH_COUNT - 1);
+        readSettings();
+        this->schedule(schedule_selector(Popup::pollSettings), .25f);
         {
-            auto* spr = ButtonSprite::create("Options", "goldFont.fnt", "GJ_button_04.png", .55f);
+            // the game's own gear: it opens the mod's settings page
+            auto* spr = CCSprite::createWithSpriteFrameName("GJ_optionsBtn_001.png");
+            spr->setScale(.5f);
             m_optBtn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(Popup::onOptions));
             m_optBtn->setID("options-button"_spr);
-            ui::addChildAtPosition(m_buttonMenu, m_optBtn, Anchor::TopRight, ccp(-46.f, -22.f));
+            ui::addChildAtPosition(m_buttonMenu, m_optBtn, Anchor::TopRight, ccp(-16.f, -16.f));
         }
 
         // The promise the safety gate makes, where the choice is made (see botDriving).
@@ -860,6 +741,9 @@ protected:
         // A level already solved needs neither; solving it again with another version than the one
         // that did may still fail, and that is said instead (refresh fills it in).
         m_versionNote = makeNote("", kWarnYellow, "solved-version-note"_spr);
+        // The game's tick rate is not the 240 the solver was measured at (or could not be read): shown whatever else the level says.
+        m_tpsNote = makeNote(tickrate::verified() ? std::string() : "The game steps " + std::to_string(tickrate::kTicksPerSecondI) + " times a second, not 240 (or it could not be read): not verified, a solution is not guaranteed.",
+                             kWarnRed, "tickrate-note"_spr);
         // What Options changed narrows what a Solve can do on purpose (Avoid glitches, no section search),
         // or swaps the search for an experiment: one line for all of it, refresh words it, and an (i)
         // button says what each costs.
@@ -977,7 +861,8 @@ protected:
         m_optInfo->setVisible(optShown);
         m_optInfo->setEnabled(optShown);
         for (auto [label, show] :
-             {std::pair{m_rngNote, m_facts.random},
+             {std::pair{m_tpsNote, !tickrate::verified()},
+              std::pair{m_rngNote, m_facts.random},
               std::pair{m_optNote, m_mode == UI_MODE_SOLVE && optChanged},
               std::pair{m_versionNote, !older.empty()},
               std::pair{m_yellowNote, !solved && m_facts.newer && !m_facts.official},
@@ -1026,26 +911,29 @@ protected:
         showInfo("Solve options", v);
     }
 
-    // Options over the menu; its choices come back here as they are made.
+    // The Solve choices as the settings have them now.
+    void readSettings() {
+        m_glitch = savedGlitchMode();
+        m_secSolve = savedSecSolve();
+        m_replayStep = savedReplayStep();
+        m_search = savedSearch();
+    }
+
+    // The settings page opens over this menu; what is changed there shows in the menu's notes while it is still up.
+    void pollSettings(float) {
+        const int g = m_glitch, s = m_search;
+        const bool sec = m_secSolve, rs = m_replayStep;
+        readSettings();
+        if (g != m_glitch || s != m_search || sec != m_secSolve || rs != m_replayStep) refresh();
+    }
+
     void onOptions(CCObject*) {
-        if (m_mode == UI_MODE_REPLAY) {
-            Ref<Popup> me = this;
-            if (auto* o = Options::createReplay(m_replayStep, [me](bool on) { me->m_replayStep = on; })) o->show();
-            return;
-        }
-        if (m_mode != UI_MODE_SOLVE) return;
-        Ref<Popup> self = this;
-        auto* o = Options::create(m_glitch, m_search, m_secSolve, [self](int glitch, int search, bool secSolve) {
-            self->m_glitch = glitch;
-            self->m_search = search;
-            self->m_secSolve = secSolve;
-            self->refresh();
-        });
-        if (o) o->show();
+        geode::openSettingsPopup(Mod::get(), false);
     }
 
     void onStart(CCObject*) {
         if (!m_startBtn->isEnabled()) return;
+        readSettings();   // what the settings say at this moment is what the Solve uses
         g_uiMode = m_mode;
         g_uiCoins = m_coins;
         // Only a Solve asks; the choices themselves are kept for the next one either way.
@@ -1057,14 +945,6 @@ protected:
         g_uiArmedLevel = m_level.data();
         Mod::get()->setSavedValue<int>("play-mode", m_mode);
         if (m_facts.coins > 0) Mod::get()->setSavedValue<bool>("play-coins", m_coins);
-        if (m_mode == UI_MODE_REPLAY) Mod::get()->setSavedValue<bool>("play-replaystep", m_replayStep);
-        if (m_mode == UI_MODE_SOLVE) {
-            // The checkbox's old key keeps meaning "any glitch avoidance", for a downgrade.
-            Mod::get()->setSavedValue<int>("play-glitch-mode", m_glitch);
-            Mod::get()->setSavedValue<bool>("play-glitch", m_glitch != UI_GLITCH_OFF);
-            Mod::get()->setSavedValue<bool>("play-secsolve", m_secSolve);
-            Mod::get()->setSavedValue<int>("play-search", m_search);
-        }
         log::info("play menu: {} lv{}{}{}{}{} ({} coins in the level)", uiModeName(m_mode),
                   m_level->m_levelID.value(),
                   (m_mode != UI_MODE_NORMAL && m_coins) ? " with coins" : "",
@@ -1074,14 +954,52 @@ protected:
                   g_uiSearch != UI_SEARCH_DP ? std::string(", search ") + uiSearchName(g_uiSearch)
                                              : std::string(),
                   m_facts.coins);
+        // A Solve that stopped before it cleared left its deepest plan (resume_store.hpp): the player chooses at the level's start whether
+        // to go on from it. A saved one made under other settings, another mod version or another level string is dropped, and said so.
+        resumestore::g_uiContinue = false;
+        resumestore::g_uiLevelHash = m_mode == UI_MODE_SOLVE ? m_facts.hash : 0;
+        long long savedDeath = -1;
+        bool ask = false;
+        if (m_mode == UI_MODE_SOLVE && m_facts.hash != 0) {
+            const int id = m_level->m_levelID.value();
+            std::string why;
+            switch (resumestore::find(id, resumeKeyFor(id), savedDeath, why)) {
+                case resumestore::Found::Usable: ask = true; break;
+                case resumestore::Found::Stale:
+                    resumestore::discard(id);
+                    log::info("play menu: lv{} saved partial solution dropped ({} differ)", id, why);
+                    notify::show("gdsolver: a saved partial solution was dropped (" + why + " changed)", NotificationIcon::Info, 5.f);
+                    break;
+                default: break;
+            }
+        }
         // Close first: the game's onPlay may open an alert of its own (no song, high object
         // count), and that alert must not end up underneath this popup.
-        auto play = std::move(m_play);
+        auto play = std::make_shared<std::function<void()>>(std::move(m_play));
         m_started = true;
         this->onClose(nullptr);
-        g_passing = true;
-        play();
-        g_passing = false;
+        auto go = [play] { g_passing = true; (*play)(); g_passing = false; };
+        if (!ask) { go(); return; }
+        // Escape or the X cancels the Start: nothing is played, and what Start armed (the level's mode, the resume hash) is withdrawn.
+        const void* armedLevel = m_level.data();
+        const std::string text = "An earlier Solve of this level stopped before it cleared, at tick " + std::to_string(savedDeath)
+            + ".\nResume from that partial solution, or start over?\n"
+              "Resuming continues the same run:\nit is recorded as resumed, not as a cold solve.";
+        auto* pop = ResumePopup::create(text, [go, armedLevel](int answer) {
+            if (answer == 0) {
+                if (g_uiArmedLevel == armedLevel) g_uiArmedLevel = nullptr;
+                resumestore::g_uiContinue = false;
+                resumestore::g_uiLevelHash = 0;
+                log::info("play menu: the saved-partial question was cancelled; no Solve starts");
+                return;
+            }
+            resumestore::g_uiContinue = answer == 2;
+            go();
+        });
+        if (pop) {
+            pop->show();
+            if (!g_cfg.uiResume.empty()) pop->answerLater(g_cfg.uiResume);
+        } else { resumestore::g_uiContinue = false; go(); }
     }
 
     // Closed without Start (the X, Escape): a mode an earlier Start armed for this level -- one
@@ -1136,9 +1054,10 @@ $on_mod(Loaded) {
     g_uiMode = std::clamp(Mod::get()->getSavedValue<int>("play-mode", UI_MODE_NORMAL),
                           0, UI_MODE_COUNT - 1);
     g_uiCoins = Mod::get()->getSavedValue<bool>("play-coins", false);
+    playmenu::migrateSavedChoices();
     g_uiGlitchMode = playmenu::savedGlitchMode();
     g_uiGlitch = g_uiGlitchMode != UI_GLITCH_OFF;
-    g_uiSecSolve = Mod::get()->getSavedValue<bool>("play-secsolve", true);
+    g_uiSecSolve = playmenu::savedSecSolve();
     // The session reads g_uiSearch only after a Start, which sets it; the menu reads the saved
     // value itself. Left at the DP here, so nothing but a Start picks an experimental search.
     g_uiSearch = UI_SEARCH_DP;
@@ -1499,14 +1418,6 @@ class $modify(PlayMenuPreview, MenuLayer) {
         if (kind == "info2") { playmenu::showInfo("Search", playmenu::searchDetails()); return; }
         if (kind == "info3") { playmenu::showInfo("Hold Play to open this menu", playmenu::holdPlayDetails()); return; }
         if (kind == "info4") { playmenu::showInfo("Fixed replay step", playmenu::replayStepDetails()); return; }
-        if (kind == "optionsreplay") {
-            if (auto* o = playmenu::Options::createReplay(true, nullptr)) o->show();
-            return;
-        }
-        if (kind == "options") {
-            if (auto* o = playmenu::Options::create(UI_GLITCH_WAVE, UI_SEARCH_BEAM, false, nullptr)) o->show();
-            return;
-        }
         if (kind == "infolong") {   // a text longer than the window, to see the scroll and its bar
             auto v = playmenu::glitchDetails();
             for (auto s : playmenu::searchDetails()) v.push_back(s);
@@ -1518,11 +1429,11 @@ class $modify(PlayMenuPreview, MenuLayer) {
         // `press` leaves the saved choices alone: it is the player's route, not a layout photograph. `pressstep` is `press` with the
         // Replay form's Fixed replay step chosen first (the saved value the menu reads), to reach the option without a click.
         const bool press = kind == "press" || kind == "pressstep";
-        if (kind == "pressstep") Mod::get()->setSavedValue<bool>("play-replaystep", true);
+        if (kind == "pressstep") Mod::get()->setSettingValue<bool>("replay-fixed-step", true);
         if (!press) {
-            Mod::get()->setSavedValue<int>("play-glitch-mode", UI_GLITCH_WAVE);
-            Mod::get()->setSavedValue<bool>("play-secsolve", false);
-            Mod::get()->setSavedValue<int>("play-search", UI_SEARCH_BEAM);
+            Mod::get()->setSettingValue<std::string>("solve-glitch", uiGlitchName(UI_GLITCH_WAVE));
+            Mod::get()->setSettingValue<bool>("solve-section-search", false);
+            Mod::get()->setSettingValue<std::string>("solve-search", uiSearchName(UI_SEARCH_BEAM));
         }
         GJGameLevel* level = nullptr;
         bool mainLevel = false;

@@ -106,19 +106,60 @@ inline void resetInvocationState() {
     g_camyRest = -1e30; g_camyZoomSeed = -1.0; g_camyOffSeed = 0.0;
     g_camyBand = false;   // --camyband (cam_y_obs.hpp)
     dp::gdcam::g_camNoLive = false;   // --camynolive (cam_model.hpp)
+    dp::gdcam::g_camFloorGd = false;  // --camfloorgd (cam_model.hpp)
+    dp::gdcam::g_camFloorFresh = false;   // --camfloorfresh (cam_model.hpp)
+    dp::gdcam::g_camTpVoid = false;   // --camtpvoid (cam_model.hpp)
+    gdtrig::g_areaCentreCover = false;   // --areacentrecover (trigshadow.hpp)
+    gdtrig::g_touchOwnOff = false;   // --touchownoff (trigshadow.hpp)
+    gdtrig::g_touchCallLog = false;   // --touchcalllog (trigshadow.hpp)
+    gdtrig::g_shadowParticle = false;   // --shadowparticle (trigshadow.hpp)
+    gdtrig::g_collEvent = false;   // --collevent (trigshadow.hpp)
+    dp::gdev::g_evOrderKey = true;
+    dp::gdev::g_tapCountForm = false;
+    dp::gdtrig::g_countForms.clear();
+    dp::gdev::g_evCanon = false;   // --evcanon (game_event.hpp)
+    dp::gdev::g_evCanonCheck = false;   // --evcanoncheck (game_event.hpp)
+    dp::gdev::g_tapEdgeKey = false;   // --tapedgekey (game_event.hpp)
+    dp::gdev::g_lockXKey = false;   // --lockxkey (game_event.hpp)
+    dp::gdev::g_crossPendKey = false;   // --crosspendkey (game_event.hpp)
+    dp::gdev::g_lockXKeyParts = 3;   // --lockxkeyparts (game_event.hpp)
+    gdtrig::g_noopEditCover = false;   // --noopeditcover (trigshadow.hpp)
+    dp::gdcam::g_camNoGroupSpawn = false;   // --camnogroupspawn (cam_model.hpp)
+    dp::gdcam::g_camTouchRot = false;   // --camtouchrot (cam_model.hpp)
+    dp::gdcam::g_camStaticNoTarget = false;   // --camstaticnotarget (cam_model.hpp)
+    g_camTouchEnts.clear(); g_camTouchNew = 0; g_camTouchSpan = 0.0;
     g_camyObs.reset();
     g_camyLevel.clear(); g_camyEv = CamyPortalEv{}; g_camyStart = -1e30; g_camyStaticSeed.clear();
     g_gravToggle = true;
     g_portalObb = true;
     g_portalObbMode = true;
+    g_portalObbInv = false;
     g_obbScale = true;
     g_capHoldClass = false;
     g_capHoldPair = false;
     g_shadowSupply = true;
+    g_supSizePastRec = false;
+    g_supSizePastRecPlaced.store(0);
+    g_dashRingRot = true;
+    g_bigSecFrame = false;
+    g_tapMoverOn = true;
+    g_tapRandomUids.clear();
+    g_tslGroupSig = true;
+    g_shadowLoadCache = true;
+    g_tslKeepLayers = true;
+    g_hazRandomUnknown = false;
+    g_recLeadsMove = true;
+    g_anchorToggleMove = true;
+    g_anchorTogCount = false;
+    g_hazRandomUids.clear();
+    g_hazRandomSkipped.store(0);
+    g_shadowAreaYUid = -1;
+    g_areaYStats.reset();
     g_shadowSpiderJump = false;
     g_shadowDual = true;
     g_forceBoxOn = true;
     g_rotTouch = true;
+    g_rotRecBox = false;           // frames.hpp
     g_spiderNoExtCol = true;
     g_followTouch = false;
     g_tap2Max = 4;
@@ -126,6 +167,18 @@ inline void resetInvocationState() {
     g_areaAdd = true;
     g_touchOwnOff = true;
     g_tapDisarm = true;
+    g_touchVisited = false;
+    g_noStepMemo = true;
+    g_preShare = true;
+    g_worldMerge = true;
+    g_worldMergeCheck = false;
+    g_prevOwn = false;
+    g_lockXTick = false;
+    g_replayKeep = true; g_replayKeepCheck = false;
+    g_supView = false;
+    g_groupPar = true;
+    g_groupParCheck = false;
+    g_groupParBreak = false;
     g_nanSlopeDropped = 0;
     g_areas.clear();
     g_bigSecObjs.clear();
@@ -173,6 +226,10 @@ inline void resetInvocationState() {
     g_noColOneWay = true;
     g_noColStatic = true;
     g_recTouchGiven = false;
+    g_touchRetimeCause = true;
+    g_touchRetimeMixed = false;
+    g_mixedEvals = 0;
+    { std::lock_guard<std::mutex> lk(g_mixedMu); g_mixedStat.clear(); }
     g_statHoldRecBoxHits = 0;
     g_recTouch.clear();
     g_recTouchBit.fill(-1);
@@ -238,12 +295,18 @@ inline void resetInvocationState() {
     g_camXtrackRaw.clear();
     g_camFromFile = false;
     g_recLeadsN = 0;
+    g_recLeadsPast = 0;
     g_touchRecLeadsN = 0;
     g_lagFitDbg = false;
     g_touchEnteredGiven = false;
     g_touchEntered.clear();
     g_touchEnteredT.clear();
+    g_evPre.clear();
+    g_evRaised.clear();
+    g_evRaisedGiven = false;
+    g_evPreAnchor = std::numeric_limits<long long>::max();
     g_dynDbg = -1;
+    g_dynPosDumpT.clear();
     if (g_geoDumpF) std::fclose(g_geoDumpF);   // --geodump (dynamics.hpp): print only, per call
     g_geoDumpF = nullptr;
     g_geoT0 = 0;
@@ -291,6 +354,7 @@ inline void resetInvocationState() {
     g_hsMergeAudit = false;        // constants.hpp
     g_hsMergeDropped = 0; g_hsMergeDroppedDistinct = 0; g_hsMergeReplaced = 0; g_hsMergeReplacedDistinct = 0; g_hsMergeStored = 0;
     g_hsP22 = 1;                   // constants.hpp
+    g_spawnBySource = -1;          // constants.hpp
     g_traceContact = false;        // constants.hpp
     g_dynKillUids.clear();
     g_fixKillStale = 0;
@@ -309,6 +373,10 @@ inline void resetInvocationState() {
     g_rotQChanMask.fill(0);
     g_rotQChans = 0;
     g_rotQueue = false;
+    g_rotQGdArray = false;
+    g_rotNotInArray.clear();
+    g_rotSpawnOnly.clear();
+    g_rotSpawnType.clear();
     g_rotWatchLo = -1;
     g_rotWatchHi = -1;
     // --coindbg / --supdbg (removed) are set only when passed (cli.hpp), so one call's printout carried into
@@ -388,6 +456,27 @@ inline void resetInvocationState() {
     gdcol::g_slActCap = gdcol::kSlAct; gdcol::g_slPruneMargin = gdcol::kSlPruneMargin;
     g_spinSeed = false; g_seedSpinKnown = false; g_seedSpin = 0; g_seedSpinT = -1;
     g_seedHistT0 = -1;
+    g_shadowAreaXy0 = false;
+    g_noPlaceFormula = true;
+    g_noPlaceTurned = true;
+    g_p2GravBoth = true;
+    g_dualGravTouch = false;
+    g_ringLiveSize = true;
+    g_shadowRingObb = false;
+    g_incUEvents = true;
+    g_shadowFollowTrig = true;
+    g_shadowRandom = false;
+    g_shadowRingRefire = true;
+    g_supplyOnRec = true;
+    g_touchPlayerObb = true;
+    g_togQuiet = true;
+    g_tapNarrowGate = false;
+    g_touchQuiet = false;
+    g_touchQuietAreas.clear();
+    g_rotSpawnPre.clear();
+    g_supplyCentre = false;
+    g_shadowTimeCover = false;
+    g_shadowCamFire = false;
     g_shadowDashAge = false; g_seedDashAgeKnown = false; g_seedDashAge = -1; g_seedDashAgeT = -1; g_seedUnderUid = -1; g_seedUnderT = -1; g_seedUnderUid2 = -1; g_seedUnderT2 = -1;
     g_shGpUid.clear();
     g_startP2Left = 0;
@@ -443,6 +532,7 @@ inline void resetInvocationState() {
     g_camFrees.clear();
     g_followYs.clear();
     g_followSecObjs.clear();
+    g_followCellStickyUids.clear();
     g_zoomTrigs.clear();
     zoomCrossReset(0);
     // bands.hpp: the objrects header's own answer to "does this dump carry the
@@ -454,6 +544,7 @@ inline void resetInvocationState() {
     g_staticCamCol = false;
     g_staticCams.clear();
     g_anchorBandB = AnchorBandB{};
+    g_bandHoldPortal = true;
     g_flipHeadBoxes.clear();
     g_nojumpBoxes.clear();
     g_dashStopBoxes.clear();
@@ -516,6 +607,7 @@ inline void resetInvocationState() {
     g_twoBodyBirthMode = false;
     g_pinRows.clear();
     g_p2Taps = false;
+    g_tapByPlayer = false;
     g_p2TapPress = false;
     g_mustPress.clear();
     g_p2ReplayLvl.clear();
@@ -556,6 +648,27 @@ inline void resetInvocationState() {
     // triggers.hpp
     g_touch.clear();
     g_touchFollowObjs = nullptr;   // pointed into the last call's Level
+    g_touchFollowRigid = false;
+    g_followTouchBox = false;
+    g_pickupTok = true;
+    g_touchRootTok = true;
+    g_timelineAlone = false;
+    gdev::g_timelineForPlayer = false;
+    gdev::g_rootTokWant.clear();
+    g_startCount = true;
+    g_startCounts.clear();
+    g_warpOffChan = false;
+    g_gravLate = true;
+    g_uiObjects = true;
+    gdtrig::g_ordKeyedX = false;
+    gdtrig::g_chanDirPlain = true;
+    g_rotQDirPlain = true;
+    gdtrig::g_tpRespawn = true;
+    gdtrig::g_tpResetSkip = true;
+    g_uiUids.clear();
+    g_uiDropped = 0;
+    g_noActChain = false;
+    g_followKey = false;
     // ...and the per-box move length derived from it. Built beside g_touch in
     // cliMain, so it is cleared beside g_touch here: left behind, the next
     // level in a one-session run keys its states against the PREVIOUS level's
@@ -583,6 +696,7 @@ inline void resetInvocationState() {
     // carried would be a sum over calls wearing one call's name.
     g_keyCensus = false;
     for (int b = 0; b < kTouchBits; ++b) g_keyCount[b].store(0);
+    g_btnObsLayers = 0; g_btnObsStates = 0; g_btnObsWith = 0; g_btnObsExtra = 0; g_btnObsLayersSplit = 0;   // KEYOBS (search_key.hpp)
     // ...and the search census and the twin skip (search_census.hpp). Their tallies live in
     // cliMain; only the switches are global.
     g_searchCensus = 0;
@@ -598,6 +712,8 @@ inline void resetInvocationState() {
     g_inputGrid = 0;
     g_gridGroundPress = false;
     g_gridGroundPressCube = false;
+    g_gridRingPress = false;
+    g_gridRingFreed = 0;
     g_gridMap.clear();
     // ...and the per-coin closest approach, for the same reason: a second solve
     // in one process would otherwise report the first one's nearest miss.
@@ -618,7 +734,7 @@ inline void resetInvocationState() {
     // declaration says "zero before it runs"; this is what makes that true on
     // the second call.
     g_trigTotal = g_trigRelevantN = g_trigKept = g_trigDroppedRelevant = 0;
-    g_trigDroppedBehind = g_trigDroppedAhead = 0;
+    g_trigDroppedBehind = g_trigDroppedAhead = 0; g_trigDroppedOrbObjs.clear(); g_trigDroppedAheadObjs.clear();
     g_trigMaxKeptX = 0.0;
     g_trigFirstAheadX = 1e300;
     g_trigReported = TouchMask{};

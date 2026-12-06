@@ -105,6 +105,8 @@ inline bool ringJump(ButtonsBody& b, GObj* ring, const ButtonsHooks& hk) {
     P.u8(bo::RingJumpRelated, 1);
     if (b.usedRings) b.usedRings->insert(ring->uid);
     noteFired(c.fireOrder, ring->uid);
+    gdev::noteOrbEvents(c.gameEvents, ring->uid, ty);   // GD Win 2.2091 ringJump: calls at 0x4f7123 / 0x4f7153 precede spiderTestJump at 0x4f7265.
+    // Native listeners spawn synchronously here (0x33ac80 -> 0x322370 -> 0x3227a0); the DP feeds these tokens in the next layer, so this search cannot yet see their immediate geometry changes.
     P.u8(ty == 0x24 ? bo::SlotB : ty == 0x2e ? bo::SlotC : bo::SlotA, 1);
     if (b.touch) b.touch->remove(ring->uid);
     if (classA) P.u8(bo::Rf, 1);
@@ -129,10 +131,10 @@ inline bool ringJump(ButtonsBody& b, GObj* ring, const ButtonsHooks& hk) {
         if (hk.teleportPlayer) hk.teleportPlayer(c, ring); else hookCount(c, 2003);
         P.u8(bo::S, 0);
     } else if (ty == 0x2b) {
-        // the spider orb (ringJump 0x4f6f50, the 0x2b arm): gravity is flipped to the orb's facing (isFacingLeft for a turned frame, isFacingDown otherwise), then spiderTestJump
+        // ringJump (2.2091 0x4f725d) calls PlayerObject::flipGravity directly, not the layer's dual flip.
         {
             const bool facing = P.u8(po::Sideways) ? objFacingLeft(*ring) : objFacingDown(*ring);
-            if (facing != (P.u8(po::Upside) != 0)) flip();
+            if (facing != upside) playerFlipGravity(c, facing, true);
         }
         const bool ok = hk.spiderTestJump ? hk.spiderTestJump(c, ring) : true;
         if (ok) P.u8(bo::H, 0);

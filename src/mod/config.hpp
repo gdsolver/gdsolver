@@ -95,6 +95,8 @@ struct Config {
     // texts), options, menu (the Solve menu for cfg level / levelfile, with Options set to something other than the defaults) -- so a layout can be looked at without playing to it.
     // `press` is the other use: the menu for that level with Start pressed in the mode cfg `uimode` names (1 Replay, 2 Solve), the player's route minus the clicks.
     std::string uiShow;
+    // cfg `uiresume=esc|over|resume` (diagnostic, default none; `go` is still read as `resume`): the saved-partial question (hooks_playmenu.cpp, ResumePopup) is answered 5 s after it shows, as Escape, `Start Over` or `Resume` would.
+    std::string uiResume;
     // cfg `replaypanel` (0 off, 1 the whole path -- the default --, 2 its last stretch; 3 is read as 1; the replay-panel key goes
     // round full -> recent -> off whatever this says): GD's own record of the deepest verified attempt, with the plan the solver's
     // latest search found joined on from its anchor (the walk the model made of it, in another colour), played in the free
@@ -272,6 +274,9 @@ struct Config {
     // row whose band moved by more than kOffBoardTpDy at either edge while the player did not -- a
     // cutscene's zoom rewrites GD's band around the camera (see offBoardTick).
     bool offBoardBand = true;
+    // cfg `offboardstand` (on by default since 2026-12-01; 0 = off): the off-board credit is dropped when the same flight, before it
+    // dies, stands on something inside the band again -- it had not left the level (see offBoardTick).
+    bool offBoardStand = true;
     // cfg `dpadaptivehorizon` (needs dpstephorizon): choose the next plan length from where the
     // game ended the last one. Killed within the step of its anchor = the model is wrong here, plan
     // the step; alive past it = the model is right here, plan the level. Always on since the flag clean-up.
@@ -307,6 +312,12 @@ struct Config {
     // at the same tick at 40,000). The tiers did carry SubZero 4003 and two custom levels to the
     // end in runs without a section solve -- which is what an A/B with this off has to answer.
     int dpCapTiers = 1;
+    // cfg `dpbandwin` (default 0 = off; N > 0 = on): a ladder search that starts N ticks or more before the wall reads the recorded camera band (--bandtrack) only for N ticks past its own anchor. The
+    // recording is the camera of the route the run flew; dp reads it as truth for every route up to --bandtrackend (bands.hpp), so a search from a far-back anchor that takes another lane is moved into the
+    // recorded lane's band the moment the recording says the band changed. On a custom level the recording (a decoy lane) says 150..450 from t=22766, the true lane's states (y 820) were put at y 440 there, and
+    // the "SOLVED" tail from t0=18484 was a plan for a state GD never has (the same plan, replayed, dies 17,000 ticks later). With the track cut at t0+3600 the same search's tail replays to the goal in
+    // the model tick for tick, and GD clears it.
+    int dpBandWin = 0;
     // cfg `dpsectierfirst` (on by default since 2026-10; 0 = off): when the ladder finds no anchor,
     // the wall goes to a section solve before the capacity is raised (escalate() in repair.hpp) --
     // one window per escalation, each further back, as autoFire draws them -- and only a wall none
@@ -441,6 +452,9 @@ struct Config {
     // wall at t=30794 took three ladder jobs (56, 286 and 112 s at the same anchor), a section solve and a size probe
     // before the speed question was asked, and it was answered in 15 s -- 6 iterations, 56% of the 1265 s wall.
     bool dpSpeedFirst = true;
+    // cfg `dpneedgmod` (on by default; 0 = off; needs dpneedspeed): the speed question's other half. A gravity factor the plan took by touching a gravity trigger (m_gravityMod, AnchorRow::gmod) and carries to the wall is asked about like
+    // a speed change: a search from just before the change must not cross the wall's x with that factor (dp --needgmod x:!<mod>), i.e. is there a way over the wall that does not take it (repair.hpp speedArm).
+    bool dpNeedGmod = true;
     // cfg `dpsecchain` (on; 0 = off; needs dpsecauto): a wall right behind the pin -- the splice died
     // within kAutoCreep ticks of its end, which leaves the ladder nothing to plan with -- doubles
     // the next window's margin, and doubles it again for each such wall in a row (up to 8x).
@@ -539,6 +553,10 @@ struct Config {
     // a clock. Spent, the loop's further rungs there are refused and the fixup loop carries on
     // (repair.hpp g_secEpisodeWork).
     double dpSecWallBudget = 0.0;
+    // cfg `dpsecexhaustskip=N` (0 = off): after N section-solve rungs in a row that found nothing inside one wall episode, the loop's further rungs at that wall are refused and the fixup loop carries on
+    // (repair.hpp g_secEpisodeMisses). N = 2 because the c30/c31 coldlogs, replayed backwards, show 36 rungs skipped (1,398 s) with no SOLVED among them at N = 2, while N = 1 would have skipped 9 SOLVED rungs
+    // (587 s). That number was picked on the same logs, so it is a starting value for the cold on/off, not a measured one.
+    int dpSecExhaustSkip = 0;
     // cfg `dpunseenfirst` (off): when the rent first asks for a section solve and the search has
     // not been told to enter the doors whose effect it has not seen (repair.hpp g_needUnseen), the
     // loop turns that on and plays one more round instead; a wall that still holds then gets its
@@ -607,6 +625,16 @@ struct Config {
     // cfg `stagebreak=<n>` (test only, 0 = off): the plan one piece hands the next keeps its first n inputs -- a
     // hand-off that parts from the clearing flight on purpose, to see that the check says so.
     int stageBreak = 0;
+    // cfg `stageauto=<n>` (off at 0): the pieces' cuts are chosen from the level's own data, with no x given: n pieces (the last being the level itself), the n-1 cuts at the quantiles of the
+    // level's weight along x (level_slice.hpp, "automatic cuts"), each then moved to a safe x by stagecutcheck. `stageautoobjs=<m>` (0 = unused): about m weighted objects to a piece instead (the piece count
+    // is the total over m, rounded up). `stageautometric=<k>`: the weight -- 0 = the objects the slice kept (a placeholder is not one), 1 = equal px of x. A cfg stagecuts, when given, wins.
+    int stageAuto = 0;
+    int stageAutoObjs = 0;
+    int stageAutoMetric = 0;
+    // cfg `stageautogate=<N>` (default 42000, 0 = the gate is closed): with no stagecuts and no stageauto given, stageauto=4 is in force when the slice keeps at least N objects (the cut's census,
+    // objects less the ones the run cannot depend on -- the number slicemin is measured against). N sits between the largest level of the official set and the README's Extreme Demons that clear in one
+    // pass (34,417 kept) and the one that does not (49,623). The log says whether the gate was open and why (level_slice.hpp, "automatic cuts").
+    int stageAutoGate = 42000;
     // cfg `slicecount=1`: print what the cut would remove and end the session without solving
     // (a census of levels against the threshold).
     bool sliceCount = false;
@@ -621,6 +649,9 @@ struct Config {
     // can only act on what the run cannot depend on -- movers outside the relevant groups and
     // cosmetic triggers (slice.hpp). A run that takes coins keeps them all (level_slice.hpp maybeSlice).
     bool sliceTriggers = true;
+    // cfg `slicealiasgroups` (on by default; 0 = off): an object read as a position through one of its groups makes
+    // every group it is in relevant to the cut, so a trigger that moves it through another group is kept (slice.hpp).
+    bool sliceAliasGroups = true;
     // cfg `sliceuids` (on; 0 = off): an object the cut leaves out is replaced in its place by a
     // placeholder that takes the same uids, so the copy numbers its objects as the level does
     // (slice.hpp "HOLDING THE UIDS"). Off removes it, which renumbers every object after it.
@@ -781,6 +812,10 @@ struct Config {
     // rotseed: line, marked queue=withheld, and gets no --rotqueue. The A/B arm for
     // whether the queue in the search is what an lv22 run piles up on.
     bool dpRotSeedAnchor = true;
+    // cfg `dprotseedhead` (default off, needs dprotseed): the first solve, from the level's start, gets the queue too (--rotqueue --startrotq 0,0). There the
+    // seed needs no recording: nothing is spent, the active channel is 0 and no channel is reversed (rotateGameplay and the restores are the only writers
+    // of the layer's direction bytes). Without it the first search cannot switch a channel, so it never plans past a Teleport of another one.
+    bool dpRotSeedHead = false;
     // cfg `dpswingpending`: an anchor taken on the tick a SWING's press takes effect carries
     // the pending flip in --start's 16th field (see swingPendingAt in repair.hpp). On since
     // v0.1.4; always on since the flag clean-up.
@@ -924,6 +959,12 @@ struct Config {
     // Default on since 2026-10-14: one-session colds, off -> 3, moved iterations only down (one coin run
     // 53 -> 20, the official last level 18 -> 16, two more by 2-4) and left every other level as it was.
     int dpModelReanchor = 3;
+    // cfg `dpmrhorizon=<ticks>` (default 0 = off): the search a re-anchor round (modelReanchor above) starts from the model's state may
+    // go this many ticks past the round's death and no farther. Without it the call keeps the base call's horizon, the rest of the level: on
+    // a custom level (r5 run 2026-12-03) each rung past the first took 165-234 s to carry the frontier from t=21,100 to t=40,761
+    // while its own walk died where the replay had, at t=21,152, and no rung was taken -- 529 + 234 s of a 1,205 s run. A rung is taken
+    // when its walk gets past the death, which a search to death + <ticks> shows as well.
+    int dpMrHorizon = 0;
     // (cfg `dpspentorb` is gone: dp --spentorb, the rings this attempt fired before t0, is passed
     // to the anchored solves and the fixup resims always since 2026-09-26. Without it an anchored
     // model re-fires a ring GD spent just before t0 -- an old custom level, six kitref
@@ -958,6 +999,12 @@ struct Config {
     // or a comma list of cube,ship,ball,ufo,wave,robot,spider,swing. In-process the port reads its objects from the level table the model
     // loads (g_levelCsv) and forceblocks.txt from --forceids. Nothing seeds it from the game's image yet: every anchor is a model seed.
     std::string dpShadowStep = "all";
+    // cfg `dpcamfloor=1` (off): every solver call takes dp's --camfloorgd (the camera's left floor of 15 only where the game applies it), and a call whose plan will be flown on the first attempt after
+    // the level was loaded takes --camfloorfresh as well (repair.hpp camFloorFreshNext).
+    bool dpCamFloor = false;
+    // cfg `xtrackcampos=1` (off): the camL column of --xtrack and --camtrack is the camera position the layer keeps (+0x410, the one a screen-centred Area's centre is built on) instead of the drawn
+    // layer's -x / zoom, which also carries the camera shake. Windows (2.2091) offset; elsewhere the layer's place as before.
+    bool xtrackCamPos = false;
     // cfg `trigshadow` (ON by default; `trigshadow=0` is the off arm): the trigger shadow and its supply -- dp --trigshadowlive @DATA@,@DATA@ --trigshadowevents
     // --trigshadowopts all,cammodel=@DATA@/levelstr.lvl,scale=@DATA@/levelstr.lvl,camlock,screen,settings --trigshadowworld --trigsupply-all --trigsupplytake --trigsupplycam --trigsupplyarea --camyband -- put at the front of the dp's arguments by loadConfig
     // (session.hpp) for a solving session. It also makes the mod write what the shadow reads (trigext.txt, stopdump.txt / areaeffect.txt, areatargets.txt,
@@ -973,6 +1020,16 @@ struct Config {
     // iterations) where the shadow-less default needed 21. With the parent chosen among the timelines that hold this group's own touch history
     // (trigshadow_live.hpp group()) the official 22 levels clear in 18 iterations with it on against 26 off (lv19 1 vs 4, lv22 10 vs 16).
     bool trigShadow = true;
+    // cfg `dpevpre` (on; dpevpre=0 is the off arm): record every ring / pad firing of player 1 outside dual and pass the ones before an anchor to dp (--evpre), whose replay of the trigger timeline up to the anchor raises their game events. Without
+    // it no firing before an anchor reaches an Event trigger's chain. Player 2's firings are not handled.
+    bool dpEvPre = true;
+    // cfg `dpevraised` (on; dpevraised=0 is the off arm): record every game event an Event trigger of the level listens for, from any source (ringseed::g_events), and pass the ones before an anchor to dp
+    // (--evraised), which raises them in its replay of the trigger timeline instead of --evpre's ring / pad firings. Without it an anchored call's timeline never hears a mode portal's, a landing's or a
+    // gravity flip's event raised before the anchor: a custom level's spikes, switched off by an Event trigger on a cube portal, stayed on in every call anchored past the portal.
+    // What it covers, and what it does not: only the events raised BEFORE the anchor, and only the raises for material 0 and player 0. The search past the anchor still raises ring, pad and mode portal
+    // events alone (no landing, jump or gravity events); do not read this record as widening that, or as covering raises that carry a material or a player. If a level that goes through a checkpoint or
+    // replaykeep differs between the arms, compare the --evraised payload of the same anchor in both and check the replayed content with replaykeepcheck.
+    bool dpEvRaised = true;
     // The shadow's arguments and the data it reads (stopdump / trigext / areatargets / levelstr) belong to a session that solves, and to a plain replay that writes
     // the loop's resim arguments (cfg anchorsweep): anchors_sweep.txt is "what the loop would pass", and the loop passes the shadow's arguments.
     bool shadowOn() const { return trigShadow && (dpSolve || anchorSweep > 0); }
@@ -1148,6 +1205,31 @@ struct Config {
     // reason in the wall key -- `self/coin<uid>/...` for a coin the attempt cannot get, `self/<why>/.../s<section>` for the others -- instead of the dummy uid 1
     // every one of them shares, which put two different coins' cuts, thousands of ticks apart, at one wall.
     bool wallKeySelf = true;
+    // cfg repeatonly (default off; 1 = on): checkPhantom's force on the count of deaths at one wall (sameDeaths >= 8) is left out, and only a deterministic repeat
+    // (repeatSame: the same plan, the same death tick as an earlier round) forces it. T220 O3: the count reaches 8 on some custom levels without a repeated plan.
+    // MEASURED (2026-11-26, one machine, one run at a time): a custom level whose count reaches 8 with no repeated plan (keys u2459 / u3320, N = 8 to 11) clears with the
+    // count in 80 iterations and 1,300 s, and with cfg repeatonly=1 in 94 iterations and 1,431 s (the phantom check is then never forced there: 8 phantom lines against 0). The
+    // count is therefore evidence the loop uses, not a stand-in for repeatSame, and stays: eight deaths at one wall key is how the loop learns that a box the plan keeps dying on is not
+    // the model's to plan through. Off on the official 22 levels (with and without coins) and Grief changes nothing: [repeat8] never prints there.
+    bool repeatOnly = false;
+    // cfg repeatgrow (default off; 1 = on): a round that is a deterministic repeat (repeatSame: the same plan died on the same tick as the round before) and that the loop would credit as "deeper" is the
+    // same wall again, not progress. A closed void run (cfg voidband) moves the depth to beat back to where the run began, so the same death at the same tick is "deeper" every round, the backoff goes back to
+    // the base each time, and every round re-runs the same anchors on the same inputs for the same answer (29 rounds of about 16 s at one tick, backoff 6 throughout). With the cfg the round is
+    // treated as a creep: the backoff grows as it does for a death that gained nothing, and nothing that was turned on for the wall is given back.
+    bool repeatGrow = false;
+    // cfg stallfixed (default off; 1 = on): the stall guard ends an attempt whose stillness is a fixed point (hooks_gamelayer.cpp, T220 O5) without waiting out the 3000 ticks.
+    bool stallFixed = false;
+    // cfg stallproofcheck (default off; 1 = on; observation only): every still tick the strict fixed point of the stall guard is tested (the plan has no input left, no delayed Spawn,
+    // group command, move node, dynamic move or timer is waiting, and the player and every object's position, rotation, scale and toggle byte are those of the tick before). When it
+    // first holds, the attempt runs on as without the flag and any later change of that state is printed as a VIOLATION: the proof would have ended an attempt that still had a future.
+    bool stallProofCheck = false;
+    // cfg stallproof (default on; 0 = the off arm, the old rule): a count of still ticks (3000) does not end an attempt; only the strict fixed point above does (the end
+    // sequence's 300 and the overlong bound are unchanged; it takes precedence over stallfixed, whose looser fixed point then ends nothing). A level can rightly hold the
+    // player still for longer than 3000 ticks while it prepares (a custom level whose spawn loop teleports the player back every tick for 5,550 ticks was ended at every
+    // attempt). A stillness that cannot be proven runs to the overlong bound.
+    // MEASURED (2026-12-02, one machine): the official 22 in one session clear with the same [fp] lines on and off; the proof ends the one stillness among them. On that custom
+    // level the loop gets from 1% (no plan) to x 29089 in 1800 s, without clearing it.
+    bool stallProof = true;
     // cfg voidcredit (default off): a closed void run that also wedges credits the tick it began as the depth to beat (repair.hpp,
     // voidCredit): GD flew the plan alive to there, and a wedge never ranks, so without it the loop rewinds past that ground.
     bool voidCredit = true;   // on by default (release flags, 2026-10-17); cfg voidcredit=0 is the off arm
@@ -1161,6 +1243,9 @@ struct Config {
     // ranks that flight above every honest death -- lv22 (11-04): an upside-down ball at t=3069 flew to y=3680 and died at t=3468; the next plan, a real route
     // that died at t=2994 on a model hole, lost to it, the loop rewound to the sky plan and stalled. Like a wedge it never ranks.
     bool skyDeath = true;   // on by default (a custom level: 9 repairs and no clear in 1200 s without it, cleared in 144 s with it; 2026-11-24)
+    // cfg skydeathkeep (off): a repeated ceiling death with no plan to go back to leaves the deepest slot filled (the key stays out of the ranking). Emptied, the slot reads as "no verified plan" and every
+    // section solve of the run is refused: a custom level whose first flight dies at the ceiling gave up with none asked.
+    bool skyDeathKeep = false;
     // cfg stallbound (default off): the 40,000-tick "an attempt that never ends" bound grows to the level's length at the slowest speed
     // (hooks_gamelayer.cpp). One custom level runs ~52,000 ticks, and every plan alive at 40,000 was put down as a death.
     bool stallBound = true;   // on by default (release flags, 2026-10-17); cfg stallbound=0 is the off arm
@@ -1753,7 +1838,7 @@ inline cocos2d::CCRect peekObjectRect(GameObject* o) {
 #endif
 }
 // ...and GameObject::getOrientedBox() (the pobb line) rebuilds the OBB the same way and clears m_isOrientedBoxDirty: peekOrientedBoxCorners reads the 4 corners and puts the same state back
-// (measured 2026-10-31 on w_86407629_37350, an OBB-heavy window: with peekObjectRect alone, hitboxtrace=1 still left the shadow's IDENTICAL at tick 37481, byte +0x369).
+// (measured 2026-10-31 on w_<custom>_37350, an OBB-heavy window: with peekObjectRect alone, hitboxtrace=1 still left the shadow's IDENTICAL at tick 37481, byte +0x369).
 inline bool peekOrientedBoxCorners(GameObject* o, std::array<cocos2d::CCPoint, 4>& corners) {
 #if GEODE_COMP_GD_VERSION >= 22090
     OBB2D* obb = o->m_orientedBox;
@@ -1792,6 +1877,7 @@ inline bool g_injecting = false;
 // grounded jump, rings, taps -- ten of them), so it reads 0 while the button is
 // still down. A gate on "is the player pressing" has to read this one.
 inline bool g_btnDown = false;
+inline bool g_btnDown2 = false;   // player 2's jump button as the game was last told (the anchor row's btn2)
 inline std::chrono::steady_clock::time_point g_attemptStart;
 
 // The human takeover's state (the record writing is mod/takeover.hpp). Here, ahead of everything
@@ -2070,6 +2156,8 @@ constexpr double ENDZONE_KILL_AFTER_SEC = 10.0;
 // Measure the drift between the song and game time (cfg `syncprobe=1`). Emits real time, game
 // time (tick/240), GD's own attemptTime and FMOD's song position side by side
 inline bool g_syncProbe = false;
+// cfg `endprof=1` (off; print only): what the end of a session costs, segment by segment, as one `endprof:` line in result.txt (session.hpp EndLap). Measures; moves nothing.
+inline bool g_endProf = false;
 // Record switch (touch trigger) contacts (cfg `trigtrace=1`)
 inline bool g_trigTrace = false;
 // autorun.cfg keys removed in a release clean-up that this session's file still names
@@ -2139,7 +2227,7 @@ constexpr size_t kRandomSeedOff = gdoff::kLayerRandomSeed;   // GJBaseGameLayer:
 inline long long g_rngDrawnInReset = 0;     // resets whose trigger seed was drawn before rngfix
 // cfg `rngearly` (ON by default since 11-07, with the built-in seed kRngEarlySeed; `rngearly=0` = off, `rngearly=N` = on with N as the seed). Off: the pin below at the end of the reset only, exactly as before. On: PlayLayer::resetLevel (22091) writes the clock seed and then goes on to fire the attempt's start triggers inside the same call, so
 // a trigger that draws at the start of an attempt (a spawn chain with a delay variance, a Random at x = 0) used the clock-seeded stream and only the draws after the reset were pinned: two pinned flights of
-// one plan then differed (c149392134: 22 of 7,159 trigger uids fired at other ticks, and `rngfix: trigger seed drawn inside a reset 1 times`). The pin is therefore also written right after the seed
+// one plan then differed (c<custom>: 22 of 7,159 trigger uids fired at other ticks, and `rngfix: trigger seed drawn inside a reset 1 times`). The pin is therefore also written right after the seed
 // write, from UILayer::toggleMenuVisibility, which resetLevel calls straight after storing the seed (0x518f22 area of the 22091 resetLevel; nothing draws between the two). The end-of-reset pin
 // The end-of-reset pin stays: it rewinds the stream to 0 for everything AFTER the reset exactly as before, so a level whose in-reset draws do not matter keeps its outcomes (a custom level: three flights
 // identical before the early pin existed). A first version made the end pin skip the reset the early pin served; the stream then ran on from the in-reset draws, every later draw moved by their
@@ -2225,6 +2313,25 @@ inline long long g_attemptAutoCount = -1;      // the pin the level entry chose 
 // updateCountForItem keeps the persistent copy at the item's last value (0x36cc30), so without this a death hands the next attempt
 // the value it died with. Decided at every level entry, like g_attemptAutoCount.
 inline bool g_attemptAutoKeeps = false;
+// cfg `attemptprelude=1` (off: 0; needs the attempt pin on, i.e. a level attemptauto pins with its kept items): a level that opens only after a first attempt that dies at once (Item Persistence: the
+// first attempt writes an item the later ones need) cannot be played with every attempt started as the first -- every flight dies on tick 1 (a custom level, 12-05). With this on the kept items the first attempt
+// left are taken ONCE (the first transfer that meets a non-empty kept table) and put back at every later transfer in place of the pin's skip, so every flight starts as the second attempt of a session whose first
+// attempt was empty -- the world py/seqify.py's one-empty-prelude replay (`attempt=1` + `until=1`) plays in. Only right for a level whose first attempt dies at once whatever the input; the cfg is the
+// operator's claim, nothing here checks it.
+inline int g_attemptPrelude = 0;
+inline int g_attemptPreludeCfg = 0;           // what the cfg line said (the level entry puts g_attemptPrelude back to it)
+// cfg `attemptpreludeauto` (1 = on, the default): the loop turns attemptprelude on by itself for a level the pin cannot start. Under the pin (g_attemptAutoKeeps) the FIRST TWO deaths of
+// the level are both on tick 2 or earlier (before any input can matter: the spawn kills), so the level cannot be played with the kept items dropped; from the second such death on every
+// attempt starts as the second of a session whose first attempt was empty (attemptprelude=1, the snapshot is taken at the next transfer). A death after tick 2 before that ends the watch for
+// the level (a level that gets past tick 2 is not this one), and a tick-2 death AFTER the switch puts it back off (the kept items do not help: nothing is gained, the pin as it was).
+// Nothing changes for a level that gets past tick 2 on its first two deaths, i.e. every level that can be solved today.
+inline bool g_attemptPreludeAuto = true;
+inline bool g_preludeAutoOn = false;       // the switch above has been made (this level)
+inline bool g_preludeWatchDone = false;    // the watch is over for this level (switched, given up, or the level got past tick 2)
+inline int g_preludeTinyDeaths = 0;
+inline bool g_preludeHave = false;
+inline std::vector<std::pair<int, int>> g_preludeKept;
+inline long long g_preludeRestores = 0;
 inline long long g_attemptReadsPinned = 0;    // attempt-count reads answered as on attempt 1 (or as k)
 inline long long g_attemptReadsSeen = 0;       // attempt-count reads this session (first 20 printed)
 inline long long g_persistTransfersSkipped = 0;   // kept-item copies not made

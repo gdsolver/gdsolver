@@ -300,7 +300,9 @@ def wipe(worker_id: int) -> None:
                  "dp_fixups.txt", "dp_fixups_noop.txt", "dp_groups.txt",
                  "dp_groups_deep.txt", "dp_band.txt", "grouptrace.txt",
                  "grouptrace_last.txt", "trace.csv", "dump.csv", "result.txt",
-                 "plan_in.txt"):
+                 "plan_in.txt", "collblocks.txt",
+                 # written only by a level with an Edit Area / under cfg areavar=1, or only with the shadow on, and read by the shadow
+                 "areaedit.txt", "areavar.txt", "areaeffect.txt", "areatargets.txt"):
         try:
             (d / name).unlink(missing_ok=True)
         except OSError:

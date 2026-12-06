@@ -32,13 +32,15 @@ _TOGGLES: dict[int, list[dict]] = {}
 _WAVE, _SPIDER = 4, 6
 
 
-def queue(level: int, exe: Path, level_data: Path) -> list[dict]:
-    """dp's queue for `level`, in consumption order per channel. [] = none."""
-    if level in _QUEUE:
-        return _QUEUE[level]
+def queue(level: int, exe: Path, level_data: Path, gd_array: bool = False) -> list[dict]:
+    """dp's queue for `level`, in consumption order per channel. [] = none. `gd_array` is dp's --rotqgdarray: the entries GD's crossing
+    array does not hold (touch triggered, or spawn triggered and in no group) carry "skip", and the order is dp's under that flag."""
+    if (level, gd_array) in _QUEUE:
+        return _QUEUE[(level, gd_array)]
     rg = level_data / f"rotgameplay_lv{level}.txt"
     out: list[dict] = []
     touch = _touch_boxes(level_data / f"objrects_lv{level}.txt")
+    skipped = _not_in_array(level_data / f"objrects_lv{level}.txt") if gd_array else set()
     if rg.exists():
         exact: dict[int, tuple[float, float, int]] = {}
         lines = rg.read_text(encoding="utf-8-sig", errors="replace").splitlines()
@@ -53,6 +55,8 @@ def queue(level: int, exe: Path, level_data: Path) -> list[dict]:
             argv = [str(exe), str(level_data / f"objrects_lv{level}.txt"),
                     "--rotgameplay", str(rg), "--rotqueue", "--rotq64",
                     "--out", str(Path(td) / "probe"), "--horizon", "1"]
+            if gd_array:
+                argv.append("--rotqgdarray")
             trig = level_data / f"triggers_lv{level}.txt"
             grp = level_data / f"objgroups_lv{level}.txt"
             if trig.exists() and grp.exists():
@@ -75,8 +79,8 @@ def queue(level: int, exe: Path, level_data: Path) -> list[dict]:
                 out.append({"ch": ch, "uid": uid, "px": px, "py": py,
                             "swarm": int(m.group(2)), "swch": int(m.group(3)),
                             "chanOnly": int(m.group(4)), "gnddir": int(m.group(5)),
-                            "id": oid, "touch": tch[0], "hw": tch[1], "hh": tch[2]})
-    _QUEUE[level] = out
+                            "id": oid, "touch": tch[0], "hw": tch[1], "hh": tch[2], "skip": int(uid in skipped)})
+    _QUEUE[(level, gd_array)] = out
     return out
 
 
@@ -101,6 +105,28 @@ def _touch_boxes(path: Path) -> dict[int, tuple[int, float, float]]:
             out[int(c[i_uid])] = (int(float(c[i_t])), float(c[i_w]) * 0.5, float(c[i_h]) * 0.5)
         except ValueError:
             continue
+    return out
+
+
+def _not_in_array(path: Path) -> set[int]:
+    """The uids of the 2899 / 2900 that are touch triggered, or spawn triggered and in no group (dp level_loader.hpp g_rotNotInArray)."""
+    if not path.exists():
+        return set()
+    lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    if not lines:
+        return set()
+    hdr = lines[0].split(",")
+    try:
+        i_id, i_g, i_uid, i_t, i_s = (hdr.index(n) for n in ("id", "groups", "uid", "touch", "spawn"))
+    except ValueError:
+        return set()
+    out: set[int] = set()
+    for ln in lines[1:]:
+        c = ln.split(",")
+        if len(c) <= max(i_id, i_g, i_uid, i_t, i_s) or c[i_id] not in ("2899", "2900"):
+            continue
+        if c[i_t] == "1" or (c[i_s] == "1" and c[i_g] == "0"):
+            out.add(int(c[i_uid]))
     return out
 
 
@@ -181,7 +207,10 @@ def seed_for(rows: dict, t0: int, q: list[dict], level: int = 1) -> tuple[str, s
             lst = by[chan]
             k = ptr[chan]
             sk = []
-            while k < len(lst) and not _visible(lst[k]):
+            while k < len(lst) and (not _visible(lst[k]) or (lst[k].get("skip") and not _near2(lst[k], x, y))):
+                if lst[k].get("skip"):   # not in the game's array (--rotqgdarray): neither spent nor passed over
+                    k += 1
+                    continue
                 if lst[k]["swarm"]:
                     return ("ambiguous", f"channel {chan} switched by unseen uid "
                                          f"{lst[k]['uid']} before t={t}", "")
@@ -210,7 +239,7 @@ def seed_for(rows: dict, t0: int, q: list[dict], level: int = 1) -> tuple[str, s
         return "underivable", "no recorded row at or before t0", ""
     lg, lx, ly = last
     for e in by[chan][ptr[chan]:]:
-        if _passed(lg, lx, ly, e, rev[chan]):
+        if not e.get("skip") and _passed(lg, lx, ly, e, rev[chan]):
             return "ambiguous", f"C2 active channel {chan} uid {e['uid']} passed", ""
     cr = _crossings2899(rows, q) if level >= 2 else []
 
@@ -229,7 +258,7 @@ def seed_for(rows: dict, t0: int, q: list[dict], level: int = 1) -> tuple[str, s
         if c == chan:
             continue
         for e in by[c][ptr[c]:]:
-            if not _passed(lg, lx, ly, e, rev[c]):
+            if e.get("skip") or not _passed(lg, lx, ly, e, rev[c]):
                 continue
             ok = False
             if _visible(e):   # A: it fires visibly later in this same recording
@@ -324,11 +353,27 @@ def seed_sim(rows: dict, t0: int, q: list[dict], touch: bool = False) -> tuple[s
         axis = g if pg is None else pg
         acted = pg is not None and (g != pg or _reverses(rows, t, g))
         turned = 0
-        if touch and pg is not None and g != pg:
+        # --rotqgdarray (repair.hpp seedSim): a touch 2900 outside the array is spent on the first row whose box meets its own
+        half = _touch_half(rows[t])
+        for e in q:
+            if not (e.get("skip") and e.get("touch") and e["id"] == 2900) or e["uid"] in spent_set:
+                continue
+            if abs(x - e["px"]) > e["hw"] + half + 1e-4 or abs(y - e["py"]) > e["hh"] + half + 1e-4:
+                continue
+            spent.append(e["uid"])
+            spent_set.add(e["uid"])
+            gdc0 = _gd_chan(rows, t)
+            if e["swarm"] == 1 and 0 <= e["swch"] <= 15 and (gdc0 is None or gdc0[0] == e["swch"]):
+                chan = e["swch"]
+                rev[chan] = 0 <= e["gnddir"] - 2 < 2
+            if _visible(e) and pg is not None and g != pg:
+                turned += 1
+                axis = g
+        if touch and turned == 0 and pg is not None and g != pg:
             # cfg dprotseed=T (repair.hpp seedSim): a touch 2900 is consumed by overlap with the player's box, on the row the recording turns
             half = _touch_half(rows[t])
             for e in q:
-                if not e.get("touch") or not _visible(e) or e["uid"] in spent_set:
+                if not e.get("touch") or e.get("skip") or not _visible(e) or e["uid"] in spent_set:
                     continue
                 if abs(x - e["px"]) > e["hw"] + half + 1e-4 or abs(y - e["py"]) > e["hh"] + half + 1e-4:
                     continue
@@ -349,6 +394,9 @@ def seed_sim(rows: dict, t0: int, q: list[dict], touch: bool = False) -> tuple[s
             if ptr[chan] >= len(lst):
                 break
             e = lst[ptr[chan]]
+            if e.get("skip"):
+                ptr[chan] += 1   # not in the game's array
+                continue
             if e["uid"] in spent_set:
                 ptr[chan] += 1   # spent by its touch
                 continue

@@ -16,19 +16,18 @@ no stored solution of that kind. **Start** (or `Enter`) starts the level in the 
 game's own, so any level can be picked. A platformer level gets no menu: the solver does not play
 platformer mode, so its play button just plays it.
 
-Under Replay, Options has **Fixed replay step** (off by default): the replay is advanced in fixed
+The menu's **Options** button (a gear in the menu's corner) opens the mod's page in Geode's settings, where the choices below live, each with a description of what its values mean. For Replay it holds **Fixed replay step** (off by default): the replay is advanced in fixed
 steps of 1/60 s, so it no longer depends on the length of the frames; on a screen faster than 60 Hz
 the motion then looks like 60 fps. Off, the replay runs on the game's own frame time.
 
-Under Solve an **Options** button in the top-right corner opens the settings about how the level is
-searched, which keep the last Start's choices. Each has an (i) button that says what every value of it means; the menu itself shows
+For Solve, the same page holds the settings about how the level is searched, which keep the last choice (what you chose in the old Options popup is copied into them the first time this version starts); the menu itself shows
 only one line (yellow, or red for an experimental search) naming what is not at its default, with an (i) button of its own:
 
-* **Section search** — ticked by default. When a wall is one the model cannot get past, the solver
-  hands it to a search of the game itself over that stretch. Unticked, the solver never does, so a
-  level that needs it is not solved; while it is unticked the menu's Options line says so. (The
+* **Section search** — on by default. When a wall is one the model cannot get past, the solver
+  hands it to a search of the game itself over that stretch. Off, the solver never does, so a
+  level that needs it is not solved; while it is off the menu's Options line says so. (The
   cfg key `dpsecauto=0` is the same switch.)
-* **Avoid glitches** (experimental), picked with the arrows (or `↑` / `↓`): **Off** (the default);
+* **Avoid glitches** (experimental), a setting with three values: **Off** (the default);
   **Glitches only**, where the searches drop the routes that rest on frame-level glitches; or
   **Glitches + wave**, which adds the wave's behaviour to that: the wave's button is not planned to
   change faster than a hand can (a press or a release is kept for at least a set number of ticks),
@@ -38,8 +37,8 @@ only one line (yellow, or red for an experimental search) naming what is not at 
   is chosen the menu's Options line says so. Some levels cannot be passed without a hairline dodge, so where the solver finds no route it eases
   Avoid glitches in steps, for that stretch only: the wave's behaviour first, then the margins halved,
   quartered and off. About 900 px past the wall it takes one step back, and the next 900 px another,
-  until it is as chosen again. Each step is said on screen and in the result file. A choice saved from the old checkbox reads as Glitches only (ticked) or Off.
-* **Search** — which search answers the solver's calls, picked with the arrows (or `←` / `→`):
+  until it is as chosen again. Each step is said on screen and in the result file. A choice saved from the old checkbox is copied as Glitches only (it was ticked) or Off.
+* **Search** — which search answers the solver's calls:
   **DP (default)**, the reachability DP every result in this repository comes from; **Beam**,
   which keeps the best states by the solver's own score at each tick; or **Monte Carlo**, random
   playouts from a fixed seed. The last two are experiments, more likely to fail a level the DP
@@ -51,7 +50,7 @@ only one line (yellow, or red for an experimental search) naming what is not at 
 The choice is made per play. The menu opens on Replay when a solution for the level is stored (with Coins ticked when the coin solution is), and on Solve when none is. Turning the mod setting **Choose
 the mode on Play** off makes a click on the play button just play the level, as without the mod; holding
 the button opens the menu instead (a ring fills around it while you hold, and goes if you let go early), so the
-setting can always be turned back from the menu's Options. Solve faster (not reproducible) is no longer a setting;
+setting can always be turned back from the menu's Options (the gear). Solve faster (not reproducible) is no longer a setting;
 the cfg key `dpplainbeside=3` still lets the plain search start beside the cap ladder and be taken as soon as it will do:
 usually faster, but the same level can take a different route and time from one solve to the next. Every plan is still
 flown and judged by the game.
@@ -110,8 +109,10 @@ back, so the screen stays off, and the replay that takes the run to the section 
 the fast loop even if `F5` had put it at the spectating speed, until the solve ends and the screen
 and the speed come back as they were — see [SECTION_SOLVE.md](SECTION_SOLVE.md).)
 
+**A stopped Solve keeps its work.** When a Solve ends before it clears (you leave the level, close the game or stop it), the deepest plan the game has verified is saved, one file per level. The next time you press Start with Solve on that level, a dialog with two buttons, **Resume** and **Start Over**, asks whether to go on from the saved partial solution or start over; Escape or the window's X on that question cancels the Start and plays nothing. Resume is an explicit resume of the same run: the result file says `resumed`, and it is never reported as a cold solve. A saved partial is used only if the level's data, the mod version and the Solve settings are all unchanged; otherwise it is dropped and the game says so.
+
 **Leaving a level ends its solve.** Quitting mid-solve (`F9` or the pause menu) stops the search
-that level started on its next layer, and the next level you pick starts from a clean slate.
+that level started on its next layer, and the next level you pick starts from a clean slate (the level you left keeps the saved partial above).
 
 ## The overlay
 
@@ -149,7 +150,7 @@ game flying a plan. It is hidden while the level is held still.
 | `F10` | the iteration map: where the repair loop spent its rounds. On during a solve, off in a replay, and this flips whichever it currently is |
 | `Tab` | the replay panel: GD's own record of the deepest verified attempt, played in the free area from the middle of the screen to the top-right ([REPLAY_PANEL.md](REPLAY_PANEL.md)). On by default while a solve runs with the screen dark (never in the showing of the solution); the key goes round the whole path (ending with the model's plan in blue) -> its last stretch -> off. While it is on screen, `F2` `F3` `F4` and the arrows are the panel's (stop, step, seek, pace); with the screen on they are the game's. `replaypanel=0` in `autorun.cfg` starts it off |
 | `←` `→` | seek back / forward. A tap is five seconds; holding accelerates. While the game is stopped they step a frame instead. Refused during a solve: the level is the loop's own verification replay and nudging it would spoil the round |
-| `↑` `↓` | spectating speed, one notch (0.25x … 16x). Physics stays at 1/240 either way, so the trajectory and the tick numbers do not change |
+| `↑` `↓` | spectating speed, one notch (0.25x … 16x). Physics stays at the game's own tick rate (1/240 s as shipped) either way, so the trajectory and the tick numbers do not change |
 
 There are no keys that let a player do what the game does not allow: no warp, no noclip, no forced
 mode, no infinite jump. The overlay is for watching a run, not for changing one.
@@ -166,7 +167,7 @@ hundreds of physics steps a frame and is not worth looking at. Rendering is *not
 this — resuming it is the path that restarts the level (and crashes on the way back), so the level
 is painted over instead.
 
-A replay takes a checkpoint every 600 ticks (2.5 s) as it plays, and a seek starts from the latest
+A replay takes a checkpoint every 600 ticks (2.5 s at 240 ticks a second) as it plays, and a seek starts from the latest
 one at or before its target instead of from the start; the way up to that checkpoint also skips the
 visibility pass and the draw. A run restored from a checkpoint is checked tick by tick against the
 run from the start, and the first difference turns the checkpoints off for the rest of the session

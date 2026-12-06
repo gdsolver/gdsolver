@@ -5,7 +5,7 @@
 // handleRotatedCollisionInternal 0x4ed4c0, hitGround 0x4fa250, hitGroundNoJump 0x4fa1f0, updateCollide(Left/Right) 0x4f21f0.., postCollision 0x4eb830,
 // didHitHead 0x4f1e30, bumpPlayer/propellPlayer/boostPlayer 0x4fdae0/0x4fdc90/0x4fe2f0, checkSnapJumpToObject 0x4f1eb0.
 //
-// Self-contained on purpose: no dp header is included, so tools/collide_test.cpp compiles it alone in seconds and checks it against the game's own
+// Kept independent of the search: tools/collide_test.cpp compiles it alone in seconds and checks it against the game's own
 // entry / exit bytes (mod cfg ctraw=t0,t1 -> ctraw.csv) before anything in the model depends on it. The player is a byte image of [0, 0xc80) of the
 // PlayerObject (the offsets are the decompile's, i.e. 2.209 Windows), written in place; objects are the fields the pass reads.
 //
@@ -20,7 +20,7 @@
 #include <set>
 #include "dp/flat_set.hpp"
 #include <vector>
-
+#include "dp/game_event.hpp"
 #define GDCOL_DIED(c) do { (c).died = true; if (!(c).why) { (c).why = __LINE__; (c).whyUid = (c).curUid; } } while (0)
 namespace dp {
 namespace gdcol {
@@ -63,24 +63,26 @@ enum : size_t {
 
 // ----------------------------------------------------------------------------------------------------------------------------------------
 
+inline constexpr int kTpRedirectDash = 8, kTpDashUsesEntryAngle = 16;   // objrects tpfm
+
 // a GD object as the pass reads it
 struct GObj {
     int uid = -1;
     int type = 0;            // GameObjectType (+0x3a0): 0 solid, 2 hazard, 0x19 slope, ...
     float rx = 0, ry = 0, rw = 0, rh = 0;   // getObjectRect(): origin and size
     float cx = 0, cy = 0;                   // the object's centre (vtable +0xc8 / +0x4b8)
-    float secDx = 0, secDy = 0;             // --sectionpos: the logical position (obj+0x3b8 / +0x3c0, what addToSection files the section cell by) minus the rect centre; 0 = the centre is the position
+    double realDx = 0, realDy = 0; int spiderSecX = -2, spiderSecY = -2, spiderFixedSlot = -1;   // logical position relative to the float rect centre; spider cell: -2 = not captured, -1 = not filed
     float prevCx = 0, prevCy = 0;           // +0x4d0 / +0x4d4: where it was last tick
     float radius = 0;                       // +0x38c
     float scaleX = 1, scaleY = 1;
-    int slopeDir = 0;                       // +0x444 m_slopeDirection
+    int slopeDir = 0; float spiderSlopeBoxDx = 0, spiderSlopeBoxDy = 0;   // +0x444 m_slopeDirection; cached getBoxOffset for the spider's temporary rotation
     bool slopeUphill = false;               // +0x440 m_slopeUphill
-    bool slopeHazard = false;               // m_slopeIsHazard
+    bool slopeHazard = false; bool spiderSlopeLockX = false, spiderSlopeCachedOffset = false;   // m_slopeIsHazard; native turn's X gate and known box offset
     bool inactive = false;                  // +0x28e
     bool farHold = false;                   // --shadowspiderrect: `inactive` only because a Follow Player Y object was sent away from the pass's cells (its place is real): the spider's rect queries still find it
-    bool activated = false;                 // +0x3d2
+    bool activated = false;                 // +0x3d2: used object or destroyed breakable
     bool passable = false;                  // +0x515
-    bool oriented = false;                  // +0x2e8 the rotated-box flag
+    bool oriented = false; int8_t spiderOuterOb = -1;   // rotation estimate; spiderOuterOb is the captured +0x2e8 latch, or -1 when unknown
     bool b517 = false, b518 = false, b519 = false, b51a = false, b51b = false, b51c = false, b51d = false, b51e = false;   // the flag bytes at +0x517.. the pass reads
     int groupCount = 0;                     // +0x498 m_groupCount: checkCollisions registers a platform as the rider's +0x600 only if it is in a group (0 = unknown / none: the registration is skipped)
     bool dynamic = false;                   // a moving object: its rect is re-read every tick
@@ -88,9 +90,9 @@ struct GObj {
     bool reverse = false;                    // +0x704
     bool multiAct = false;                   // the editor's Multi Activate: a portal / pad / orb that may fire again
     bool claim = false;                      // a spawn / toggle orb's Claim Touch (RingObject::m_claimTouch, +0x740, property 445; objrects `claim`): pushButton fires it alone and takes the hold, a touch does not fire it
-    bool extCol = false;                     // the editor's Extended Collision (property 511, obj+0x280): not filed in a section cell, checked on every pass by the game's flat list
+    bool extCol = false, spiderUiDetached = false;   // Extended Collision uses a flat list; addUIObject removes the object from the gameplay sections
     // a teleport portal (type 28), from the objrects columns: the exit and the keeps (GJBaseGameLayer::teleportPlayer 0x315f20)
-    float cy0 = 0;                          // the placement the level was loaded with (a group moves cy; --shadowtpmove reads the move)
+    float cx0 = 0, cy0 = 0;                 // the box centre at load, before any group motion
     float tpEx = 0, tpEy = 0, tpY = 0, tpRX = 0, tpRY = 0;   // the linked exit's position, an id-747 portal's target y, the portal's real position
     int tpGrav = 0, tpFm = 0;                                  // +0x774 (1 normal, 2 inverted, 3 toggle); the force flag (+0x759)
     float tpF = 0;
@@ -112,8 +114,8 @@ struct GObj {
     double sy0 = 0, sy1 = 0;                // the slope line's y at the rect's left and right edge (objrects.txt)
     int objectId = 0;
     bool operator<(const GObj& o) const { return uid < o.uid; }
+    double realX() const { return (double)cx + realDx; } double realY() const { return (double)cy + realDy; }
 };
-
 struct Layer {
     bool freeMode = false;      // +0x311
     bool dual = false;          // +0x422
@@ -130,10 +132,14 @@ struct Layer {
 
 // ----------------------------------------------------------------------------------------------------------------------------------------
 struct TpEvt { int uid; float xBefore, xAfter; };
+// --shadowringrefire: the rings fired on one body since the list was emptied, in the order of the calls of noteFired (the caller names the body by its fired-ring record); null = not logged.
+inline thread_local const std::vector<int>* t_ringLogOf = nullptr;
+inline thread_local std::vector<int> t_ringLog;
 // --shadowfireorder (gd-04, P9): the rings a body has fired, newest first. noteFired puts a fire at the front (a ring that fires again on the next tick is the front already) and keeps kFireOrder.
 inline constexpr int kFireOrder = 5;
 inline void noteFired(std::vector<int>* v, int uid) {
     if (!v || uid < 0) return;
+    if (v == t_ringLogOf) t_ringLog.push_back(uid);   // every call, also the one the record below does not take (the ring is its front already)
     if (!v->empty() && v->front() == uid) return;
     v->insert(v->begin(), uid);
     if ((int)v->size() > kFireOrder) v->resize((size_t)kFireOrder);
@@ -166,11 +172,12 @@ struct Ctx {
     bool (*ringJump)(Ctx&, GObj*) = nullptr;   // PlayerObject::ringJump 0x4f6f50 for a ring the pass touches (buttons.hpp's, set by selfshadow.hpp); empty = the short form below (ringJumpWrites)
     void (*slopeRotation)(Ctx&, float) = nullptr;   // PlayerObject::updateSlopeRotation 0x4eef20 (upd.hpp sets it): the sprite's turn to the slope at the end of collidedWithSlopeInternal; empty = not written
     void (*stopDash)(Ctx&) = nullptr;     // PlayerObject::stopDashing (upd.hpp, set by selfshadow.hpp): the "Special" object 1829 ends a dash; empty = counted as not ported
-    float* dashRot = nullptr;             // the angle the dash's child sprite has turned to (selfshadow.hpp counts it); stopDashing gives it to a cube; null = 0
+    float* dashRot = nullptr;             // signed child-sprite angle; stopDashing gives it to a cube; null = 0
+    void (*restartDashSpin)(Ctx&) = nullptr;   // restart the dash's child rotation action
     bool (*spiderJump)(Ctx&) = nullptr;   // PlayerObject::spiderTestJump (spider.hpp sets it): the spider pad (type 0x2c) calls it; empty = counted as not ported
     bool p22 = true;                  // the level's player 1 Enable22Changes (a spawn orb clears the armed press only then)
     FlatSet<int>* usedRings = nullptr;
-    std::vector<int>* fireOrder = nullptr;   // --shadowfireorder (shadow_lite.hpp): the rings this body has fired, newest first, at most kFireOrder (SelfShadow::fireOrder); null = not recorded
+    std::vector<int>* fireOrder = nullptr; std::vector<gdev::EvTok>* gameEvents = nullptr;   // cumulative ring history (shadow_lite.hpp), and the optional ordered event log for this step
     bool everGuess = false;                  // --shadowrev: a Leftward pass overlapped an object the gate calls seen only by the seeding rule (everRule), not by the objects the player was known to touch
     std::vector<std::pair<int,int>> fired;   // (type, uid) of the non-solid objects that overlapped this tick, with 1000 added to the type when the gate let them fire (the test's --verbose prints it)
     explicit Ctx(Mem& p) : P(p) {}   std::vector<GObj*>* actLog = nullptr;   struct DualHooks* dualH = nullptr;   bool rotApply = false; bool primeWords = false; const std::vector<int>* rotSpent = nullptr; std::vector<int> rotFired;   // rotApply (--shadowrotapply): a touch Rotate Gameplay (2900) the pass overlaps turns the body at once (playerRotateGameplay, the end of this file); rotSpent = the uids the caller knows have fired, rotFired = the ones this pass turned on.   dualH: --shadowdual, the other player (selfshadow_dual.hpp; null = player 2 is not modelled and its calls are counted). non-null: buttons.hpp ringJump appends every object it marks activated (selfshadow.hpp writeBack; on this line so that the __LINE__ of the kills below, which self_test prints, stay; a member added here must be added to selfshadow.hpp ctxReset)
@@ -209,26 +216,26 @@ inline void setPosition(Mem& P, float x, float y, int line = __builtin_LINE()) {
     P.u8(0x368, 1);                                     // GameObject::setPosition marks the rect cache dirty
     P.u8(0x369, 1);                                     // ... and the oriented box (the player's setPosition, vtable +0xb8, marks both)
 }
-// GameObject::getObjectRect2 0x2949e0: the cached rect (+0x358..) is rebuilt from the hitbox words and the scale only when +0x368 says the position moved.
-// Changing the scale (setScaleX / setScaleY) does not mark it, so a size portal's new size reaches the pass at the next setPosition or the next tick.
+// GameObject::getObjectRect (2.2091 0x29484a..0x294938): use absolute scale for mirrored-by-scale objects, then swap the scaled sides at right angles.
+inline std::pair<float, float> plainPlayerRectSize(const Mem& P, float fx, float fy) {
+    const float sx = P.f32(0x488), sy = P.f32(0x48c); const bool mirrored = P.u8(0x36d) != 0;
+    const float w = (P.f32(0x2fc) * (mirrored ? std::fabs(sx) : sx)) * fx, h = (P.f32(0x300) * (mirrored ? std::fabs(sy) : sy)) * fy;
+    return P.u8(0x390) ? std::pair{h, w} : std::pair{w, h};
+}
+// getObjectRect2 (0x2949e0) only refreshes the cached rect when +0x368 is dirty; a scale change alone does not mark it.
 inline void refreshRect(Mem& P) {
     if (!P.u8(0x368)) return;
-    P.f32(0x360, P.f32(0x2fc) * P.f32(0x488) * P.f32(0x394));
-    P.f32(0x364, P.f32(0x300) * P.f32(0x48c) * P.f32(0x398));
-    P.f32(0x358, P.f32(po::PosX) - P.f32(0x360) * 0.5f);   // GameObject::getObjectRect: (centre - size / 2, size); the player's box offset is 0 (measured)
-    P.f32(0x35c, P.f32(po::PosY) - P.f32(0x364) * 0.5f);
+    const auto [w, h] = plainPlayerRectSize(P, P.f32(0x394), P.f32(0x398));
+    P.f32(0x360, w); P.f32(0x364, h);
+    P.f32(0x358, P.f32(po::PosX) - w * 0.5f); P.f32(0x35c, P.f32(po::PosY) - h * 0.5f);   // the player's box offset is 0 (measured)
     P.u8(0x368, 0);
 }
-
 // the player's rectangle (vtable +0x4a0): centred on the position, size from the rect cache the game keeps (+0x358: x, y, w, h)
 inline void playerRect(Mem& P, float& rx, float& ry, float& rw, float& rh) {
     refreshRect(P);
-    rw = P.f32(0x360);
-    rh = P.f32(0x364);
-    rx = P.f32(po::PosX) - rw * 0.5f;
-    ry = P.f32(po::PosY) - rh * 0.5f;
+    rw = P.f32(0x360); rh = P.f32(0x364);
+    rx = P.f32(po::PosX) - rw * 0.5f; ry = P.f32(po::PosY) - rh * 0.5f;
 }
-
 // PlayerObject::levelFlipping 0x4f97c0: +0x7ec set and the layer's mirror tween (+0x41c) neither 0 nor 1.
 inline bool levelFlipping(const Mem& P, const Layer& L) { return P.u8(0x7ec) != 0 && L.flipAmt != 0.0f && L.flipAmt != 1.0f; }
 
@@ -364,7 +371,7 @@ inline void boostPlayer(Ctx& c, float v) {
 }
 
 // PlayerObject::didHitHead 0x4f1e30 (decompile 4f1e4f): with the "Special" 2866's counter (+0xb88) up the head hit turns the gravity -- flipGravity(!upside, 1) -- and then sets the velocity to -2 if the NEW
-// gravity is upright (+0x9c7 == 0), else +2. w_116243793_1960 t=2231: a cube under a ceiling of solids that carry Special 2866 objects is flipped by the game and stands on the ceiling.
+// gravity is upright (+0x9c7 == 0), else +2. w_<custom>_1960 t=2231: a cube under a ceiling of solids that carry Special 2866 objects is flipped by the game and stands on the ceiling.
 inline void playerFlipGravity(Ctx& c, uint8_t up, bool p3); inline void dualFlipSite(Ctx& c, uint8_t up0, bool p3, bool count = true); inline bool dualWillSwitch(Ctx& c, int type); inline bool dualPortalHook(Ctx& c, bool on); inline void playerRotateGameplay(Ctx& c, const GObj& o);   // (the dual calls and the rotation: defined at the end of this file)
 inline void didHitHead(Ctx& c) {
     Mem& P = c.P;
@@ -644,7 +651,8 @@ inline bool preSlopeCollision(Ctx& c, float dt, GObj* o) {
     const bool bVar2 = dir == 2 || ((((unsigned)(dir - 3)) & 0xfffffffcu) == 0 && dir != 5);
     const bool bVar1 = dir < 7 && ((0x6au >> dir) & 1);
     float fVar15 = (!P.u8(po::Platformer) || (!P.u8(po::OnSlope) && !P.u8(po::WasOnSlope))) ? 0.0f : 5.0f;
-    const float odx = o->cx - o->prevCx;
+    // preSlopeCollision takes the ramp's world Y motion in a sideways frame (2.2091 0x4ed790..0x4ed7a5).
+    const float rampAdvance = P.u8(po::Sideways) ? o->cy - o->prevCy : o->cx - o->prevCx;
     float fVar12 = (float)((double)P.f32(0x9fc) * P.f64(0x7c0) * (double)dt);
     const float X = P.f32(po::PosX), Y = P.f32(po::PosY);
     auto strip = [&](float sx, int iVar3) {
@@ -657,11 +665,11 @@ inline bool preSlopeCollision(Ctx& c, float dt, GObj* o) {
     };
     bool done = false;
     if (bVar2) {
-        if (((P.u8(po::Leftward) == 0 || P.u8(po::Platformer)) || odx < fVar12) && X <= cx && cx != X) {
+        if (((P.u8(po::Leftward) == 0 || P.u8(po::Platformer)) || rampAdvance < fVar12) && X <= cx && cx != X) {
             strip(cx, (P.u8(po::Leftward) == 0 || P.u8(po::Platformer)) ? 0 : 1);
             done = true;
         }
-    } else if ((P.u8(po::Leftward) != 0 || P.u8(po::Platformer)) || fVar12 < odx) {
+    } else if ((P.u8(po::Leftward) != 0 || P.u8(po::Platformer)) || fVar12 < rampAdvance) {
         if (cx + cw < X) {
             strip((cw + cx) - 1.0f, (P.u8(po::Leftward) == 0 && !P.u8(po::Platformer)) ? 1 : 0);
             done = true;
@@ -678,7 +686,7 @@ inline bool preSlopeCollision(Ctx& c, float dt, GObj* o) {
         bx = o->rx + fVar14; by = o->ry; bw = ow; bh = 1.0f;
         take = Y <= (bh + by);
     }
-    if (slopeDbgOn(P)) std::fprintf(slopeDbgOut(), "slopedbg pre uid %d dir %d uphill %d bVar1 %d bVar2 %d X %.4f Y %.4f | player rect %.3f %.3f %.3f %.3f | ramp rect %.3f %.3f %.3f %.3f | strip %.3f %.3f %.3f %.3f take %d fVar14 %.1f odx %.4f\n", o->uid, dir, (int)o->slopeUphill, (int)bVar1, (int)bVar2, (double)X, (double)Y, (double)px, (double)py, (double)pw, (double)ph, (double)o->rx, (double)o->ry, (double)o->rw, (double)o->rh, (double)bx, (double)by, (double)bw, (double)bh, (int)take, (double)fVar14, (double)odx);
+    if (slopeDbgOn(P)) std::fprintf(slopeDbgOut(), "slopedbg pre uid %d dir %d uphill %d bVar1 %d bVar2 %d X %.4f Y %.4f | player rect %.3f %.3f %.3f %.3f | ramp rect %.3f %.3f %.3f %.3f | strip %.3f %.3f %.3f %.3f take %d fVar14 %.1f advance %.4f\n", o->uid, dir, (int)o->slopeUphill, (int)bVar1, (int)bVar2, (double)X, (double)Y, (double)px, (double)py, (double)pw, (double)ph, (double)o->rx, (double)o->ry, (double)o->rw, (double)o->rh, (double)bx, (double)by, (double)bw, (double)bh, (int)take, (double)fVar14, (double)rampAdvance);
     if (take) {
         bVar11 = true;
         const float s[4] = {bx, by, bw, bh};
@@ -718,7 +726,7 @@ inline bool preSlopeCollision(Ctx& c, float dt, GObj* o) {
 
 // ----------------------------------------------------------------------------------------------------------------------------------------
 // PlayerObject::collidedWithSlopeInternal 0x4edb90 for the upright frame of a non-platformer
-inline void collidedWithSlopeInternal(Ctx& c, float dt, GObj* o, bool forced) {
+inline void collidedWithSlopeInternal(Ctx& c, float dt, GObj* o, bool forced, float turnDy = 0.0f) {
     Mem& P = c.P;
     if (!forced && preSlopeCollision(c, dt, o)) { if (slopeDbgOn(P)) std::fprintf(slopeDbgOut(), "slopedbg main uid %d: preSlopeCollision handled it\n", o->uid); return; }
     if (slopeDbgOn(P)) std::fprintf(slopeDbgOut(), "slopedbg main uid %d: entered, WasOnSlope %d OnSlope %d forced %d\n", o->uid, (int)P.u8(po::WasOnSlope), (int)P.u8(po::OnSlope), (int)forced);
@@ -735,9 +743,12 @@ inline void collidedWithSlopeInternal(Ctx& c, float dt, GObj* o, bool forced) {
     const int dir = o->slopeDir;
     const bool cVar4 = slopeIsTop(dir);
     bool bVar21 = false, bVar19 = false;
-    const float odx = o->cx - o->prevCx, ody = o->cy - o->prevCy;
-    (void)ody;
-    if ((double)P.f32(0x9fc) * P.f64(0x7c0) * (double)dt < (double)odx) {
+    // The temporary turn translates current and previous positions equally. Select the world axes
+    // as collidedWithSlopeInternal does at 0x4edcd6..0x4edcfe and 0x4ede6e..0x4ede83.
+    const bool sideways = P.u8(po::Sideways) != 0;
+    const float rampAdvance = sideways ? o->cy - o->prevCy : o->cx - o->prevCx;
+    const float rampAcross = sideways ? o->prevCx - o->cx : o->prevCy - o->cy;
+    if ((double)P.f32(0x9fc) * P.f64(0x7c0) * (double)dt < (double)rampAdvance) {
         if (!flip) { if (bVar20) bVar21 = true; } else bVar21 = !bVar20;
         bVar19 = true;
         bVar20 = !bVar20;
@@ -760,7 +771,7 @@ inline void collidedWithSlopeInternal(Ctx& c, float dt, GObj* o, bool forced) {
         fVar28 = (float)bVar5;
     }
     // the ramp's centre now and before: d = prev - cur along the gravity axis
-    float local_d4 = o->prevCy - o->cy;
+    float local_d4 = rampAcross;
     bool bVar17 = !flip ? (local_d4 > 0.0f) : (local_d4 < 0.0f);
     if (forced || bVar17) {
         local_d4 = std::fabs(local_d4);
@@ -914,12 +925,13 @@ inline void collidedWithSlopeInternal(Ctx& c, float dt, GObj* o, bool forced) {
     }
     if (slopeDbgOn(P)) std::fprintf(slopeDbgOut(), "slopedbg main uid %d: flip %d top %d bVar20 %d bVar7 %d fVar24 %.4f fVar25 %.4f fVar29b %.4f fVar30 %.4f slopeY %.4f fVar28 %.4f posY0 %.4f contact %d kill %d bVar3 %d\n", o->uid, (int)flip, (int)cVar4, (int)bVar20, (int)bVar7, (double)fVar24, (double)fVar25, (double)fVar29b, (double)fVar30, dVar26, (double)fVar28, (double)posY0, (int)bVar17, (int)gotoKillCheck, (int)bVar3);
     // L485-: seat
-    float fVar28b = fVar30;
+    // A sideways seat also tracks the snap without the temporary turn's Y shift (2.2091 0x4ee755..0x4ee7c1).
+    const float offsetSnap = sideways ? (float)((double)fVar30 - turnDy) : fVar30;
     const uint8_t cVar6x = bVar22s ? 1 : 0;
     if (P.u8(po::WasOnSlope)) {
-        const bool a = (P.f64(0x948) != (double)fVar30) && true;
-        if (a || (P.u8(po::Platformer) && std::fabs(P.f64(0xb00)) < 0.1)) {
-            if (ody != 0.0f && ((cVar6x && P.u8(0x958)) || (local_157 && P.u8(0x959))) && P.u8(0x9ec) == 0
+        const bool changed = P.f64(0x948) != (double)fVar30 && (!sideways || P.f64(0x950) != (double)offsetSnap);
+        if (changed || (P.u8(po::Platformer) && std::fabs(P.f64(0xb00)) < 0.1)) {
+            if (rampAcross != 0.0f && ((cVar6x && P.u8(0x958)) || (local_157 && P.u8(0x959))) && P.u8(0x9ec) == 0
                 && (!P.u8(po::Platformer) || 0.1 < std::fabs(P.f64(0xb00))))
                 bVar17 = false;
         } else bVar17 = false;
@@ -934,7 +946,7 @@ inline void collidedWithSlopeInternal(Ctx& c, float dt, GObj* o, bool forced) {
     P.f64(0x688, (double)(fVar31 - ph * 0.5f));
     P.u8(0x95b, cVar4 ? 1 : 0);
     P.f64(0x948, (double)fVar30);
-    P.f64(0x950, (double)fVar28b);
+    P.f64(0x950, (double)offsetSnap);   // 0x4ee93c..0x4ee940
     P.i32(0x690, o->uid);
     P.u8(0x694, bVar20 ? 1 : 0);
     const double dVar26a = P.f64(0x938);
@@ -968,7 +980,7 @@ inline void collidedWithSlopeInternal(Ctx& c, float dt, GObj* o, bool forced) {
             if (P.u8(po::Sideways)) { cv = cv == 0; P.u8(0x5fc, cv); }
             if (cv != 0 && 1.0f <= a2) P.i32(0xb44, 3);
             // 0x4edb90 lines 630-646. A flipped player compares and divides the X components (local_114 = local_118; local_f4 = local_f8 -- GD reads the point's x where the upright case reads y),
-            // so a slope that only moves in y never sets +0x630 for it (w_133224341_24310 t=24383: slopes 1727 / 1728 moving down, the game's +0x630 stays 0).
+            // so a slope that only moves in y never sets +0x630 for it (w_<custom>_24310 t=24383: slopes 1727 / 1728 moving down, the game's +0x630 stays 0).
             if (o->cx != o->prevCx || o->cy != o->prevCy) {
                 const float cur = flip ? o->cx : o->cy, last = flip ? o->prevCx : o->prevCy;
                 const bool lt = flip ? (last < cur) : (cur < last), eq = cur == last;
@@ -1025,19 +1037,18 @@ inline void playerRectScaled(Mem& P, float s, float& rx, float& ry, float& rw, f
     // GameObject::getObjectRect(w, h) 0x294840 multiplies the hitbox words by the factors it is HANDED (+0x2fc * +0x488 * w, +0x48c * +0x300 * h); the cached rect is the same call with
     // the player's own scale (+0x394 / +0x398) as the factors. The small kill box is the call with 0.3, not 0.3 of the cached rect: a mini body's box is 9, not 5.4 (read in
     // collidedWithObjectInternal 0x4efd50, asm 0x4f186f..0x4f1884, by the static read of 2026-10-29).
-    const float w = P.f32(0x2fc) * P.f32(0x488) * s, h = P.f32(0x48c) * P.f32(0x300) * s;
+    const auto [w, h] = plainPlayerRectSize(P, s, s);
     rx = P.f32(po::PosX) - w * 0.5f;
     ry = P.f32(po::PosY) - h * 0.5f;
     rw = w;
     rh = h;
 }
-
-// PlayerObject::collidedWithObjectInternal 0x4efd50 for a player that is not a platformer and not in a turned frame.
+inline void destroyBreakable(Ctx& c, GObj& o, bool platformerContact = false);
+// PlayerObject::collidedWithObjectInternal 0x4efd50. A turned caller supplies object geometry rotated around the player.
 // `rectArg` is null for the object's own rect, or x,y,w,h of the strip preSlopeCollision passes (then the object is not remembered: plVar28 = 0).
 // Returns true where the decompile returns 1.
 inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float* rectArg, bool noOverlap) {
     Mem& P = c.P;
-    (void)noOverlap;
     const bool flip = P.u8(po::Upside) != 0;
     const GObj* O = rectArg ? nullptr : Oarg;                 // plVar28
     float pr[4];
@@ -1060,7 +1071,7 @@ inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float
     bool bVar11 = false, bVar7 = false;
     float local_1a0 = 0.0f;
     // This block reads param_3, the real object, even when a strip rect was passed (preSlopeCollision gives the slope and a 1-px strip; plVar28 is then 0 for everything else): found at
-    // w_133224341_24310 t=24312, where GD wrote +0x630 from a strip call on a moving slope.
+    // w_<custom>_24310 t=24312, where GD wrote +0x630 from a strip call on a moving slope.
     if (Oarg && 0.0f < dt) {
         const GObj* Om = Oarg;
         // A turned frame (+0x9cb up) reads the X pair: collidedWithObjectInternal 0x4efd50 L170-187 takes `fVar43 = lastPos.x, fVar30 = pos.x` when the
@@ -1088,23 +1099,26 @@ inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float
     }
     const bool bVar29 = !((P.i32(0xb84) < 1 && !P.u8(po::Platformer) && P.i32(0xb88) < 1)) && !passable;
     const float fy = P.f32(po::PosY);
-    double dVar42 = (double)(fy - P.f32(po::PrevY));
+    // HELD BACK from PR #14 (24a77b78): the game takes the jump delta along x in a sideways frame (2.2091 0x4f0139..0x4f0161: `cmp byte [+0x9cb]`, then pos.x - prev.x, else pos.y - prev.y), and the PR wrote that.
+    // In the official level 22 it makes the search plan a run that the model's own replay, like the game, kills (it=3: the search says SOLVED, the game dies at t=5405 on a spike, trunk and PR model both die there when
+    // replaying that plan from the game's recording); with only this line as the trunk had it the plan is the trunk's (292 inputs, lv22 alone, same [fp]). Until the search side is understood the y delta stays.
+    const float jumpDelta = fy - P.f32(po::PrevY);
     iVar17 = flip ? -1 : 1;
     const double dVar41 = (double)(fy - ph * 0.5f * (float)iVar17) + dVar44;      // the foot line now (+ margin)
-    const double dVar36 = dVar41 - dVar42;                                         // ... and last tick
+    const double dVar36 = dVar41 - (double)jumpDelta;                              // ... and last tick
     iVar17 = flip ? 1 : -1;
     const double dVar44h = (double)(fy - (float)iVar17 * ph * 0.5f) - dVar44;      // the head line now (- margin)
-    const double dVar33 = dVar44h - dVar42;
+    const double dVar33 = dVar44h - (double)jumpDelta;
     const float fMaxY = orc[1] + orc[3], fMinY = orc[1];
     const double dVar4 = (double)fMaxY;                                            // the object's top
-    dVar42 = (double)fMinY;                                                        // ... and bottom
+    const double dVar42 = (double)fMinY;                                           // ... and bottom
     bool bVar12 = false;
     bool local_1c0 = true;
     const bool cVar24 = O && O->type == 0x15;
     const bool bVar8 = !(flyBall || P.u8(po::ModeRobot) || P.u8(po::ModeSpider));
     bool bVar6 = false, bVar9 = false, bVar10 = false;
     const GObj* Oc = O;
-
+    bool platformerBreak = false;
     auto setPos = [&](float yy) { if (slopeDbgOn(P)) std::fprintf(slopeDbgOut(), "slopedbg setPos object uid %d type %d rect %.3f %.3f %.3f %.3f rectArg %d y %.4f -> %.4f\n", O ? O->uid : -1, O ? O->type : -1, (double)orc[0], (double)orc[1], (double)orc[2], (double)orc[3], rectArg ? 1 : 0, (double)P.f32(po::PosY), (double)yy); setPosition(P, P.f32(po::PosX), yy); };
     auto gflag = [&]() { return flip && flyM; };
     auto upd12d = [&](float v) {
@@ -1132,6 +1146,7 @@ inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float
         if (bVar8 && 0 < P.i32(0xb7c) && P.u8(0x7e8)) P.u8(0x98d, 0);
         if (!flyM || !bVar11) { if (bVar12) didHitHead(c); }
         else if (bVar12) { setYVelocity(P, P.f64(0x630)); didHitHead(c); }
+        if (platformerBreak) destroyBreakable(c, *Oarg, true);   // 2.2091 0x4f1d93..0x4f1db0
         return true;
     };
     // the common "contact made" bookkeeping of the foot and the head sections (L588-L700, L792-L905)
@@ -1150,7 +1165,6 @@ inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float
             else if (!cVar24 && !passable) { upd300(fMaxY); uidCeil(uid); }
         }
     };
-
     const bool waveSkip = P.u8(po::ModeWave) && P.i32(0xb80) < 1;
     bool result = false;
     bool resolved = false;      // a branch returned 1
@@ -1212,7 +1226,8 @@ inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float
             bVar5 = false;
             bVar12 = dVar4 <= dVar41 ? true : !(dVar36 < dVar4);
         }
-        // ---- the foot section, L436-L741 ----
+        platformerBreak = bVar12 && cVar24 && P.u8(po::Platformer) && (flip ? jumpDelta < 0 : jumpDelta > 0) && !P.u8(0x996) && (noOverlap || rectsIntersect(orc[0], orc[1], orc[2], orc[3], pr[0] + 2.5f, pr[1], pr[2] - 5.0f, pr[3]));
+        // ---- the foot section, L436-L741; break gate: 2.2091 0x4f0231..0x4f0255, 0x4f06a3..0x4f06ea ----
         if (slopeDbgOn(P)) std::fprintf(slopeDbgOut(), "slopedbg foot uid %d: dVar44 %.4f dVar41(foot now) %.4f dVar36(foot prev) %.4f top %.4f bottom %.4f flip %d bVar5 %d bVar29 %d bVar12 %d bVar11 %d fastObj %d vy %.4f Was %d On %d bVar10 %d bVar6 %d -> enter %d\n", O ? O->uid : -1, dVar44, dVar41, dVar36, dVar4, dVar42, (int)flip, (int)bVar5, (int)bVar29, (int)bVar12, (int)bVar11, (int)fastObj, P.f64(po::Vy), (int)P.u8(po::WasOnSlope), (int)P.u8(po::OnSlope), (int)bVar10, (int)bVar6, (int)((bVar5 || bVar29) && !(dVar41 < dVar4 && dVar36 < dVar4)));
         bool footDone = false;                       // reached "local_1c0 = false; goto LAB_0b32"
         if (bVar5 || bVar29) {
@@ -1243,7 +1258,7 @@ inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float
                             double nv = P.f64(po::Vy);
                             if (nv <= P.f64(0x630) + 1.0) nv = P.f64(0x630) + 1.0;
                             setYVelocity(P, nv);
-                            didHitHead(c);
+                            didHitHead(c); if (platformerBreak) destroyBreakable(c, *Oarg, true);   // 2.2091 0x4f0ac8..0x4f0ae5
                         }
                         footDone = true;
                     } else {
@@ -1255,7 +1270,7 @@ inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float
                 } else {
                     float rx, ry, rw, rh;
                     playerRectScaled(P, 0.3f, rx, ry, rw, rh);
-                    if (rectsIntersect(orc[0], orc[1], orc[2], orc[3], rx, ry, rw, rh)) { GDCOL_DIED(c); resolved = true; result = true; }   // L722-L729: a breakable
+                    if (rectsIntersect(orc[0], orc[1], orc[2], orc[3], rx, ry, rw, rh)) { destroyBreakable(c, *Oarg); resolved = true; result = true; }   // 2.2091 0x4f0778 -> 0x4f1da1
                     else footDone = true;
                 }
             }
@@ -1278,14 +1293,14 @@ inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float
                 else if (!flip) { if (uid16 == P.i32(po::PrevTopUid)) go = true; }
                 else if (uid16 == P.i32(po::PrevBottomUid)) go = true;
                 if (go) {
-                    bool breakableKill = false;
+                    bool brokeBlock = false;
                     if (!flip && P.u8(po::ModeUfo) && cVar24 && !P.u8(po::Platformer) && (hn <= dVar42 || hp <= dVar42 || uid16 == P.i32(po::PrevTopUid))) {
                         float rx, ry, rw, rh;
                         playerRectScaled(P, 0.3f, rx, ry, rw, rh);
-                        if (rectsIntersect(orc[0], orc[1], orc[2], orc[3], rx, ry, rw, rh)) { GDCOL_DIED(c); resolved = true; result = true; breakableKill = true; }
+                        if (rectsIntersect(orc[0], orc[1], orc[2], orc[3], rx, ry, rw, rh)) { destroyBreakable(c, *Oarg); resolved = true; result = true; brokeBlock = true; }   // 2.2091 0x4f0e50 -> 0x4f1da1
                         else local_1c0 = false;
                     }
-                    if (!breakableKill && !(local_1c0 == false && !flip && P.u8(po::ModeUfo) && cVar24)) {
+                    if (!brokeBlock && !(local_1c0 == false && !flip && P.u8(po::ModeUfo) && cVar24)) {
                         const double vy = P.f64(po::Vy);
                         if (((0.0 <= vy) || P.u8(po::WasOnSlope) || fastObj) && (!bVar10 || !bVar9)) {
                             setPos((float)(dVar42 - (double)(ph * 0.5f)));
@@ -1303,7 +1318,7 @@ inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float
                                     double nv = P.f64(po::Vy);
                                     if (P.f64(0x630) - 1.0 <= nv) nv = P.f64(0x630) - 1.0;
                                     setYVelocity(P, nv);
-                                    didHitHead(c);
+                                    didHitHead(c); if (platformerBreak) destroyBreakable(c, *Oarg, true);   // 2.2091 0x4f10c0..0x4f10dd
                                 }
                             } else if (!bVar12 && bVar11) {
                                 const double vy0 = P.f64(po::Vy);
@@ -1336,7 +1351,7 @@ inline bool collidedWithObjectInternal(Ctx& c, float dt, GObj* Oarg, const float
                     // the spider's grace after a teleport: m_lastSpiderFlipTime is +0x828 on 22091 (+0x820 was the 2.2081 offset; gd_offsets.hpp kPlayerLastSpiderFlipTime, and 22091 collidedWithObjectInternal reads param_1[0x105] x 8)
                     if (f30 < f31 && P.f64(0x828) != 0.0 && P.f64(po::Time) - P.f64(0x828) < 0.03999999910593033) return true;
                 }
-                if (cVar24) return true;           // a breakable is destroyed, the player lives
+                if (cVar24) { destroyBreakable(c, *Oarg); return true; }   // 2.2091 0x4f19bd -> 0x4f1da1, bypasses the +0x996 write
                 if (P.u8(0x7ed) == 0) GDCOL_DIED(c); else if (P.u8(0xc4c) == 0) P.u8(0x98c, 1);
             } else {
                 setPosition(P, P.f32(po::PosX), !flip ? (float)(dVar42 - (double)(ph * 0.5f)) : (float)((double)(ph * 0.5f) + dVar4));
@@ -1394,8 +1409,8 @@ inline Obb makeObb(float px, float py, float w, float h, float ang) {
     b.ax[0] = b.cx[1] - b.cx[0]; b.ay[0] = b.cy[1] - b.cy[0];
     b.ax[1] = b.cx[3] - b.cx[0]; b.ay[1] = b.cy[3] - b.cy[0];
     for (int a = 0; a < 2; ++a) {
-        const float l2 = b.ay[a] * b.ay[a] + b.ax[a] * b.ax[a];
-        b.ax[a] = b.ax[a] / l2; b.ay[a] = b.ay[a] / l2;
+        const float invLen2 = 1.0f / (b.ay[a] * b.ay[a] + b.ax[a] * b.ax[a]);   // OBB2D::calculateWithCenter 0x7b69f..0x7b710: divide once, then multiply each component.
+        b.ax[a] *= invLen2; b.ay[a] *= invLen2;
         b.org[a] = (double)(b.ax[a] * b.cx[0] + b.ay[a] * b.cy[0]);
     }
     return b;
@@ -1422,8 +1437,8 @@ inline Obb obbFromCorners(const float* x, const float* y) {
     b.ax[0] = b.cx[1] - b.cx[0]; b.ay[0] = b.cy[1] - b.cy[0];
     b.ax[1] = b.cx[3] - b.cx[0]; b.ay[1] = b.cy[3] - b.cy[0];
     for (int a = 0; a < 2; ++a) {
-        const float l2 = b.ay[a] * b.ay[a] + b.ax[a] * b.ax[a];
-        b.ax[a] = b.ax[a] / l2; b.ay[a] = b.ay[a] / l2;
+        const float invLen2 = 1.0f / (b.ay[a] * b.ay[a] + b.ax[a] * b.ax[a]);   // same native normalization as the generated box above
+        b.ax[a] *= invLen2; b.ay[a] *= invLen2;
         b.org[a] = (double)(b.ax[a] * b.cx[0] + b.ay[a] * b.cy[0]);
     }
     return b;
@@ -1431,8 +1446,8 @@ inline Obb obbFromCorners(const float* x, const float* y) {
 inline Obb objObb(const GObj& o) {
     if (o.hasGc) {   // GD's own corners: the box need not stand on the rect's centre (a hitbox off the sprite's pivot), and its size is not solved from anything
         float x[4], y[4];
-        const float dx = o.cx - o.gcx, dy = o.cy - o.gcy;
-        for (int k = 0; k < 4; ++k) { x[k] = o.gcx + (o.gc[2 * k] - o.gcx) * o.gscale + dx; y[k] = o.gcy + (o.gc[2 * k + 1] - o.gcy) * o.gscale + dy; }   // gscale: a Scale trigger has shrunk / grown the box about its centre since the corners were taken
+        const float dx = o.cx - o.gcx, dy = o.cy - o.gcy; const bool asCaptured = dx == 0.0f && dy == 0.0f && o.gscale == 1.0f;
+        for (int k = 0; k < 4; ++k) { x[k] = asCaptured ? o.gc[2 * k] : o.gcx + (o.gc[2 * k] - o.gcx) * o.gscale + dx; y[k] = asCaptured ? o.gc[2 * k + 1] : o.gcy + (o.gc[2 * k + 1] - o.gcy) * o.gscale + dy; }   // OBB2D::overlaps1Way 0x7bb8f..0x7bbf7 reads the stored corners without recentering.
         return obbFromCorners(x, y);
     }
     const float ang = -o.rot * 0.017453292f;
@@ -1445,13 +1460,14 @@ inline Obb objObb(const GObj& o) {
 }
 inline Obb playerObbAt(Mem& P, bool turned) {
     float qx, qy, qw, qh;
-    if (P.u8(0x368)) {   // the oriented box (vtable +0x588) does not rebuild the cached rect (+0x358, dirty byte +0x368; it has its own, +0x369): the size is the words' as they stand, the cache is left for the next getObjectRect2. w_86407629_37350 t=37423: a ball portal and a size portal, both turned, in one pass
+    if (P.u8(0x368)) {   // the oriented box (vtable +0x588) does not rebuild the cached rect (+0x358, dirty byte +0x368; it has its own, +0x369): the size is the words' as they stand, the cache is left for the next getObjectRect2. w_<custom>_37350 t=37423: a ball portal and a size portal, both turned, in one pass
         qw = P.f32(0x2fc) * P.f32(0x488) * P.f32(0x394);
         qh = P.f32(0x300) * P.f32(0x48c) * P.f32(0x398);
         qx = P.f32(po::PosX) - qw * 0.5f;
         qy = P.f32(po::PosY) - qh * 0.5f;
     } else {
-        playerRect(P, qx, qy, qw, qh);
+        playerRect(P, qx, qy, qw, qh);   // The AABB already swapped its sides; the OBB (0x29e598..0x29e607) is turned by angle instead.
+        if (P.u8(0x390)) { std::swap(qw, qh); qx = P.f32(po::PosX) - qw * 0.5f; qy = P.f32(po::PosY) - qh * 0.5f; }
     }
     return makeObb(qx + qw * 0.5f, qy + qh * 0.5f, qw, qh, turned ? -P.f32(0x38) * 0.017453292f : 0.0f);   // PlayerObject::getOrientedBox: the node's rotation turns it
 }
@@ -1554,6 +1570,8 @@ inline void playerFlipGravity
     if (P.u8(po::Upside) == up) return;
     P.u8(0x5a0, 0);                                     // FUN_1404fec10
     P.u8(po::Upside, up);
+    // flipGravity (2.2091 0x4f8487..0x4f84b3) emits the new gravity after the byte changes, before cleanup.
+    if (c.gameEvents) c.gameEvents->push_back({up ? gdev::kGravityInverted : gdev::kGravityRestored, -1, -1});
     P.f64(0x808, P.f64(po::Time));                      // param_1[0x101] = param_1[0x155]
     P.f64(po::FloorBottomY, 0.0);
     P.f64(po::CeilTopY, 0.0);
@@ -1652,13 +1670,15 @@ inline void setLeftward(Mem& P, uint8_t nw) {
     }
 }
 // PlayerObject::reversePlayer 0x4f6740 (a reverse orb / pad, ringJump line 83): not on a platformer, the pending x offset +0x9d8 grows by twice the orb's distance from the player's
-// displayed position (x + the offset) when +0x562 is set, then the direction flips. Measured on a_136107503_12121 t=12006: +0x9d8 -47.432 -> 117.2701, orb at 13635, player 13600.064.
+// displayed position (x + the offset) when +0x562 is set, then the direction flips. Measured on a_<custom>_12121 t=12006: +0x9d8 -47.432 -> 117.2701, orb at 13635, player 13600.064.
 inline void reversePlayerPort(Ctx& c, GObj* ring) {
     Mem& P = c.P;
     if (P.u8(0xb78)) return;
     if (ring && P.u8(0x562)) {
         const float pend = (float)P.f64(0x9d8);
-        const float dx = ring->cx - (P.f32(po::PosX) + pend), dy = ring->cy - (P.f32(po::PosY) + pend);
+        // GD Win 2.2091: reversePlayer calls getRealPosition at RVA 0x4f67bd, not the rect centre.
+        const float dx = (float)ring->realX() - (P.f32(po::PosX) + pend);
+        const float dy = (float)ring->realY() - (P.f32(po::PosY) + pend);
         const float d = P.u8(po::Sideways) ? dy : dx;
         P.f64(0x9d8, (double)(d + d) + P.f64(0x9d8));
     }
@@ -1710,12 +1730,12 @@ inline void padBump(Ctx& c, GObj* o) {
     // (0x160 vtable call for the plain cube: sprite)
 }
 
-// The spider pad (type 0x2c): GJBaseGameLayer::bumpPlayer -> PlayerObject::bumpPlayer 0x4fdae0 with the pad itself: a gravity flip towards the pad's facing, then the spider's teleport
+// Spider pad (0x2c), GD Win 2.2091: GJBaseGameLayer::bumpPlayer tests pad+0x704 at RVA 0x31f1de and calls reversePlayer (0x4f6740) at 0x31f1ed, before PlayerObject::bumpPlayer (0x4fdae0) enters the spider search (0x4f25f0).
 inline void padSpider(Ctx& c, GObj* o) {
     Mem& P = c.P;
-    P.f32(0xa08, o->cx);
-    P.f32(0xa0c, o->cy - 10.0f);
+    P.f32(0xa08, o->cx); P.f32(0xa0c, o->cy - 10.0f);
     setObj(c, 0xa88, o);
+    if (o->reverse) reversePlayerPort(c, o);
     if (P.u8(0xb78) || !P.u8(0xbb8)) P.u8(0x9a4, 1);
     const bool facing = P.u8(po::Sideways) ? objFacingLeft(*o) : objFacingDown(*o);
     if (facing != (P.u8(po::Upside) != 0)) playerFlipGravity(c, P.u8(po::Upside) ? 0 : 1, true);
@@ -1787,38 +1807,92 @@ inline void redirectPlayerForce(Ctx& c, float ang, float rmod, float rmin, float
 // how far the Moves that carry a linked exit have taken it. GJBaseGameLayer::teleportPlayer sends the body to the exit object's place at the call; the dump holds its place at load.
 // [M] a custom level uid 191 (exit uid 204, moved +1695 in y by an x-crossing Move at tick 1036): GD's player 2 is at y 4365 in the row of tick 1095, the dump's exit 2670 (the shadow's pass used it).
 inline double (*g_tpExitShiftHook)(int uid, long long t, bool yAxis) = nullptr;
+inline double (*g_tpExitTurnHook)(int uid, long long t) = nullptr;
 inline thread_local long long g_tpExitTick = -1;
+inline void setDashBodyRotation(Mem& P);
+
+inline void redirectDash(Ctx& c, float degrees) {
+    // GD Win 2.2091: teleportPlayer 0x3167cf..0x31695a rotates the existing float vector without rescaling it.
+    Mem& P = c.P;
+    float x = (float)P.f64(0x570), y = (float)P.f64(0x578);
+    float delta = degrees * 0.017453292f - std::atan2(y, x);
+    // RVA 0x3373e0 folds the angular difference before sin/cos.
+    constexpr float pi = 3.1415927410125732f;
+    if (std::fabs(delta) > pi) {
+        const float turns = std::ceil(std::floor(std::fabs(delta) / pi) * 0.5f);
+        delta -= std::copysign(turns * (pi + pi), delta);
+    }
+    if (delta != 0.0f) {
+        const float sn = std::sin(delta), cs = std::cos(delta);
+        const float nx = cs * x - sn * y;
+        y = sn * x + cs * y;
+        x = nx;
+    }
+    const bool side = P.u8(po::Sideways) != 0;
+    const int wrapped = ((int)(-(std::atan2(y, x) * 57.29578f)) - (side ? 90 : 0)) % 360;
+    P.f64(0x580, -(wrapped < 0 ? wrapped + 360 : wrapped));
+    if (side) std::swap(x, y);
+    P.f64(0x570, x); P.f64(0x578, y);
+    if (x < 0.0f) setLeftward(P, !side);
+    else if (x > 0.0f) setLeftward(P, side);
+    setDashBodyRotation(P);
+    if (c.restartDashSpin) c.restartDashSpin(c);
+}
+
 inline void teleportPortal(Ctx& c, GObj* o) {
     Mem& P = c.P;
     P.u8(0x560, 1);
-    const float px = P.f32(po::PosX), py = P.f32(po::PosY);
-    P.f32(0xa08, o->cx); P.f32(0xa0c, o->cy);
-    setObj(c, 0xa88, o);
-    P.f32(0xc44, 0.0f);
-    float tx, ty;
-    if (o->objectId == 747) { tx = px; ty = o->tpY; ty += o->cy - o->cy0; } else { tx = o->tpEx; ty = o->tpEy; }
-    if (o->objectId != 747 && g_tpExitShiftHook && g_tpExitTick >= 0 && (o->tpEx != 0.0f || o->tpEy != 0.0f)) {
-        tx += (float)g_tpExitShiftHook(o->uid, g_tpExitTick, false); ty += (float)g_tpExitShiftHook(o->uid, g_tpExitTick, true);
+    const bool dashRedirect = (o->tpFm & kTpRedirectDash) != 0;
+    const bool dashUsesEntry = (o->tpFm & kTpDashUsesEntryAngle) != 0;
+    // At RVA 0x3165cd the resolved pointer, not the target coordinates, distinguishes a linked exit.
+    const bool hasTarget = dashRedirect ? !dashUsesEntry : (o->objectId == 747 || o->tpEx != 0.0f || o->tpEy != 0.0f);
+    // GD Win 2.2091: teleportPlayer's missing-target branch (RVA 0x3161d9) bypasses contact and position writes, but still applies gravity and force.
+    if (hasTarget) {
+        const float px = P.f32(po::PosX), py = P.f32(po::PosY);
+        P.f32(0xa08, o->cx); P.f32(0xa0c, o->cy);
+        setObj(c, 0xa88, o);
+        P.f32(0xc44, 0.0f);
+        float tx, ty;
+        if (o->objectId == 747) { tx = px; ty = o->tpY; ty += o->cy - o->cy0; } else { tx = o->tpEx; ty = o->tpEy; }
+        if (o->objectId != 747 && g_tpExitShiftHook && g_tpExitTick >= 0) {
+            tx += (float)g_tpExitShiftHook(o->uid, g_tpExitTick, false); ty += (float)g_tpExitShiftHook(o->uid, g_tpExitTick, true);
+        }
+        if (o->tpSave) {
+            // GD Win 2.2091: teleportPlayer reads the entry's live getRealPosition at RVA 0x316157, then subtracts its offset at 0x316176.
+            // A translation moves the box centre and the real position by the same amount.
+            tx -= (o->tpRX + (o->cx - o->cx0)) - px;
+            ty -= (o->tpRY + (o->cy - o->cy0)) - py;
+        }
+        if (o->tpKeepX) tx = px;
+        if (o->tpKeepY) ty = py;
+        c.tpLog.push_back({o->uid, px, tx});
+        setPosition(P, tx, ty);
+        if (o->objectId == 3022) { P.f32(0xa00, tx); P.f32(0xa04, ty); }   // a Teleport trigger: the previous-position floats read the new position (measured: w_<custom>_3030 t=3176; a portal's leave them)
+        P.u8(0x369, 1);
     }
-    if (o->tpSave) { tx = tx - (o->tpRX - px); ty = ty - (o->tpRY - py); }
-    if (o->objectId != 747 && o->tpEx == 0.0f && o->tpEy == 0.0f) { tx = px; ty = py; }   // no exit object (the dump has none): teleportPlayer moves nothing, the force and the gravity branches stay
-    if (o->tpKeepX) tx = px;
-    if (o->tpKeepY) ty = py;
-    c.tpLog.push_back({o->uid, px, tx});
-    setPosition(P, tx, ty);
-    if (o->objectId == 3022) { P.f32(0xa00, tx); P.f32(0xa04, ty); }   // a Teleport trigger: the previous-position floats read the new position (measured: w_143308401_3030 t=3176; a portal's leave them)
-    P.u8(0x369, 1);
     if (o->tpGrav == 1) playerFlipGravity(c, 0, true);
     else if (o->tpGrav == 2) playerFlipGravity(c, 1, true);
     else if (o->tpGrav == 3) playerFlipGravity(c, P.u8(po::Upside) ? 0 : 1, true);
-    P.u8(0xa14, 0);
-    P.u8(0x5a0, 0);   // FUN_1404fec10 (the streak restarts at the new position)
-    if (o->tpFm & 4) redirectPlayerForce(c, o->tpAng, o->tpRmod, o->tpRmin, o->tpRmax);
+    if (hasTarget) {   // RVA 0x3165cd skips these writes when no exit was resolved.
+        P.u8(0xa14, 0);
+        P.u8(0x5a0, 0);   // FUN_1404fec10 (the streak restarts at the new position)
+    }
+    const bool redirectsDash = dashRedirect && P.u8(0x9ec);
+    float forceAngle = o->tpAng;
+    if (dashUsesEntry) {
+        // Without an exit, teleportPlayer instead reads the entry's live rotation at 0x316583.
+        forceAngle = (o->flipX ? 180.0f : 0.0f) - o->rot;
+    } else if (((o->tpFm & 5) || redirectsDash) && g_tpExitTurnHook && g_tpExitTick >= 0) {
+        // GD Win 2.2091: teleportPlayer subtracts the exit's live rotation at RVAs 0x3162db..0x3162dd.
+        const double turn = g_tpExitTurnHook(o->uid, g_tpExitTick);
+        if (turn != 0.0) forceAngle = (float)((double)forceAngle - turn);
+    }
+    if (o->tpFm & 4) redirectPlayerForce(c, forceAngle, o->tpRmod, o->tpRmin, o->tpRmax);
     else if (o->tpFm & 1) {   // the static force (teleportPlayer 0x315f20 after the streak call: +0x759 set); +0x75c is the strength, +0xef adds to the velocity instead of setting it
         const bool add = (o->tpFm & 2) != 0;
         if (o->tpF == 0.0f && !add) { P.u8(0x95a, 0); P.f64(po::Vy, 0.0); if (P.u8(0xb78)) { P.f64(0xb00, 0.0); P.u8(0xb9c, 0); } }
         else {
-            const float a = o->tpAng * 0.017453292f;
+            const float a = forceAngle * 0.017453292f;
             const float px = std::cos(a), py = std::sin(a);                         // ccpForAngle
             const float len = std::sqrt(py * py + px * px);
             if (0.0f < len) {
@@ -1832,6 +1906,7 @@ inline void teleportPortal(Ctx& c, GObj* o) {
             }
         }
     }
+    if (redirectsDash) redirectDash(c, forceAngle);
     if (c.L.dual) unsup(c, 1101);
 }
 
@@ -1897,7 +1972,7 @@ inline void toggleMode(Ctx& c, int flag, bool on) {
     }
     if (on) switchedToMode(c, flag);
     if (flag == kBall) {
-        if (!on) setNodeRotation(P, P.u8(po::Upside) ? 180.0f : 0.0f);   // toggleRollMode 0x4f9840 lines 36-44: leaving the ball calls vtable +0x160 (setRotation, argument lost in the decompile) after updatePlayerBirdFrame; the asm at 0x4f995e..0x4f997c reads +0x9c7 (neg al; sbb ecx, ecx; and ecx, 0xb4): 180 for an upside-down player, else 0; w_149725478_4510 t=4696 (ball -> cube portal: the game's rotation 0, the shadow's 952)
+        if (!on) setNodeRotation(P, P.u8(po::Upside) ? 180.0f : 0.0f);   // toggleRollMode 0x4f9840 lines 36-44: leaving the ball calls vtable +0x160 (setRotation, argument lost in the decompile) after updatePlayerBirdFrame; the asm at 0x4f995e..0x4f997c reads +0x9c7 (neg al; sbb ecx, ecx; and ecx, 0xb4): 180 for an upside-down player, else 0; w_<custom>_4510 t=4696 (ball -> cube portal: the game's rotation 0, the shadow's 952)
         rotReset(P);
         return;
     }
@@ -1910,7 +1985,7 @@ inline void toggleMode(Ctx& c, int flag, bool on) {
     if (flag == kSwing && on) unsup(c, 1201);           // checkRepellPlayer (the layer), the swing fire sprites
     if (!on) {
         resetPlayerIcon(P);
-        if (flag == kSwing) setNodeRotation(P, P.u8(po::Upside) ? 180.0f : 0.0f);   // toggleSwingMode 0x4f8dd0: the off branch (0x4f9010) ends with setRotation(upside ? 180 : 0) (0x4f9026..0x4f9044); w_146917834_15070 t=15127 (swing -> cube portal, upside down: the game's 180)
+        if (flag == kSwing) setNodeRotation(P, P.u8(po::Upside) ? 180.0f : 0.0f);   // toggleSwingMode 0x4f8dd0: the off branch (0x4f9010) ends with setRotation(upside ? 180 : 0) (0x4f9026..0x4f9044); w_<custom>_15070 t=15127 (swing -> cube portal, upside down: the game's 180)
     } else {
         if (flag == kWave) {
             const bool fromSpiderCache = P.f32(0x360) == 27.0f;   // the spider's 27 x 27 cache, left as it was when the spider switched off (resetPlayerIcon rebuild = false)
@@ -1924,6 +1999,12 @@ inline void toggleMode(Ctx& c, int flag, bool on) {
     }
 }
 
+// The body angle set by PlayerObject::updateDashArt at 0x4f442a..0x4f4470 (not the spinning child's angle).
+inline void setDashBodyRotation(Mem& P) {
+    float rotation = (float)((P.u8(po::Sideways) ? 90.0 : 0.0) - P.f64(0x580));
+    if (P.u8(po::Leftward)) rotation += 180.0f;
+    setNodeRotation(P, rotation);
+}
 // the portals of type 5, 6, 0x10, 0x13, 0x1a (ship, cube, ball, UFO, wave)
 inline void modePortal(Ctx& c, GObj* o) {
     Mem& P = c.P;
@@ -1935,7 +2016,14 @@ inline void modePortal(Ctx& c, GObj* o) {
     case 0x13: switchedToMode(c, kUfo); toggleMode(c, kUfo, true); break;
     case 0x1a: switchedToMode(c, kWave); toggleMode(c, kWave, true); break;
     case 0x10: switchedToMode(c, kBall); toggleMode(c, kBall, true); break;
-    case 6:    for (int f : {kShip, kUfo, kBall, kWave, kRobot, kSpider, kSwing}) toggleMode(c, f, false); break;
+    case 6:
+        for (int f : {kShip, kUfo, kBall, kWave, kRobot, kSpider, kSwing}) toggleMode(c, f, false);
+        // GD Win 2.2091: collisionCheckObjects calls updateDashArt at RVA 0x31c2c7 even if already a cube.
+        if (P.u8(0x9ec)) {
+            setDashBodyRotation(P);
+            if (c.restartDashSpin) c.restartDashSpin(c);
+        }
+        break;
     case 0x1b: switchedToMode(c, kRobot); toggleMode(c, kRobot, true); break;
     case 0x21: switchedToMode(c, kSpider); toggleMode(c, kSpider, true); break;
     case 0x29: switchedToMode(c, kSwing); toggleMode(c, kSwing, true); break;
@@ -2011,7 +2099,7 @@ inline void ownBoxOf(const GObj& o, float& bw, float& bh) {
 }
 
 // FUN_1404ef700: one object turned +90 degrees about the player''s position (floats, sinf / cosf of the float pi/2: cos is -4.37e-8, not 0), its rotation lowered by 90
-inline void turnObjectAboutPlayer(GObj& o, float px, float py) {
+inline void turnObjectAboutPlayer(GObj& o, float px, float py, float* slopeTurnDy = nullptr) {
     const float sn = std::sin(1.5707964f), cs = std::cos(1.5707964f);
     float bw, bh;
     ownBoxOf(o, bw, bh);
@@ -2020,6 +2108,12 @@ inline void turnObjectAboutPlayer(GObj& o, float px, float py) {
         nx = (cs * dx - sn * (y - py)) + px;
         ny = cs * (y - py) + sn * dx + py;
     };
+    if (slopeTurnDy) {
+        // rotateGameplayObject records the shift of the real position, not the rect centre (2.2091 0x4ef870..0x4ef9ad).
+        const float ox = (float)o.realX(), oy = (float)o.realY();
+        const float turnedY = (float)((double)(cs * (oy - py) + sn * (ox - px)) + py);
+        *slopeTurnDy = turnedY - oy;
+    }
     float nx, ny;
     turn(o.cx, o.cy, nx, ny);
     const float ddx = nx - o.cx, ddy = ny - o.cy;
@@ -2043,17 +2137,18 @@ inline void turnObjectAboutPlayer(GObj& o, float px, float py) {
 inline bool handleRotatedCollisionInternal(Ctx& c, float dt, GObj* O, const float* rectArg, bool noOverlap, bool forced, bool slope) {
     Mem& P = c.P;
     const float x0 = P.f32(po::PosX), y0 = P.f32(po::PosY);
+    float slopeTurnDy = 0.0f;
     std::vector<std::pair<GObj*, GObj>> saved;
     auto turnOne = [&](GObj* o) {
         for (const auto& s : saved) if (s.first == o) return;
         saved.push_back({o, *o});
-        turnObjectAboutPlayer(*o, x0, y0);
+        turnObjectAboutPlayer(*o, x0, y0, slope && o == O ? &slopeTurnDy : nullptr);
     };
     turnOne(O);
     for (int u : c.touched) if (GObj* t = c.byUid(u)) turnOne(t);
     bool r = false;
     if (!slope) r = collidedWithObjectInternal(c, dt, O, rectArg, noOverlap);
-    else collidedWithSlopeInternal(c, dt, O, forced);
+    else collidedWithSlopeInternal(c, dt, O, forced, slopeTurnDy);
     const float x1 = P.f32(po::PosX), y1 = P.f32(po::PosY);
     setPosition(P, (y1 - y0) + x0, y0 - (x1 - x0));
     for (const auto& s : saved) {                 // unrotateGameplayObject: the geometry as it was; what the pass marked on the object stays
@@ -2063,6 +2158,15 @@ inline bool handleRotatedCollisionInternal(Ctx& c, float dt, GObj* O, const floa
         for (int k = 0; k < 8; ++k) o.gc[k] = g.gc[k];
     }
     return r;
+}
+// GJBaseGameLayer::destroyObject (2.2091 0x31d460) marks +0x3d2 at 0x31d536; collisionCheckObjects skips it (0x31bdc8).
+// It emits DestroyBlock at 0x31d568..0x31d575. Platformer head contacts first set +0x996, cleared at update end (0x4e817c).
+// Do not unfile the object or mark it inactive: staticObjectsInRect still tests its box.
+inline void destroyBreakable(Ctx& c, GObj& o, bool platformerContact) {
+    if (platformerContact) c.P.u8(0x996, 1);
+    o.activated = true;
+    if (c.actLog) c.actLog->push_back(&o);
+    if (c.gameEvents) c.gameEvents->push_back({gdev::gdEventOfType(o.type), o.uid, o.type});
 }
 // Does the pass's answer for this object depend on whether the contact is the first one (`fresh`)? Only the types whose case in collisionCheckObjects reads it
 // (portals, pads, mirrors, size / swing / dual portals, speed portals: selfshadow.hpp takes the speed from a fresh 0x14 fired entry) do. The Special objects (0x28), the
@@ -2099,7 +2203,7 @@ inline void collisionCheckObjects(Ctx& c, float dt, const std::vector<GObj*>& ca
     auto callKeyOf = [&](const GObj& q) -> int64_t {
         if (q.extCol) return -1;
         auto cellOf = [](double v, float s) -> int { if (!(v > 0.0)) return 0; return (int)(v < 1e7 ? (double)s * v : (double)(s * 1e7f)); };
-        return ((int64_t)cellOf((double)q.cx + (double)q.secDx, c.L.scaleX) << 32) ^ (int64_t)(uint32_t)cellOf((double)q.cy + (double)q.secDy, c.L.dynHeight ? 0.01f : 0.0f);
+        return ((int64_t)cellOf(q.realX(), c.L.scaleX) << 32) ^ (int64_t)(uint32_t)cellOf(q.realY(), c.L.dynHeight ? 0.01f : 0.0f);
     };
     for (GObj* o : cand) {
         // The rect is a function of the player's bytes, and in this loop only an object that passes the overlap tests below writes them (or the rect's locals). So the read at a call boundary gives the same four numbers unless such an
@@ -2141,13 +2245,13 @@ inline void collisionCheckObjects(Ctx& c, float dt, const std::vector<GObj*>& ca
                 dualFlipSite(c, up0, false); }           // the second player's flip (GJBaseGameLayer::flipGravity 0x319e20)
                 break;
             case 8: case 9: case 0x22:
-                if (fresh) padBump(c, o);
+                if (fresh) { padBump(c, o); gdev::notePadEvents(c.gameEvents, o->uid, o->type); }
                 break;
             case 10:
-                if (fresh) gravityPad(c, o);
+                if (fresh) { gravityPad(c, o); gdev::notePadEvents(c.gameEvents, o->uid, o->type); }
                 break;
-            case 0x2c:
-                if (fresh) { padSpider(c, o); playerRect(P, px, py, pw, ph); }   // --padspiderrect: the spider's teleport moved the body; the objects after the pad in the same pass meet it where it stands now
+            case 0x2c:   // GD Win 2.2091: 0x31cc82 resumes the loop without refreshing the rect; SpiderTeleport at 0x4fdb8d precedes the pad events at 0x31f23a / 0x31f24d.
+                if (fresh) { padSpider(c, o); gdev::notePadEvents(c.gameEvents, o->uid, o->type); }
                 break;
             case 0x2a:                                // the gravity toggle portal: flips whatever the gravity is (collisionCheckObjects case 0x2a; the layer's own flip and the animation are not the player's bytes)
                 if (!fresh) break;
@@ -2188,16 +2292,20 @@ inline void collisionCheckObjects(Ctx& c, float dt, const std::vector<GObj*>& ca
                 // (playerTouchedRing 0x31f5a0 calls ringJump only for a body that is not a ship / UFO / wave / swing and a ring whose [+0x740] claim is 0: a claiming ring waits for the press, pushButton's)
                 if (!P.u8(po::ModeShip) && !P.u8(po::ModeUfo) && !P.u8(po::ModeWave) && !P.u8(po::ModeSwing) && !o->claim
                     && !P.u8(0x9c8) && P.u8(0x992) && P.u8(0x991) && !P.u8(0x9ec)) {
-                    if (c.ringJump) { c.ringJump(c, o); break; }
-                    if (!c.hsKnown) { unsup(c, o->type); break; }
-                    // ringJump's own gate: the ring is not one this press has used, and the class's slot (A for a ring, B for a spawn orb) is down
-                    const int slot = o->type == 0x24 ? 0x994 : 0x993;
-                    if ((c.usedRings && c.usedRings->count(o->uid)) || P.u8((size_t)slot)) break;
-                    if (c.usedRings) c.usedRings->insert(o->uid);
-                    noteFired(c.fireOrder, o->uid);
-                    ringJumpWrites(c, o->type);
-                    if (o->type == 0x24 || o->type == 0x25 || o->type == 0x26 || o->type == 0x2b) unsup(c, o->type);   // (the trigger group, the dash, the spider's jump are not ported)
+                    if (c.ringJump) c.ringJump(c, o);
+                    else if (!c.hsKnown) unsup(c, o->type);
+                    else {
+                        // ringJump's own gate: the ring is not one this press has used, and the class's slot (A for a ring, B for a spawn orb) is down
+                        const int slot = o->type == 0x24 ? 0x994 : 0x993;
+                        if ((!c.usedRings || !c.usedRings->count(o->uid)) && !P.u8((size_t)slot)) {
+                            if (c.usedRings) c.usedRings->insert(o->uid);
+                            noteFired(c.fireOrder, o->uid); gdev::noteOrbEvents(c.gameEvents, o->uid, o->type);
+                            ringJumpWrites(c, o->type);
+                            if (o->type == 0x24 || o->type == 0x25 || o->type == 0x26 || o->type == 0x2b) unsup(c, o->type);   // (the trigger group, the dash, the spider's jump are not ported)
+                        }
+                    }
                 }
+                if (o->type == 0x2e) playerRect(P, px, py, pw, ph);   // GD Win 2.2091: RVA 0x31cde1 jumps to the rect refresh at 0x31d282 after touching a teleport orb.
                 break;
             case 0x28:                                // GameObjectType::Special (collisionCheckObjects case 0x28, no once-gate): by object id, a grace counter the update counts down
                 switch (o->objectId) {
@@ -2223,7 +2331,7 @@ inline void collisionCheckObjects(Ctx& c, float dt, const std::vector<GObj*>& ca
                 }
                 break;
             case 23:                                  // dual portal: the second body is born from the first one as it stands now (earlier objects of the pass have acted)
-                if (fresh) { c.bornFired = true; c.bornY = P.f32(po::PosY); c.bornVy = P.f64(po::Vy); P.u8(0xaa1, 1); if (!dualPortalHook(c, true)) unsup(c, o->type); }   // toggleDualMode (0x31de96): both players' +0xaa1 := the layer's dual flag (+0x422), here just set; hwwatch=0xaa0 on s_spider_dn_116791791 t=10494
+                if (fresh) { c.bornFired = true; c.bornY = P.f32(po::PosY); c.bornVy = P.f64(po::Vy); P.u8(0xaa1, 1); if (!dualPortalHook(c, true)) unsup(c, o->type); }   // toggleDualMode (0x31de96): both players' +0xaa1 := the layer's dual flag (+0x422), here just set; hwwatch=0xaa0 on s_spider_dn_<custom> t=10494
                 break;
             case 24:                                  // dual portal off: toggleDualMode(false) copies the layer's dual flag (0) into both players' +0xaa1 (the same store as the dual-on portal; read, not measured)
                 if (fresh) { P.u8(0xaa1, 0); if (!dualPortalHook(c, false)) unsup(c, o->type); }
@@ -2395,7 +2503,7 @@ inline int checkCollisions(Ctx& c, float dt, bool ignoreDamage, const std::vecto
     {
         // GJBaseGameLayer::checkCollisions 0x31aae0, the loop before each solid's overlap test: while the player stands on something (+0x608 and +0x660 set), a solid that is in a group and has moved down since the last tick
         // (up, for a flipped player) is tested with its rect grown by dt * 5 in the direction it left; if the player's rect meets that, the solid is registered as +0x600 (postCollision then counts it as touching and lands
-        // the player on the ground object that followed it) and the registration stops for this pass. Found 2026-10-29 at the robot landing t=7239 (wtcap/s_robot_dn_111832753).
+        // the player on the ground object that followed it) and the registration stops for this pass. Found 2026-10-29 at the robot landing t=7239 (wtcap/s_robot_dn_<custom>).
         bool preReg = P.get<int64_t>(po::GroundObj) != 0 && P.u8(0x660) != 0;
         for (size_t k = 0; k < solids.size(); ++k) {
             GObj* o = solids[solids.size() - 1 - k];
@@ -2406,10 +2514,12 @@ inline int checkCollisions(Ctx& c, float dt, bool ignoreDamage, const std::vecto
             if (preReg && o->groupCount > 0) {
                 bool hit = false;
                 if (o->cx != o->prevCx || o->cy != o->prevCy) {
-                    const bool down = !flip ? (o->cy < o->prevCy) : (o->prevCy < o->cy);
+                    // GD Win 2.2091: RVAs 0x31b8f7 / 0x31b93a read gravity after the portal and pad pass.
+                    const bool solidFlip = P.u8(po::Upside) != 0;
+                    const bool down = !solidFlip ? (o->cy < o->prevCy) : (o->prevCy < o->cy);
                     if (down) {
                         float gy = o->ry, gh = o->rh + dt * 5.0f;
-                        if (flip) gy -= dt * 5.0f;
+                        if (solidFlip) gy -= dt * 5.0f;
                         if (rectsIntersect(px, py, pw, ph, o->rx, gy, o->rw, gh)) { setObj(c, po::Collided, o); hit = true; }
                     }
                 }
@@ -2481,7 +2591,7 @@ inline bool dualPortalHook(Ctx& c, bool on) {
 // the new directions. GJBaseGameLayer::rotateGameplay 0x31f980 hands the trigger's mvdir / gnddir / editvel / vmodx / vmody / ovrvel / dontslide to the player's rotateGameplay (22091: FUN_1404f7fa0
 // at 0x4f7fa0; Broma's name for 0x35ac20 is a vector insert), ported here from its decompile. NOT ported: the sprite and streak calls (updatePlayerArt, placeStreakPoint, the wave's streak restart,
 // the particle reset), the layer's own half (the swarm channel +0x33c and its reverse map, the vtable +0x518 call with the trigger-to-player offset, +0x75c) -- those are the model's queue's
-// bookkeeping, not the body's bytes -- and the dash / ball arms (+0x9ec, +0x9c3 set: counted as not ported). The point +0xa34 is set to what DAT_14090b428 holds, which is a static the file does not
+// bookkeeping, not the body's bytes -- and the ball arm (+0x9c3 set: counted as not ported). The point +0xa34 is set to what DAT_14090b428 holds, which is a static the file does not
 // initialise (zero here; nothing in a cube's physics reads it). A trigger in rotSpent (the uids the caller knows have fired) or already turned on in this pass does nothing; with no rotSpent given
 // the pass cannot tell a first touch from a later one and turns nothing.
 inline void playerRotateGameplay(Ctx& c, const GObj& o) {
@@ -2524,7 +2634,27 @@ inline void playerRotateGameplay(Ctx& c, const GObj& o) {
             runNormalRotation(P, false, 1.0f);
         }
     }
-    if (P.u8(0x9ec) != 0 || P.u8(po::ModeBall)) unsup(c, 1102);   // the dash / ball arms (the rotation swap +0x570 / +0x578, the angle +0x580, checkRepellPlayer)
+    if (P.u8(0x9ec)) {
+        // GD Win 2.2091: rotateGameplay swaps 0x570/0x578 at RVA 0x4f8337..0x4f8354, rounding old 0x570 through float.
+        if (sw1 != sw0) {
+            const float travel = (float)P.f64(0x570);
+            P.f64(0x570, P.f64(0x578));
+            P.f64(0x578, (double)travel);
+        }
+        // RVA 0x4f8397..0x4f840b mirrors the dash angle on a direction change, normalizes it, then restarts 0x4f43c0.
+        const bool left = P.u8(po::Leftward) != 0;
+        double angle = P.f64(0x580);
+        if (lf0 != (uint8_t)left) {
+            if (sw1 != sw0) angle += 180.0;
+            angle = (angle > 0.0 ? 180.0 : -180.0) - angle;
+        }
+        if (angle > 180.0) angle -= 360.0;
+        else if (angle < -180.0) angle += 360.0;
+        P.f64(0x580, angle);
+        setDashBodyRotation(P);
+        if (c.restartDashSpin) c.restartDashSpin(c);
+    }
+    if (P.u8(po::ModeBall)) unsup(c, 1102);   // the ball-specific behavior is still not ported
 }
 
 }  // namespace gdcol

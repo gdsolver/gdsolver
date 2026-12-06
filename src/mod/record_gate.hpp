@@ -381,12 +381,36 @@ inline Snap take() {
         auto* ll = LocalLevelManager::sharedState();
         if (!gm) { s.why = "no GameManager"; return s; }
         std::string xml, how;
-        if (!decode(gm->getCompressedSaveString(), xml, how)) { s.why = "GameManager: " + how; return s; }
+        using Clk = std::chrono::steady_clock;
+        const auto q0 = Clk::now();
+        const std::string gmSave = gm->getCompressedSaveString();
+        const auto q1 = Clk::now();
+        if (!decode(gmSave, xml, how)) { s.why = "GameManager: " + how; return s; }
+        const auto q2 = Clk::now();
         flatten(xml, s.gm);
+        const auto q3 = Clk::now();
+        const size_t gmXmlBytes = xml.size();
+        double cmpMs = 0;
+        if (g_endProf) {   // cfg endprof: what ZipUtils::compressString (the tail of getCompressedSaveString) costs on this plist, to split gmSave into building the plist and compressing it
+            const auto c0 = Clk::now();
+            const std::string again = cocos2d::ZipUtils::compressString(xml, false, 0, -1);
+            cmpMs = std::chrono::duration<double, std::milli>(Clk::now() - c0).count();
+            if (again.empty()) cmpMs = -1;
+        }
+        double llMs = 0;
         if (ll) {
+            const auto l0 = Clk::now();
             xml.clear();
             if (decode(ll->getCompressedSaveString(), xml, how)) flatten(xml, s.ll);
             // An empty local-levels save is a normal state (no levels made): not an error.
+            llMs = std::chrono::duration<double, std::milli>(Clk::now() - l0).count();
+        }
+        if (g_endProf) {   // cfg endprof: where one snapshot's time goes
+            char b[200];
+            std::snprintf(b, sizeof(b), "endprof: memaudit.take gmSave=%.1f decode=%.1f flatten=%.1f compress=%.1f ll=%.1f keys=%zu xmlBytes=%zu",
+                          std::chrono::duration<double, std::milli>(q1 - q0).count(), std::chrono::duration<double, std::milli>(q2 - q1).count(),
+                          std::chrono::duration<double, std::milli>(q3 - q2).count(), cmpMs, llMs, s.gm.size(), gmXmlBytes);
+            writeResult(b, false);
         }
     } catch (const std::exception& e) {
         s.why = std::string("exception: ") + e.what();
@@ -403,7 +427,60 @@ inline Snap take() {
 inline Snap g_start;          // when the session opened, before the level had run a tick
 inline bool g_haveStart = false;
 
+// An audit that is put off until the player has calmed down, so that its ~0.4 s (the game's whole save serialised, see take) does not land while the clear screen or the menu is being used (an
+// interactive run: no quitwhendone, no suite, no serve worker -- a harness reads its result lines at once and keeps the synchronous form). At most one is pending; "calm" is: at least
+// kSettleMinWait seconds since it was put off (the clear screen's own animation is over) and no keyboard or mouse input anywhere for kSettleIdle seconds (Windows GetLastInputInfo; with no such
+// reading the first test alone applies), or kSettleMaxWait seconds at the latest. Whoever needs the baseline or the session state next runs it first -- a new baseline, a level being left,
+// ANY level being entered (PlayLayer::init: a level the player plays between the clear and the audit would otherwise be audited as the bot's), the app's exit (trySaveGame) -- so the lines
+// are always written, from the state they were meant for. The scope is the pending audit's own: the baseline it compares with is g_start, which nothing replaces without running it first.
+// The audits waiting, in the order they were put off (the session's end, then the leave of its level). They share ONE snapshot when they run: it is taken when the player has calmed down, so a
+// quick exit costs one snapshot, not two; a `leak` would be named by both lines, the one the exit's own writes would have named alone included.
+using PendingAudit = std::function<void(const Snap*)>;
+inline std::vector<PendingAudit> g_pending;
+inline std::chrono::steady_clock::time_point g_pendingSince;
+constexpr double kSettleMinWait = 3.0, kSettleIdle = 1.5, kSettleMaxWait = 120.0;
+inline double inputIdleSeconds() {
+#ifdef GEODE_IS_WINDOWS
+    LASTINPUTINFO li{};
+    li.cbSize = sizeof(li);
+    if (GetLastInputInfo(&li)) return (double)(GetTickCount() - li.dwTime) / 1000.0;
+#endif
+    return 1e9;
+}
+inline void runPending() {
+    if (g_pending.empty()) return;
+    auto list = std::move(g_pending);
+    g_pending.clear();
+    Snap snap;
+    const Snap* sp = nullptr;
+    const auto r0 = std::chrono::steady_clock::now();
+    if (g_haveStart && g_start.valid) { snap = take(); sp = &snap; }
+    for (auto& f : list) f(sp);
+    if (g_endProf) {   // cfg endprof: when the put-off audit ran, and what was on screen
+        const double waited = std::chrono::duration<double>(r0 - g_pendingSince).count();
+        const double blocked = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
+        char b[200];
+        std::snprintf(b, sizeof b, "endprof: settle audit ran %.1f s after it was put off, PlayLayer on screen=%d, input idle %.1f s, main thread blocked %.0f ms", waited, PlayLayer::get() ? 1 : 0, inputIdleSeconds(), blocked);
+        writeResult(b, false);
+    }
+}
+inline void armPending() {
+    geode::Loader::get()->queueInMainThread([] {
+        if (g_pending.empty()) return;
+        const double since = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_pendingSince).count();
+        // Not while a level is on screen: the clear screen (and its retry / menu buttons) is where the person is looking, and the snapshot is a ~0.5 s block of the render thread (GD's own plist build).
+        // It runs in the menu once the person has calmed down; before a new attempt (resetLevel), any level's load (PlayLayer::init) or the exit, whichever comes first (all call runPending).
+        if (since >= kSettleMaxWait || (since >= kSettleMinWait && inputIdleSeconds() >= kSettleIdle && !PlayLayer::get())) runPending();
+        else armPending();   // looked at again on the next frame (a closure and a clock reading)
+    });
+}
+inline void defer(PendingAudit f) {
+    const bool first = g_pending.empty();
+    g_pending.push_back(std::move(f));
+    if (first) { g_pendingSince = std::chrono::steady_clock::now(); armPending(); }
+}
 inline void baseline() {
+    runPending();
     if (!g_cfg.memAudit) { g_haveStart = false; return; }
     g_start = take();
     g_haveStart = true;
@@ -426,13 +503,15 @@ inline long long g_leaks = 0;   // changes found in a leak category, summed over
 // Compare what the game would write now with the baseline and say so in result.txt. `when` names
 // the moment ("session end", "after leaving the level"). A report that could not be made says so
 // too: the line is never silent about its own absence.
-inline void report(const char* when) {
+inline void report(const char* when, const Snap* given = nullptr) {
     if (!g_haveStart) return;   // memaudit=0 (or never baselined): the baseline's own line said so
     if (!g_start.valid) {
         writeResult(std::string("memaudit [") + when + "]: UNAVAILABLE -- no baseline (" + g_start.why + ")", false);
         return;
     }
-    const Snap now = take();
+    // `given`: a snapshot the caller took a moment ago for the same question (endSession asks twice with nothing changing between; one snapshot is the game's whole save serialised, ~0.4 s on the render thread)
+    const Snap taken = given ? Snap() : take();
+    const Snap& now = given ? *given : taken;
     if (!now.valid) {
         writeResult(std::string("memaudit [") + when + "]: UNAVAILABLE -- " + now.why, false);
         return;
@@ -466,9 +545,10 @@ inline void report(const char* when) {
 // there are none, or when the audit could not be made (its own line says so). The line's fixed list of counters (LevelProgress) cannot name a field
 // nobody has heard of -- 2.209's practice-attempt counter grew by one per restore in a takeover while the line read `none` -- and this is what
 // stops that line from saying `none` about a key it does not look at.
-inline std::string levelRecordChanges() {
+inline std::string levelRecordChanges(const Snap* given = nullptr) {
     if (!g_haveStart || !g_start.valid) return std::string();
-    const Snap now = take();
+    const Snap taken = given ? Snap() : take();
+    const Snap& now = given ? *given : taken;
     if (!now.valid) return std::string();
     std::vector<Change> ch;
     diffFlat("gm", g_start.gm, now.gm, ch);

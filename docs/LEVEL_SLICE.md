@@ -255,25 +255,50 @@ one of the level the session was started on.
 | `stagecutcheck` | 2 | a cut that splits a group a kept trigger reads as a position: 0 = nothing, 1 = a log line, 2 = moved to the nearest x that does not (or dropped) |
 | `stagecutwindow` | 3000 | px a cut may move under `stagecutcheck=2` |
 | `stagebreak` | 0 | n > 0 = the plan handed from piece to piece keeps its first n inputs: a hand-off that parts on purpose (test) |
+| `stageauto` | 0 (off); a level whose slice keeps 42,000 or more objects gets 4 by itself (`stageautogate`) | n >= 2: the cuts are chosen from the level's own data (n pieces, the last being the level or its slice) -- see "Automatic cuts" below; a given `stagecuts` wins |
+| `stageautoobjs` | 0 | m > 0: about m weighted objects to a piece instead of a piece count |
+| `stageautometric` | 0 | the weight: 0 = the objects the slice kept (a placeholder is not one), 1 = equal x |
+| `stageautogate` | 42000 | N > 0: with no `stagecuts` / `stageauto` given, `stageauto=4` is in force when the slice keeps at least N objects; 0 = the gate is closed |
 
 ## Stages (`stagecuts`)
 
 A development aid for long levels. The level (the slice's copy of it, when the
 slice applies; otherwise the level itself) is cut at each x -- everything past
-the cut is gone, as `py/cutlevel.py` cuts it -- and solved piece by piece in one
+the cut is gone -- and solved piece by piece in one
 game: the plan that clears a piece is flown first on the next, longer one, and
 the last piece is the copy (verified on the level, as ever) or the level itself.
 The swap and what carries are the slice's own (see "What carries across a swap");
 a piece's clear is handed on, not verified or filed.
 
-The plan one piece hands the next is a seed from the same run, so a solve this
-way is not reported as a cold solve. Every piece is solved cold; only the last
-starts from the plan in hand. Measured on a long custom level (220,116 objects, slice on,
+The plan one piece hands the next is a seed from the same run. With the cuts given by hand
+(`stagecuts`) a solve this way is not reported as a cold solve: a person chooses an x, and may choose it by
+knowing where the level is hard. With the cuts chosen by the mod from the level's own data alone
+(`stageauto`, "Automatic cuts" below) nothing about where the level is hard goes into them, every piece is
+solved cold, and the plan handed on is the same run's own, as the slice's carry is; such a solve is counted
+as a cold solve, and the log lines say how the cuts were chosen. Measured on a long custom level (220,116 objects, slice on,
 one game, load from other sessions): cut at x=37,300 476 s; cut at 20,000 and
 37,300 392 s; the hand-off between pieces takes about 4 s. A cut inside a cluster
 of portals can hand on a lane that dead-ends past it (a long custom level at x=45,400);
 the loop then walks back on the longer piece as after any wall. The look-ahead
 after a hand-off is the cfg's `dpstephorizon` (6500 in these runs).
+
+### Automatic cuts (`stageauto`)
+
+`stageauto=n` takes no x. The cuts come from the level string alone: every object that has an x is given a
+weight (`stageautometric`: 0 counts the objects the slice kept, a placeholder not being one; 1 weighs nothing
+and cuts at equal x), and the n - 1 cuts go where the running weight first reaches j/n of the total. Each cut
+then goes through `stagecutcheck` below, which moves it to the nearest safe x or drops it. `stageautoobjs=m`
+asks for about m weighted objects to a piece instead (the piece count is the total over m, rounded up).
+The log says what was chosen and why -- `stage: auto cuts from the level's own data ... no x or wall given`,
+one `stage: auto cut j of n-1 at x=... (weight up to it ... %)` per cut, and the check's own line for a cut it
+moves or drops -- so the way the cuts were reached can be read back.
+`stageautogate=N` turns it on by itself when nothing was asked for: the cut's census gives the objects it
+keeps (the level's objects less the ones the run cannot depend on, the number `slicemin` is measured
+against), and at N or more `stageauto=4` is in force. The result file says which -- `stage: gate open|closed
+- the slice keeps K objects, cfg stageautogate=N`. The default 42000 sits above the largest kept count of the
+official levels (6,123) and of the Extreme Demons that clear in a single pass (34,417), and below the one
+that does not (49,623). The weight is one function
+(`stageObjectWeight`, `src/mod/level_slice.hpp`), the place to change the yardstick.
 
 ### Where a cut may go (`stagecutcheck`)
 

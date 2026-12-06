@@ -25,22 +25,29 @@
 #include <utility>
 #include <vector>
 
+#include <optional>
 namespace dp {
+// the searches' own model.prepare calls of the current stage: their seconds and their number (cli.hpp g_callStages; print only)
+inline double g_stagePrepS = 0;
+inline long long g_stagePrepGroups = 0;
 
 // --trigsupply-group (trigshadow_live.hpp, P6-0): the movers of the supplied groups take the shadow's place for the tick, and dcx / dcy the step from tick t-1 to t (both read in the same phase). The search runs
 // it after model.prepare; a walk (model.hpp rollout, the --replay path) through g_rolloutPlaceHook after prepareGroup -- the same block, so the two cannot drift.
 inline void supplyPlaceMovers(const GroupEnv& env, int gframe, int grev) {
-    // --trigsupply-all (gd-04, a custom level:15800 g276): in a rotated gameplay frame the group's x is the frame's, not the world x the position triggers cross (the Move never fires in the shadow's timeline): the model's placement stays
-    if (g_trigLive.supplyAll && gframe != 0) { ++g_trigLive.supFrame; return; }
+    // --noplaceturned supplies in a turned frame too (the one exception to this return). --trigsupply-all (gd-04, a custom level:15800 g276): in a rotated gameplay frame the group's x is the frame's, not the world x the position triggers cross (the Move never fires in the shadow's timeline): the model's placement stays
+    if (g_trigLive.supplyAll && gframe != 0 && !g_noPlaceTurned) { ++g_trigLive.supFrame; return; }
     const std::vector<const Obj*>& near = env.near;
     const std::vector<const Obj*>& ports = env.ports;
     const std::vector<const Obj*>& pads = env.pads;
     const std::vector<const Obj*>& orbs = env.orbs;
     const std::vector<const Obj*>& slps = env.slps;
+    static const std::vector<const Obj*> noSpds;
+    const std::vector<const Obj*>& spds = g_noPlaceFormula ? env.spds : noSpds;   // --noplaceformula: no formula places a moving speed portal, so the supply does (without the flag: as before)
     std::vector<Obj*> done;
-    for (const std::vector<const Obj*>* lp : {&near, &ports, &pads, &orbs, &slps})
+    for (const std::vector<const Obj*>* lp : {&near, &ports, &pads, &orbs, &slps, &spds})
         for (const Obj* oc : *lp) {
             if (!oc || !oc->dynObj || std::find(done.begin(), done.end(), const_cast<Obj*>(oc)) != done.end()) continue;
+            if (g_shadowAreaYUid != -1 && shadowAreaYWants(oc->uid, oc->type)) const_cast<Obj*>(oc)->ayT = -1;   // (--shadowareay: the Obj is shared by the groups of a tick; a group that does not supply it must not read another's pieces)
             double sx, sy, spx, spy;
             if (!g_trigLive.valueAt(oc->uid, sx, sy, spx, spy)) {
                 // A turned hazard that has a recording is not supplied (no slot: its place is the rows'), but its box is not in the rows -- they hold the bound -- and what grows it is the timeline's scale since the
@@ -56,7 +63,8 @@ inline void supplyPlaceMovers(const GroupEnv& env, int gframe, int grev) {
             if (!(t_sqDyn && t_sqDyn->sqTouch(o))) g_sqForeign.store(true, std::memory_order_relaxed);   // the supply writes the object from here on (marked also where the ground clamp below leaves it): dynamics.hpp sqHead
             // GD's getObjectRect (what the recording and so the model's cx / cy / hh hold) raises the top of a rect that lies wholly below y = 0 up to 0: the rect's centre is then not the object's position
             // (measured on a custom level, w104 flight, wtrace against grouptrace: 1,827 of 1,827 differing rows have cy + h / 2 = 0 exactly, and no row of a rect wholly below 0 agrees). The model's own placement is that rect: kept.
-            if (!gframe && sy < 0.0 && std::fabs(o->cy + o->hh) < 0.02) { ++g_trigLive.supGround; continue; }
+            // --noplaceformula: the model's place can be the object's start, whose rect ends at 0 without being a raised one: only a rect the timeline has wholly below 0 is the raised one.
+            if (!gframe && sy < 0.0 && std::fabs(o->cy + o->hh) < 0.02 && (!g_noPlaceFormula || sy + o->hh < 0.02)) { ++g_trigLive.supGround; continue; }
             double fx = sx, fy = sy, fpx = spx, fpy = spy, olx = o->cx, oly = o->cy;
             if (gframe) { toFrame(gframe, sx, sy, fx, fy); toFrame(gframe, spx, spy, fpx, fpy); fromFrame(gframe, o->cx, o->cy, olx, oly); }
             g_trigLive.dbgFrame = gframe; g_trigLive.dbgRev = grev;
@@ -65,6 +73,11 @@ inline void supplyPlaceMovers(const GroupEnv& env, int gframe, int grev) {
             // The previous place is the timeline's too. Obj::pcy (read by shadowPlaceMovers before cy - dcy) came from the model's own formula (Dynamics::groupPrevApply, or the last place the thread's
             // Dynamics made for another group): with cy and dcy the supply's it would be another world's step, and the pass would ride a mover whose previous and current place have two sources.
             o->pcy = (float)fpy;
+            if (g_shadowAreaYUid != -1 && shadowAreaYWants(o->uid, o->type) && !gframe) {   // --shadowareay: the pieces of the place for a state to put its own displacement on (shadow_step.hpp shadowAreaYPlace)
+                double bx = 0, by = 0, cxA = 0; const gdtrig::AreaDef* ad = nullptr;
+                if (g_trigLive.areaYAt(o->uid, bx, by, cxA, ad)) { o->ayBx = bx; o->ayBy = by; o->ayCx = cxA; o->ayArea = ad->uid; o->ayDef = ad; o->ayT = g_trigLive.lastT; }
+                else o->ayT = -1;
+            }
             // The object's own scale is the timeline's too (a Transform that scales takes it along): the shadow's world reads it for a saw's radius (shadowPlaceMovers), where the load scale stood.
             { float qx = 1.f, qy = 1.f, px = 1.f, py = 1.f; if (g_trigLive.scaleAt(o->uid, qx, qy, px, py)) { if (gframe & 1) { std::swap(qx, qy); std::swap(px, py); } o->sclX = qx; o->sclY = qy; o->sclPX = px; o->sclPY = py; o->sclT = g_trigLive.lastT; } }
             // The object's own angle is the timeline's too (a Rotate turns a portal about its own centre: the place does not change, the box does). The placement turns a box by the recording's angle
@@ -76,6 +89,61 @@ inline void supplyPlaceMovers(const GroupEnv& env, int gframe, int grev) {
                 if (g_trigLive.rotAt(o->uid, rdeg)) { o->rotSup = rdeg; o->rotT = g_trigLive.lastT; }   // (stamped with its tick, as the scale: object.hpp)
             }
         }
+}
+inline bool snappedSupplyPlace(int uid, double hh, double& x, double& y, double& px, double& py) {
+    if (!g_trigLive.supplyOn()) return false;
+    double sx, sy, spx, spy;
+    if (!g_trigLive.valueAt(uid, sx, sy, spx, spy)) return false;
+    if (sy < 0.0 && sy + hh < 0.02) return false;   // (a rect wholly below y = 0: GD's is the raised one, as in supplyPlaceMovers)
+    x = sx; y = sy; px = spx; py = spy;
+    return true;
+}
+// --shadowareay (T219): after the group's placement, the movers an Area centred on the player moves stand where THIS state's displacement puts them. The Area reads the player's world y of the tick before,
+// which is this state's y before the tick (s.y: shadowAdvanceImpl's State is the one before), and the x of its centre is the group's (the supply's pieces, Obj::ayCx); the place without the Area's offset is
+// the supply's (Obj::ayBx / ayBy) -- the group's placement is replaced, never added to. Frame 0 only. A mover the supply gave no pieces for stands where the group's placement put it.
+inline void shadowAreaYPlace(ShadowThread& T, const StepCtx& K, const State& s) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (K.sgen == 0 || T.ayGen != K.sgen || T.ayGenT != K.t) {   // the group tick's stamped movers, found once (their stamps are this tick's: Obj::ayT)
+        T.ayObjs.clear();
+        if (K.near) for (const Obj* o : *K.near) {
+            if (!o || o->ayT != K.t || !o->ayDef || !shadowAreaYWants(o->uid, o->type)) continue;
+            const long long ix = shadowIdxOf(T, o->uid);
+            if (ix >= 0 && g_shBase.mover[(size_t)ix]) T.ayObjs.emplace_back(o, ix);
+        }
+        T.ayGen = K.sgen; T.ayGenT = K.t;
+    }
+    if (T.ayObjs.empty()) return;
+    AreaYStats& St = g_areaYStats;
+    St.calls.fetch_add(1, std::memory_order_relaxed);
+    const gdtrig::TrigShadow& Z = *g_trigLive.curSh();
+    for (const auto& oi : T.ayObjs) {
+        const Obj* o = oi.first;
+        gdcol::GObj& G = T.world[(size_t)oi.second];
+        const gdtrig::AreaDef& def = *(const gdtrig::AreaDef*)o->ayDef;
+        const float cxf = (float)o->ayCx;
+        auto placeFor = [&](float cy, float& px, float& py) {
+            float dx = 0, dy = 0; double nx = o->ayBx, ny = o->ayBy;
+            if (Z.areaYDisp(def, cxf, cy, o->ayBx, o->ayBy, dx, dy)) { nx += (double)dx; ny += (double)dy; }   // (the timeline's own: o.x += (double)dx)
+            px = (float)nx; py = (float)ny;
+        };
+        float ax, ay;
+        placeFor(s.y, ax, ay);
+        {   // control: the group's place (the supply's, as shadowPlaceMovers took it) is the one this state's y gives (a walk's single state), or the one y = 0 gives (a live group): the pieces and the formula are the timeline's own
+            float zx, zy; placeFor(0.0f, zx, zy);
+            const float gx = (float)o->cx, gy = (float)o->cy;
+            if (gx == ax && gy == ay) St.ctlSameY.fetch_add(1, std::memory_order_relaxed);
+            else if (gx == zx && gy == zy) St.ctlSame0.fetch_add(1, std::memory_order_relaxed);
+            else St.ctlNeither.fetch_add(1, std::memory_order_relaxed);
+        }
+        St.placed.fetch_add(1, std::memory_order_relaxed);
+        if (ax != (float)o->cx || ay != (float)o->cy) St.moved.fetch_add(1, std::memory_order_relaxed);   // (other than the group's placement)
+        if (G.cx != ax || G.cy != ay) {   // (the box and the previous place stay; shadowPlaceMovers writes a place the same way)
+            G.cx = ax; G.cy = ay; G.rx = ax - G.rw * 0.5f; G.ry = ay - G.rh * 0.5f;
+            T.sh.moverMoved((size_t)oi.second);
+        }
+    }
+    T.ayDirty = true;
+    St.ns.fetch_add((long long)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
 }
 // K1 (dynamics.hpp sqGateAnchored): the supply's on/off of the model's anchored movers as g_supplyOnHook gives it for the group being placed, kept per mover from call to call (`m.v`: 0 off, 1 on,
 // 2 no answer, 3 not read yet). Read-only on the supply, in model code: the timeline's objects are read where supVal reads them (the object's disable counter before the group's step, `blind` after it), and
@@ -94,7 +162,7 @@ inline void supplyOnSync(SupOnMirror& m, const std::vector<int>& uids, std::vect
     SupOnSt& st = *static_cast<SupOnSt*>(m.st.get());
     const bool supOn = T.supplyOn();
     const size_t n = uids.size();
-    const size_t pages = T.supCur ? T.supCur->objs.pageCount() : 0;
+    const size_t pages = T.curSh() ? T.curSh()->objs.pageCount() : 0;
     if (m.v.size() != n || st.gen != T.supGen || st.n != n || st.supOn != supOn || st.pages != pages) {   // a new supply, another set of movers, another timeline's size: all of it is read again
         st.gen = T.supGen; st.n = n; st.supOn = supOn; st.pages = pages;
         m.v.assign(n, 3);
@@ -106,7 +174,7 @@ inline void supplyOnSync(SupOnMirror& m, const std::vector<int>& uids, std::vect
             if (it == T.supSlot.end()) continue;
             st.slot[j] = it->second;
             const int ix = T.supObj[(size_t)it->second];
-            if (ix >= 0 && T.supCur) pj.emplace_back((uint32_t)T.supCur->objs.pageOf((size_t)ix), (uint32_t)j);
+            if (ix >= 0 && T.curSh()) pj.emplace_back((uint32_t)T.curSh()->objs.pageOf((size_t)ix), (uint32_t)j);
         }
         std::sort(pj.begin(), pj.end());
         st.page.clear(); st.start.clear(); st.list.clear();
@@ -124,14 +192,14 @@ inline void supplyOnSync(SupOnMirror& m, const std::vector<int>& uids, std::vect
         return T.supVal((size_t)sl, v) ? (uint8_t)(v.pon ? 1 : 0) : (uint8_t)2;
     };
     auto setj = [&](size_t j) { const uint8_t nv = tri(j); if (m.v[j] != nv) { m.v[j] = nv; changed.push_back((uint32_t)j); } };
-    if (!supOn || !T.supCur || T.supPre.pageCount() != pages) {   // no answer at all, or a timeline this reader cannot watch: every mover is read
+    if (!supOn || !T.curSh() || T.preObjs().pageCount() != pages) {   // no answer at all, or a timeline this reader cannot watch: every mover is read
         for (size_t j = 0; j < n; ++j) setj(j);
         st.wCur.clear(); st.wPre.clear();
         return;
     }
     st.dirty.assign(st.page.size(), 0);
-    st.wCur.sync(T.supCur->objs, st.page, [&](size_t k) { st.dirty[k] = 1; });
-    st.wPre.sync(T.supPre, st.page, [&](size_t k) { st.dirty[k] = 1; });
+    st.wCur.sync(T.curSh()->objs, st.page, [&](size_t k) { st.dirty[k] = 1; });
+    st.wPre.sync(T.preObjs(), st.page, [&](size_t k) { st.dirty[k] = 1; });
     for (size_t k = 0; k < st.page.size(); ++k)
         if (st.dirty[k]) for (uint32_t q = st.start[k]; q < st.start[k + 1]; ++q) setj((size_t)st.list[q]);
     static const bool check = std::getenv("K1CHECK") != nullptr;
@@ -200,7 +268,7 @@ inline void rolloutGroupShadow(long long t, float dx, const State& s, double x) 
         // the state before this tick's step (x is the tick's), so y is one tick old: a crossing can fire one tick late
         double wxw = std::nan("");
         if ((int)s.frame & 1) { double X = 0.0, Y = 0.0; fromFrame((int)s.frame, 0.0, (double)s.y, X, Y); wxw = X; }
-        g_trigLive.gin = TrigLive::GroupIn{}; g_trigLive.gin.evg = s.evgate;   // (the events the walk's one state raised: the timeline is told them, feedEvents)
+        g_trigLive.gin = TrigLive::GroupIn{}; g_trigLive.gin.camTouch = camTouchOf(s) != 0; g_trigLive.gin.evg = s.evgate; g_trigLive.gin.btn = s.trigBtn & (uint32_t)s.trig.word(0);   // (the events the walk's one state raised: the timeline is told them, feedEvents)
         g_trigLive.group(t, dx, s.trig.word(0), (int)s.frame, (int)s.rev, 0, 0, x, s.fireB, s.frame == 0 ? (double)s.y : std::nan(""), wxw);
     }
 }
@@ -220,8 +288,39 @@ inline bool supBoxPlace(int uid, double& x, double& y, bool& on) {   // shadow_s
 }
 inline const bool g_tpEventsHooksInstalled = [] { g_tpEventsHook = &tpEventsAt; g_tpEventsSupplyOnHook = &tpEventsSupplyOn; g_tpEventsModelledHook = &tpEventsModelled; g_supBoxPlaceHook = &supBoxPlace; return true; }();
 inline const std::vector<int>& gravEventsAt(long long t) { return g_trigLive.gravFiresAt(t); }
+// --shadowareay: the hazards whose sole Area is the shape shadowAreaYPlace places again, from the supplied uids; once per set of slots (their uids do not change with the tick).
+inline std::shared_ptr<const std::vector<int>> areaYHazards() {
+    static std::mutex mu; static long long gen = -1; static std::shared_ptr<const std::vector<int>> v;
+    std::lock_guard<std::mutex> lk(mu);
+    if (g_trigLive.curSh() && (gen != g_trigLive.supGen || !v)) {
+        auto nv = std::make_shared<std::vector<int>>();
+        for (const int uid : g_trigLive.supplyUids) {
+            const auto it = g_shBase.idx.find(uid);
+            if (it == g_shBase.idx.end() || g_shBase.objs[(size_t)it->second].type != 2) continue;
+            if (g_trigLive.areaYAreaOf(uid) >= 0) nv->push_back(uid);
+        }
+        v = nv; gen = g_trigLive.supGen;
+    }
+    return v ? v : std::make_shared<const std::vector<int>>();
+}
 inline void supplyHitsOf(double x0, double x1, SupHits& out) {
-    if (g_trigLive.supplyOn()) g_trigLive.supplyHits(x0, x1, out);
+    if (!g_trigLive.supplyOn()) return;
+    g_trigLive.supplyHits(x0, x1, out);
+    // --shadowareay: the lists are chosen by the supply's place of the mover, which stands for y = 0 in a live group; a state's displacement puts it anywhere within the Area's own distance of the place without the
+    // offset (a candidate superset: the hazard pass tests it). Added when no place of it is in the window, so the group's lists hold it whenever some state's place could be.
+    if (g_shadowAreaYUid != -1) {
+        const auto ayH = areaYHazards();
+        for (const int uid : *ayH) {
+            if (g_shadowAreaYUid != -2 && uid != g_shadowAreaYUid) continue;
+            double bx = 0, by = 0, cxA = 0; const gdtrig::AreaDef* d = nullptr;
+            if (!g_trigLive.areaYAt(uid, bx, by, cxA, d)) continue;
+            bool have = false;
+            for (const auto& h : out) if (h.first == uid) { have = true; break; }
+            const double reach = 2.0 * std::fabs(d->moveDist);   // (the Area's displacement is (1 - eased) * moveDist along a line: at most |moveDist|, a little over for a curve that overshoots)
+            // (the place given is the one of the Area's reach nearest the window's middle: collect() tests it against the narrower window of its bucket)
+            if (!have && !(bx + reach < x0 || bx - reach > x1)) out.emplace_back(uid, std::min(std::max(0.5 * (x0 + x1), bx - reach), bx + reach));
+        }
+    }
 }
 inline const bool g_rolloutSupplyHooksInstalled = [] { g_rolloutGroupHook = &rolloutGroupShadow; g_rolloutPlaceHook = &rolloutPlaceShadow; g_supplyHitsHook = &supplyHitsOf; g_gravEventsHook = &gravEventsAt; return true; }();
 
@@ -283,9 +382,9 @@ struct DupObs {
     }
     void group(const GroupEnv& env, int gframe, int grev, float gdx, double wLo, double wHi, long long tt, size_t parents) {
         if (tt != t) { flush(); t = tt; }
-        if (!g_trigLive.supplyOn() || !g_trigLive.supCur) { ++noShadow; return; }
+        if (!g_trigLive.supplyOn() || !g_trigLive.curSh()) { ++noShadow; return; }
         gdtrig::Hash2 d;
-        d.addH(g_trigLive.supCur->contentHash()); d.addH(g_trigLive.supCur->trackHash());
+        d.addH(g_trigLive.curSh()->contentHash()); d.addH(g_trigLive.curSh()->trackHash());
         d.addD(env.x); d.addD(wLo); d.addD(wHi); d.addF(gdx); d.add((uint64_t)(uint32_t)gframe | ((uint64_t)(uint32_t)grev << 32));
         gdtrig::Hash2 pc[kParts];
         pc[0].addD(env.x); pc[0].addD(env.xPrev); pc[0].addF(env.dxF);
@@ -533,6 +632,10 @@ inline int g_needSizeMini = 0;
 inline double g_needSpeedX = -1.0;
 inline int g_needSpeedCode = 0;
 inline bool g_needSpeedNot = false;
+// --needgmod <x>:!<mod> (or <x>:<mod>): a state that crosses x with (!=) that gravity factor is dropped; the repair loop's question "is there a way over the wall that does not take the gravity change" (cfg dpneedgmod)
+inline double g_needGmodX = -1.0;
+inline double g_needGmodVal = 1.0;
+inline bool g_needGmodNot = false;
 inline int planPrevHeld(const State& init) {
     return g_planPrevHeld >= 0 ? g_planPrevHeld : (int)init.held;
 }
@@ -1319,7 +1422,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
             A.fireT = F.fireT;
             A.fireX = F.fireX;
             A.fireSpreadT = F.fireSpreadT;
-            A.lockLastX = F.lockLastX;
+            A.lockLastX = F.lockLastX; A.lockTick = -1;
         }
         g_rotTrig = S.rotTrig;
         for (int f = 0; f < 4; ++f)
@@ -1418,6 +1521,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
         // The autonomous triggers the frontier's leader has crossed (model.hpp fireAutoTriggers).
         model.fireAutoTriggers(cur, t);
         if (g_stateCross) stateCrossSyncFire();   // the leader's dates, before any group overrides them
+        ppStretch(0);
         ppSubMark(0);
 
         // ---- speed groups -------------------------------------------------
@@ -1466,9 +1570,36 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
             }
         };
         const bool sigOld = g_groupFire || g_stateCross;   // the signature the groups had before the game events: a level with no listener keeps its size and its contents (groupFireSig is not computed when neither flag is on)
-        std::vector<uint64_t> curSig((sigOld || gdev::evChainOn()) ? cur.size() : 0);
+        const double lockFrom = (gdev::g_lockXKey && g_trigLive.on) ? g_trigLive.lockXFrom() : std::numeric_limits<double>::infinity();   // --lockxkey (game_event.hpp)
+        // --evorderkey: evSig with the chain's order digest in the place of evKey (trigshadow_live.hpp evOrderDigest); the Taps' part as it is
+        const auto evOrderSig = [&](const State& s) -> uint64_t { return (s.evKey && gdev::g_evOrderBreak != 2 ? gdtrig::wkMix(0x4556474fULL, g_trigLive.evOrderDigest(s.evgate, t)) : 0) ^ (tapKeyBits(s) ? gdtrig::wkMix(0x54415347ULL, tapKeyBits(s)) : 0); };
+        std::vector<uint64_t> curSig((sigOld || gdev::evChainOn() || lockFrom < std::numeric_limits<double>::infinity()) ? cur.size() : 0);
         for (size_t i = 0; i < curSig.size(); ++i)
-            curSig[i] = (sigOld ? (groupFireSig(cur[i], t) ^ (g_stateCross ? xcSig(cur[i], t) : 0)) : 0) ^ evSig(cur[i]);   // --statecross: what the members dated themselves; evSig: the game events they raised that an Event trigger listens for (0 on a level with none)
+            curSig[i] = (sigOld ? (groupFireSig(cur[i], t) ^ (g_stateCross ? xcSig(cur[i], t) : 0)) : 0) ^ (gdev::g_evOrderKey ? evOrderSig(cur[i]) : evSig(cur[i])) ^ btnSig(cur[i]);   // --statecross: what the members dated themselves; evSig: the game events they raised that an Event trigger listens for (0 on a level with none)
+        if (gdcol::g_keyObs && !curSig.empty()) {   // KEYOBS (search_key.hpp, the `btnobs:` line)
+            std::unordered_set<uint64_t> with, without; long long nb = 0;
+            for (size_t i = 0; i < cur.size(); ++i) {
+                const uint64_t b = btnSig(cur[i]), tw = gdtrig::wkMix(0x1ULL, cur[i].trig.word(0));
+                if (b) ++nb;
+                with.insert(tw ^ curSig[i]); without.insert(tw ^ curSig[i] ^ b);
+            }
+            ++g_btnObsLayers; g_btnObsStates += (long long)cur.size(); g_btnObsWith += nb; g_btnObsExtra += (long long)with.size() - (long long)without.size();
+            if (with.size() != without.size()) ++g_btnObsLayersSplit;
+        }
+        const bool crossPend = gdev::g_crossPendKey && g_trigLive.crossOn();   // --crosspendkey (game_event.hpp)
+        std::vector<uint8_t> pendOwn(crossPend ? cur.size() : 0, 0);   // ...and such a group continues its own line: the same pending signature a layer ago is another lineage's, one step further on
+        if (crossPend) {
+            if (curSig.empty()) curSig.assign(cur.size(), 0);
+            for (size_t i = 0; i < cur.size(); ++i)
+                if ((int)cur[i].frame == 0 && !cur[i].rev) { const uint64_t ps = crossPendSig(g_trigLive.crossCount(crossPendBefore(cur[i])), g_trigLive.crossCount((double)cur[i].xAbs)); curSig[i] ^= ps; pendOwn[i] = ps != 0; }
+        }
+        std::vector<uint8_t> lockOwn(lockFrom < std::numeric_limits<double>::infinity() ? cur.size() : 0, 0);
+        for (size_t i = 0; i < lockOwn.size(); ++i) {   // --lockxkey: one x a group (this step's and the one before) from two steps ahead of the first locked Move on
+            const uint64_t ls = lockXSig((float)cur[i].xAbs, cur[i].dx > 0.f ? cur[i].dx : curDxF, lockFrom);
+            if (!ls) continue;
+            if (gdev::g_lockXKeyParts & 1) curSig[i] ^= ls;
+            lockOwn[i] = (gdev::g_lockXKeyParts & 2) ? 1 : 0;
+        }
         auto sigOf = [&](size_t i) -> uint64_t { return curSig.empty() ? 0 : curSig[i]; };
         // --groupxsplit (removed): the members of each group in x order, a new part wherever the gap to the
         // previous member is wider than the threshold. Part 0 is the lowest x.
@@ -1553,6 +1684,35 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
             }
             groupOf[i] = (uint32_t)j;
         }
+        if (g_groupCensus && !cur.empty()) {   // DP_GROUPCENSUS (constants.hpp)
+            static constexpr int kN = 11;
+            static const char* const nm[kN] = {"dx", "touch mask", "frame", "rev", "camTouch", "xc (x part + crossing counts)", "sig: fire (groupFireSig)", "sig: statecross (xcSig)", "sig: events (evSig)", "sig: crossPend", "sig: lockX"};
+            static struct Acc { long long layers = 0, states = 0, groups = 0, ones = 0, fullMiss = 0, more[kN] = {}, distinct[kN] = {};
+                void print() const { std::printf("groupcensus: layers %lld, states %lld, groups %lld (of one state %lld; the census's own full count differs on %lld layers); more groups made by each part (groups - groups without it) [distinct values of the part summed]:", layers, states, groups, ones, fullMiss);
+                    for (int k = 0; k < kN; ++k) std::printf(" %s %lld [%lld];", nm[k], more[k], distinct[k]); std::printf("\n"); std::fflush(stdout); }
+                ~Acc() { if (layers) print(); } } acc;
+            std::vector<std::array<uint64_t, kN>> v(cur.size());
+            for (size_t i = 0; i < cur.size(); ++i) {
+                const State& s = cur[i];
+                const GroupKey g = model.groupKey(s, curDxF, 0);
+                uint32_t dxb; std::memcpy(&dxb, &g.dx, 4);
+                uint64_t tm = 0; for (int q = 0; q < (kTouchBits + 63) / 64; ++q) tm = TrigLive::crossMix(tm, g.trig.word(q));
+                const uint64_t fire = sigOld ? groupFireSig(s, t) : 0, xs = (sigOld && g_stateCross) ? xcSig(s, t) : 0, ev = evSig(s);
+                uint64_t pend = 0; if (crossPend && (int)s.frame == 0 && !s.rev) pend = crossPendSig(g_trigLive.crossCount(crossPendBefore(s)), g_trigLive.crossCount((double)s.xAbs));
+                uint64_t lk = 0; if (!lockOwn.empty() && (gdev::g_lockXKeyParts & 1)) lk = lockXSig((float)s.xAbs, s.dx > 0.f ? s.dx : curDxF, lockFrom);
+                v[i] = {dxb, tm, g.frame, g.rev, g.camTouch, xcOf(i), fire, xs, ev, pend, lk};
+            }
+            const auto count = [&](int skip) { std::unordered_set<uint64_t> u; for (const auto& a2 : v) { uint64_t h = 0x9e3779b97f4a7c15ULL; for (int k = 0; k < kN; ++k) if (k != skip) h = TrigLive::crossMix(h, a2[(size_t)k] + (uint64_t)k * 0x100000001b3ULL); u.insert(h); } return (long long)u.size(); };
+            const long long full = count(-1);
+            ++acc.layers; acc.states += (long long)cur.size(); acc.groups += (long long)groupDx.size(); acc.fullMiss += full != (long long)groupDx.size();
+            { std::vector<int> sz(groupDx.size(), 0); for (size_t i = 0; i < cur.size(); ++i) ++sz[groupOf[i]]; for (int z : sz) acc.ones += z == 1; }
+            for (int k = 0; k < kN; ++k) { acc.more[k] += full - count(k); std::unordered_set<uint64_t> d; for (const auto& a2 : v) d.insert(a2[(size_t)k]); acc.distinct[k] += (long long)d.size(); }
+            if ((acc.layers % 1000) == 0) acc.print();
+        }
+        std::vector<uint64_t> ownEvg;   // --evcanoncheck: each member's own chain, before --evcanon replaces it
+        if (gdev::g_evCanonCheck) { ownEvg.reserve(cur.size()); for (const State& s : cur) ownEvg.push_back(s.evgate); }   // (a level with no event chain too: every chain is 0, and the lines are compared)
+        if ((gdev::g_evCanon || gdev::g_evOrderKey) && gdev::evChainOn())   // --evcanon (game_event.hpp): one chain a group, so a child's chain holds the digest its parent's timeline was told
+            for (size_t i = 0; i < cur.size(); ++i) cur[i].evgate = cur[groupFirst[groupOf[i]]].evgate;
         // each group's trigger timeline: the part of xc its key is made with, what it tells the shadow of its crossings and of the timeline its first member was stepped in, and the key it is stored under
         wrClose();
         if (wrT != (long long)t) {
@@ -1561,6 +1721,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
             wrT = (long long)t;
         }
         std::vector<TrigLive::GroupIn> gIn(groupDx.size());
+        ppStretch(1);
         std::vector<int> gPart(groupDx.size(), 0);
         std::vector<uint64_t> gStore(groupDx.size(), 0);
         if (g_trigLive.on) {
@@ -1569,10 +1730,35 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 TrigLive::GroupIn& in = gIn[j];
                 gPart[j] = crossHere ? (int)xcTab[gk.xc].part : (int)gk.xc;
                 if (crossHere) { in.cross = true; in.cross0 = xcTab[gk.xc].q0; in.cross1 = xcTab[gk.xc].q1; }
+                in.btn = cur[groupFirst[j]].trigBtn & (uint32_t)cur[groupFirst[j]].trig.word(0);   // (the members share it: btnSig is in the signature)
                 in.evg = cur[groupFirst[j]].evgate;   // the group's members share it (the signature of the key holds it)
+                in.own = (!lockOwn.empty() && lockOwn[groupFirst[j]] != 0) || crossPend;   // --lockxkey; --crosspendkey: every group continues its own line (the look key's line may be the one that crossed on its last step, or the one that did not)
+                in.camTouch = gk.camTouch != 0;   // --camtouchrot (the group key holds it)
                 const uint32_t node = cur[groupFirst[j]].parent;
                 const auto wi = std::upper_bound(wrPrev.begin(), wrPrev.end(), node, [](uint32_t n, const WorldRange& r) { return n < r.a1; });   // (the ranges are in arena order and do not overlap)
                 if (wi != wrPrev.end() && node >= wi->a0) { in.hasWorld = true; in.world = wi->key; }
+            }
+            if (!ownEvg.empty()) g_trigLive.evcLockCensus(cur, groupOf, groupDx.size(), arena, (long long)t);
+            if (!ownEvg.empty() && g_trigLive.crossOn()) {   // (counted: the groups a layer would have with --crosspendkey's split)
+                std::set<std::pair<uint32_t, uint64_t>> pairs;
+                for (size_t i = 0; i < cur.size(); ++i) pairs.insert({groupOf[i], (int)cur[i].frame == 0 && !cur[i].rev ? crossPendSig(g_trigLive.crossCount(crossPendBefore(cur[i])), g_trigLive.crossCount((double)cur[i].xAbs)) : 0});
+                g_trigLive.evcPendBase += (long long)groupDx.size(); g_trigLive.evcPendGroups += (long long)pairs.size();
+            }
+            if (!ownEvg.empty()) {   // --evcanoncheck: the distinct (chain, line) pairs of each group's members
+                std::unordered_set<uint64_t> seen;
+                for (size_t i = 0; i < cur.size(); ++i) {
+                    const uint32_t j = groupOf[i], node = cur[i].parent;
+                    const auto wi = std::upper_bound(wrPrev.begin(), wrPrev.end(), node, [](uint32_t n, const WorldRange& r) { return n < r.a1; });
+                    if (wi == wrPrev.end() || node < wi->a0) { ++g_trigLive.evcNoWorld; continue; }
+                    uint64_t own = ownEvg[i], pk = cur[i].evKey; { std::lock_guard<std::mutex> lk(gdev::g_evOwnMu); const auto oc = gdev::g_evOwnChain.find(cur[i].evKey); if ((gdev::g_evCanon || gdev::g_evOrderKey) && oc != gdev::g_evOwnChain.end()) own = oc->second; /* without a replacement the state's own evgate is the truth */ const auto op = gdev::g_evOwnParent.find(cur[i].evKey); if (op != gdev::g_evOwnParent.end()) pk = op->second; }
+                    if (!seen.insert(gdev::evMix(gdev::evMix(gdev::evMix(j, own), wi->key), cur[i].evKey)).second) continue;
+                    bool sat = false;   // a Tap's count at the top of State::tapN / its cap: the key tells no more edges apart
+                    for (const gdtrig::TogTap& tp : gdtrig::g_togTable.taps) if (tp.chain && tp.slot >= 0 && cur[i].tapN[tp.slot] >= tp.cap) sat = true;
+                    uint32_t edges = 0;
+                    for (int k = 0; k < 8; ++k) edges += cur[i].tapN[k];
+                    gIn[j].alts.push_back({own, wi->key, sat, edges, std::memcmp(cur[i].tapN, cur[groupFirst[j]].tapN, sizeof cur[i].tapN) != 0, cur[i].action != cur[groupFirst[j]].action, cur[i].evKey, pk});
+                    std::memcpy(gIn[j].alts.back().tn, cur[i].tapN, sizeof cur[i].tapN); std::memcpy(gIn[j].alts.back().ta, cur[i].tapAge, sizeof cur[i].tapAge);
+                }
             }
             // a group that crosses on this tick and one that crossed before would store under one key: the first is salted
             for (size_t j = 0; crossHere && j < groupDx.size(); ++j) {
@@ -1826,6 +2012,49 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 if (lost) { qfLost += lost; ++qfKeys; }
             }
         };
+        // FOLLOWFMERGE (environment, off; print only): the Follow Player Y values (State::followF of the slots whose value is known) this layer's dedupe merged away. keyOf has no followF, so
+        // children apart only in it share a cell and one of them stands for all. Per key: the values among the group's live children, less those among what the dedupe kept.
+        static const bool ffOn = std::getenv("FOLLOWFMERGE") != nullptr;
+        long long ffAlive = 0, ffKeys = 0, ffMixed = 0, ffLost = 0, ffWMixed = 0, ffWLost = 0; double ffSpread = 0.0, ffWSpread = 0.0;   // (W: of the cells with a state inside --followkey's stretch)
+        auto followAccount = [&](size_t before) {
+            auto fs = [](const State& s) {   // the values by the bins --followkey keeps apart (search_key.hpp followKeyBin): values of one bin are one value here
+                uint32_t a = 0, b = 0;
+                if (s.followOk & 1) a = (uint32_t)followKeyBin(s, 0) + 1;
+                if (s.followOk & 2) b = (uint32_t)followKeyBin(s, 1) + 1;
+                return ((uint64_t)a << 32) | (uint64_t)b;
+            };
+            struct Cell { std::vector<uint64_t> v; float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f}; bool win = false; };
+            std::unordered_map<uint64_t, Cell> alive;
+            std::unordered_map<uint64_t, std::vector<uint64_t>> kept;
+            for (size_t i = 0; i < kids.size(); ++i) {
+                if (kidFlag[i] != 2 || !kids[i].s.followOk) continue;
+                ++ffAlive;
+                Cell& c = alive[kidKeys[i]];
+                for (int sl = 0, own = -1; sl < 2; ++sl) if (followKeyWindow(kids[i].s, sl, own)) c.win = true;
+                const uint64_t q = fs(kids[i].s);
+                if (std::find(c.v.begin(), c.v.end(), q) == c.v.end()) c.v.push_back(q);
+                for (int sl = 0; sl < 2; ++sl)
+                    if (kids[i].s.followOk & (1u << sl)) { c.lo[sl] = std::min(c.lo[sl], kids[i].s.followF[sl]); c.hi[sl] = std::max(c.hi[sl], kids[i].s.followF[sl]); }
+            }
+            for (size_t j = before; j < nxt.size(); ++j) {
+                if (!nxt[j].followOk) continue;
+                std::vector<uint64_t>& v = kept[modelKeyOf(nxt[j], (long long)t) ^ rules.keyBits(nxt[j])];
+                const uint64_t q = fs(nxt[j]);
+                if (std::find(v.begin(), v.end(), q) == v.end()) v.push_back(q);
+            }
+            for (const auto& [k, c] : alive) {
+                ++ffKeys;
+                if (c.v.size() < 2) continue;
+                ++ffMixed;
+                if (c.win) ++ffWMixed;
+                const auto it = kept.find(k);
+                for (uint64_t q : c.v)
+                    if (it == kept.end() || std::find(it->second.begin(), it->second.end(), q) == it->second.end()) { ++ffLost; if (c.win) ++ffWLost; }
+                for (int sl = 0; sl < 2; ++sl)
+                    if (c.hi[sl] >= c.lo[sl]) { ffSpread = std::max(ffSpread, (double)c.hi[sl] - (double)c.lo[sl]); if (c.win) ffWSpread = std::max(ffWSpread, (double)c.hi[sl] - (double)c.lo[sl]); }
+            }
+        };
+        ppStretch(2);
         const bool qfHere = (g_qfoldLo >= 0 && t >= g_qfoldLo && t <= g_qfoldHi);
         ppSubMark(1);
         if (g_trigLive.take && g_trigLive.supplyOn()) {   // --trigsupplytake: the layer's group keys, before any group() call (trigshadow_live.hpp announce)
@@ -1833,12 +2062,17 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
             for (const auto& gk : groupDx) aks.push_back(TrigLive::keyOf(gk.dx, gk.trig.word(0), (int)gk.frame, (int)gk.rev, gk.fsig, gPart[(size_t)(&gk - groupDx.data())]));
             g_trigLive.announce((long long)t, aks, gIn);
         }
+        ppStretch(3);
         // ---- dupbatch (search_key.hpp): the layer's groups go to the trigger shadow first, and each gets the key of its tick ----
         // dupG[gi]: `view` what the shadow's group() left as the current group (made current again at the group's turn); `ka / kb` the key; `buffered` an earlier group with that key (the leader) steps this
         // group's states with its own; gidx / kids / keys / flags what that pass made for it.
         // (camY: --camy, the group's own camera input of this tick. It is not in the key: a follower's children are stepped with the follower's own, see kidCam)
         struct DupG { bool live = false, buffered = false, readTicks = false; uint64_t ka = 0, kb = 0; TrigLive::View view; CamYGroup camY; std::vector<size_t> gidx; std::vector<Child> kids; std::vector<uint64_t> keys; std::vector<uint8_t> flags; };
+        // (--phaseprof: the drop of the layer's views, timed from the guard below dupG's destruction to the one above it)
+        std::chrono::steady_clock::time_point ppDropT0;
+        struct PpDropEnd { std::chrono::steady_clock::time_point* t0; ~PpDropEnd() { if (g_phaseProf) g_ppPreCopy[5] += std::chrono::duration<double>(std::chrono::steady_clock::now() - *t0).count(); } } ppDropEnd{&ppDropT0};
         std::vector<DupG> dupG;
+        struct PpDropStart { std::chrono::steady_clock::time_point* t0; ~PpDropStart() { if (g_phaseProf) *t0 = std::chrono::steady_clock::now(); } } ppDropStart{&ppDropT0};
         std::unordered_map<uint64_t, std::vector<uint32_t>> dupByKey;   // key -> the groups that have it, in the layer's order
         struct GStat { double lo = 1e18, hi = -1e18; int fire = -1, fireMin = 0x7fffffff; uint16_t fb[kTouchBits] = {}; float lockOff = 1e30f, d2lo = 0.f, d2hi = 0.f; size_t rep = (size_t)-1; std::vector<size_t> members; };
         std::vector<GStat> gs;
@@ -1848,8 +2082,11 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                              && !g_portAudit && !qfHere && g_searchCensus <= 0 && !g_placeObs.on && g_trigLive.checkEvery == 0 && !(g_rotWatchLo >= 0 && t >= g_rotWatchLo && t <= g_rotWatchHi)
                              && !DupObs::on();
         g_trigLive.shareSteps = dupHere;   // (trigshadow_live.hpp: a group with an earlier group's parent timeline and inputs takes its stepped timeline)
+        std::chrono::steady_clock::time_point ppPreLast;
+        const auto ppPre = [&](int k) { if (!g_phaseProf) return; const auto n = std::chrono::steady_clock::now(); if (k >= 0) g_ppPre[k] += std::chrono::duration<double>(n - ppPreLast).count(); ppPreLast = n; };
         if (dupHere) {
             ++g_dupBatchLayers;
+            ppPre(-1);
             // each group's members, their span, fire ticks, lock offset and second-body spread: what the loops at the head of the group's own turn find by walking every state for every group, taken here in
             // one pass over the states (the group's turn reads them from here instead)
             gs.assign(groupDx.size(), GStat{});
@@ -1866,8 +2103,31 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 G.d2lo = std::min(G.d2lo, d2); G.d2hi = std::max(G.d2hi, d2);
                 if ((int)s.frame != (int)cur[0].frame || (int)s.rev != (int)cur[0].rev) dupOneFrame = false;
             }
+            ppPre(0);
             dupG.resize(groupDx.size());
             std::unordered_map<const gdtrig::TrigShadow*, std::pair<gdtrig::Hash2, gdtrig::Hash2>> dupHashOf;
+            std::unordered_map<const gdtrig::CowPages<gdtrig::ObjState>*, gdtrig::Hash2> dupPreHashOf;
+            // --grouppar (trigshadow_live.hpp batchRun): the same calls first, for every group; their steps then run on the pool and are committed in this order
+            const bool gpar = g_groupPar && pool && g_threads > 1 && g_trigLive.batchAllowed() && !g_groupCensus;
+            std::vector<CamYGroup> gpCam;
+            if (gpar) {
+                gpCam.resize(groupDx.size());
+                g_trigLive.batchBegin();
+                for (size_t gi = 0; gi < groupDx.size(); ++gi) {
+                    const GKey& gk = groupDx[gi];
+                    GStat& G = gs[gi];
+                    if (G.lockOff > 1e29f) G.lockOff = 0.f;
+                    const double sdx2 = (int)gk.rev ? -(double)gk.dx : (double)gk.dx;
+                    const double x2 = ((int)gk.rev ? G.lo : G.hi) + sdx2;
+                    g_trigLive.gin = gIn[gi];
+                    g_trigLive.group(t, gk.dx, gk.trig.word(0), (int)gk.frame, (int)gk.rev, gk.fsig, gPart[gi], x2, G.fb);
+                    if (g_camy) gpCam[gi] = g_trigLive.camYOfLast();
+                }
+                g_trigLive.batchRun(pool.get());
+                for (const auto& h : g_trigLive.batchHash) dupHashOf.emplace(h.first, h.second);
+                for (const auto& h : g_trigLive.batchPreHash) dupPreHashOf.emplace(reinterpret_cast<const gdtrig::CowPages<gdtrig::ObjState>*>(h.first), h.second);
+            }
+            const bool gparRan = gpar && g_trigLive.batchViews.size() == groupDx.size();
             for (size_t gi = 0; gi < groupDx.size(); ++gi) {
                 const GKey& gk = groupDx[gi];
                 GStat& G = gs[gi];
@@ -1876,20 +2136,65 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 const double sdx2 = gr ? -(double)gk.dx : (double)gk.dx;
                 const double x2 = (gr ? G.lo : G.hi) + sdx2;
                 const double wLo2 = gr ? (G.lo + sdx2) : G.lo, wHi2 = gr ? G.hi : (G.hi + sdx2);
+                if (!gpar) {
                 g_trigLive.gin = gIn[gi];
                 g_trigLive.group(t, gk.dx, gk.trig.word(0), gf, gr, gk.fsig, gPart[gi], x2, G.fb);   // (the call the group's own turn makes without the flag, with the same arguments)
+                }
                 DupG& D = dupG[gi];
-                D.view = g_trigLive.view();
-                if (g_camy) D.camY = g_trigLive.camYOfLast();   // (made by group() for the group just given, from its parent timeline's camera)
+                D.view = gparRan ? g_trigLive.batchViews[gi] : g_trigLive.view();
+                if (g_camy) D.camY = gpar ? gpCam[gi] : g_trigLive.camYOfLast();   // (made by group() for the group just given, from its parent timeline's camera)
+                ppPre(1); ++g_ppPreGroups;
                 if (!D.view.cur) continue;   // the shadow stepped nothing for it (no supplied group): it is prepared for itself
                 gdtrig::Hash2 h;
                 auto hc = dupHashOf.find(D.view.cur.get());   // (groups that took one stepped timeline -- TrigLive::shareSteps -- hash it once)
-                if (hc == dupHashOf.end()) hc = dupHashOf.emplace(D.view.cur.get(), std::make_pair(D.view.cur->contentHash(), D.view.cur->trackHash())).first;
+                if (hc == dupHashOf.end()) { ++g_ppPreHashed; hc = dupHashOf.emplace(D.view.cur.get(), std::make_pair(D.view.cur->contentHash(), D.view.cur->trackHash())).first; }
                 h.addH(hc->second.first); h.addH(hc->second.second);
+                if (g_groupCensus && G.rep != (size_t)-1) {   // DP_GROUPCENSUS: of the layer's groups that differ only in the game-event signature (K0: no events; K1: the events in order, no steps), whose timeline and supply are the same
+                    struct EvRow { uint64_t k0, k1, k2, ca, cb, sup; };
+                    static struct Ev { std::vector<EvRow> layer; long long t = LLONG_MIN, layers = 0, groups = 0, cls[3] = {}, beyond[3] = {}, sameC[3] = {}, sameS[3] = {}, sameB[3] = {}, multi[3] = {}, allC[3] = {}, allS[3] = {};
+                        void tally() { if (layer.empty()) return; ++layers; groups += (long long)layer.size();
+                            for (int k = 0; k < 3; ++k) { std::unordered_map<uint64_t, std::vector<size_t>> by; for (size_t i = 0; i < layer.size(); ++i) by[k == 2 ? layer[i].k2 : k ? layer[i].k1 : layer[i].k0].push_back(i);
+                                cls[k] += (long long)by.size();
+                                for (const auto& kv : by) { if (kv.second.size() < 2) continue; ++multi[k]; const EvRow& f0 = layer[kv.second[0]]; bool ac = true, as = true;
+                                    for (size_t j = 1; j < kv.second.size(); ++j) { const EvRow& e = layer[kv.second[j]]; const bool c = e.ca == f0.ca && e.cb == f0.cb, s = e.sup == f0.sup; ++beyond[k]; sameC[k] += c; sameS[k] += s; sameB[k] += c && s; ac = ac && c; as = as && s; }
+                                    allC[k] += ac; allS[k] += as; } }
+                            layer.clear(); }
+                        void print() const { std::printf("evcensus: layers %lld, groups %lld", layers, groups); for (int k = 0; k < 3; ++k) std::printf("; %s: classes %lld, classes of 2+ %lld (all one timeline %lld, all one supply %lld), groups beyond a class's first %lld: same timeline %lld, same supply %lld, both %lld", k == 2 ? "K2 (in order; the step kept while its window is open or its effect depends on it)" : k ? "K1 (events in order, no steps)" : "K0 (no events)", cls[k], multi[k], allC[k], allS[k], beyond[k], sameC[k], sameS[k], sameB[k]); std::printf("\n"); std::fflush(stdout); }
+                        ~Ev() { tally(); if (layers) print(); } } evc;
+                    if (t != evc.t) { evc.tally(); evc.t = t; if (evc.layers && (evc.layers % 1000) == 0) evc.print(); }
+                    const State& s = cur[G.rep];
+                    const GroupKey gkk = model.groupKey(s, curDxF, 0);
+                    uint32_t dxb; std::memcpy(&dxb, &gkk.dx, 4);
+                    uint64_t k0 = TrigLive::crossMix(0x4b30ULL, dxb); for (int q = 0; q < (kTouchBits + 63) / 64; ++q) k0 = TrigLive::crossMix(k0, gkk.trig.word(q));
+                    for (const uint64_t v : {(uint64_t)gkk.frame, (uint64_t)gkk.rev, (uint64_t)gkk.camTouch, (uint64_t)gk.xc, sigOld ? groupFireSig(s, t) : 0, (sigOld && g_stateCross) ? xcSig(s, t) : 0}) k0 = TrigLive::crossMix(k0, v);
+                    static std::unordered_map<uint64_t, uint64_t> orderMemo;
+                    auto om = orderMemo.find(s.evgate);
+                    if (om == orderMemo.end()) {
+                        std::vector<int> seq;
+                        { std::lock_guard<std::mutex> lk(gdev::g_evChainMu); std::vector<const gdev::EvNode*> ns; for (uint64_t d = s.evgate; d;) { const auto it = gdev::g_evChain.find(d); if (it == gdev::g_evChain.end()) break; ns.push_back(&it->second); d = it->second.prev; }
+                          for (size_t i = ns.size(); i-- > 0;) for (const int e : ns[i]->events) if (!gdev::isTapTok(e)) seq.push_back(e); }
+                        uint64_t o = 0x4b31ULL; for (const int e : seq) o = TrigLive::crossMix(o, (uint64_t)(uint32_t)e);
+                        om = orderMemo.emplace(s.evgate, o).first;
+                    }
+                    uint64_t o2 = 0x4b32ULL;   // K2: as K1, with the step of every event whose tick still matters now
+                    {   std::vector<std::pair<long long, int>> seq2;
+                        { std::lock_guard<std::mutex> lk(gdev::g_evChainMu); std::vector<const gdev::EvNode*> ns; for (uint64_t d = s.evgate; d;) { const auto it = gdev::g_evChain.find(d); if (it == gdev::g_evChain.end()) break; ns.push_back(&it->second); d = it->second.prev; }
+                          for (size_t i = ns.size(); i-- > 0;) for (const int e : ns[i]->events) if (!gdev::isTapTok(e)) seq2.push_back({ns[i]->step, e}); }
+                        for (const auto& pr : seq2) { const auto w = g_trigLive.evTicks.find(pr.second); const bool keep = w == g_trigLive.evTicks.end() || w->second < 0 || (long long)t - pr.first <= w->second + 1;
+                            o2 = TrigLive::crossMix(o2, (uint64_t)(uint32_t)pr.second); if (keep) o2 = TrigLive::crossMix(o2, (uint64_t)pr.first); } }
+                    evc.layer.push_back({k0, TrigLive::crossMix(k0, om->second), TrigLive::crossMix(k0, o2), hc->second.first.a ^ (hc->second.second.a * 0x9e3779b97f4a7c15ULL), hc->second.first.b ^ (hc->second.second.b * 0xc2b2ae3d27d4eb4fULL), g_trigLive.supHashOfCurrent()});
+                }
+                if (g_worldMerge && !gparRan) g_trigLive.mergeWorld(D.view.pendIdx, hc->second.first, hc->second.second);   // --worldmerge (constants.hpp)
+                ppPre(2);
                 // ...and the objects as they stood BEFORE this group's step. The supply hands a mover its previous place and its on / off from there (TrigLive::supVal: px / py / pon; dcx, dcy and
                 // pcy are made of them), and two timelines can step to one content from two different ones: a Move that ends this tick in the one and ended a tick earlier in the other leaves the
                 // same place and another step. Found by --dupbatchcheck on lv19 and lv20 of the 22-level cold (trunk e3eb678d: vy 0 against 0.008 on a platform's last step).
-                h.addH(gdtrig::TrigShadow::objsHash(D.view.pre));
+                if (D.view.preP) {   // (--preshare: one object per step, hashed once)
+                    auto pc = dupPreHashOf.find(D.view.preP.get());
+                    if (pc == dupPreHashOf.end()) pc = dupPreHashOf.emplace(D.view.preP.get(), gdtrig::TrigShadow::objsHash(*D.view.preP)).first;
+                    h.addH(pc->second);
+                } else h.addH(gdtrig::TrigShadow::objsHash(D.view.pre));
+                ppPre(3);
                 h.addD(x2); h.addD(G.lo); h.addD(G.hi); h.addD(wLo2); h.addD(wHi2); h.addF(gk.dx); h.addF2(G.d2lo, G.d2hi); h.add((uint64_t)(uint32_t)gf | ((uint64_t)(uint32_t)gr << 32));
                 for (int k = 0; k < (kTouchBits + 63) / 64; ++k) h.add(gk.trig.word(k));
                 h.addF(G.lockOff + (float)sdx2);
@@ -1924,6 +2229,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 }
                 h.add(0x7470 + (uint64_t)D.view.tp.size()); for (int u : D.view.tp) h.add((uint64_t)(uint32_t)u);
                 h.add(0x6772 + (uint64_t)D.view.grav.size()); for (int u : D.view.grav) h.add((uint64_t)(uint32_t)u);
+                ppPre(4);
                 {   // the autonomous triggers as this group dates them (what its turn's AutoOwnGuard sets, put back when this block ends)
                     AutoOwnGuard ao;
                     g_autoOwnT0 = t0;
@@ -1936,8 +2242,10 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 }
                 D.ka = h.a; D.kb = h.b; D.live = true;
                 dupByKey[h.a ^ (h.b * 0x9e3779b97f4a7c15ULL)].push_back((uint32_t)gi);
+                ppPre(5);
             }
         }
+        ppStretch(4);
         for (const auto& gkey : groupDx) {
         const size_t dupGi = (size_t)(&gkey - groupDx.data());
         wrClose();
@@ -2038,9 +2346,15 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
         const double wLo = grev ? (gLo + sdx) : gLo;
         const double wHi = grev ? gHi : (gHi + sdx);
         if (g_layerXStat) g_layerXStatData.add(t, x, gdx, gframe, grev, gtrig.any(), gHi - gLo);
+        ppStretch(5);
         if (dupHere) g_trigLive.activate(dupG[dupGi].view, (long long)t);   // dupbatch: the shadow stepped this group before the loop; its timeline is the current one again
         else if (g_trigLive.on) { g_trigLive.gin = gIn[dupGi]; g_trigLive.group(t, gdx, gtrig.word(0), gframe, grev, gkey.fsig, gPart[dupGi], x, gFireB); }   // --trigshadowlive (trigshadow_live.hpp)
+        // --supview (off, a check of stage B step 1): the group's turn reads its timeline through a view of its own instead of the live layer's current members
+        std::optional<TrigLive::View> ownView;
+        if (g_supView && g_trigLive.on) ownView = g_trigLive.view();
+        const TrigLive::ViewScope viewScope(ownView ? &*ownView : nullptr, (long long)t);
         const CamYGroup camyG = g_camy ? (dupHere ? dupG[dupGi].camY : g_trigLive.camYOfLast()) : CamYGroup{};   // --camy S2.1: this group's camera timeline input, a local of this group's scope (cam_y_search.hpp)
+        ppStretch(6);
         ppSubMark(1);
         // Gameplay rotation triggers this group's advance reaches (model.hpp fireRotTriggers).
         model.fireRotTriggers(gframe, grev, gLo, gHi, wLo, wHi, t);
@@ -2055,6 +2369,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
             if (g_stateCross && gRep != (size_t)-1) autoOwnApplyCross(autoOwn, gHi, (double)gdx, t, cur[gRep]);
             else autoOwnApply(autoOwn, gHi, (double)gdx, t);
         }
+        ppStretch(7);
         ppSubMark(2);
         GroupEnv env;
         double pLo = wLo, pHi = wHi;
@@ -2064,13 +2379,17 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
         FireReadSet dupRd;
         const bool dupRead = dupHere && !dupBuf && dupG[dupGi].live && dupG[dupGi].readTicks;
         if (dupRead) { dupRd.everyObject = gframe != 0; model.levelOf(gframe).dyn.fireSink = &dupRd; }
-        if (!dupSkip)   // (dupbatch: a follower's states were stepped with the leader's tick; its own is not built)
+        if (!dupSkip) {   // (dupbatch: a follower's states were stepped with the leader's tick; its own is not built)
+        const auto stagePrep0 = std::chrono::steady_clock::now();   // (g_callStages: print only)
         model.prepare(env, gframe, gtrig, gFire, gFireB, gLockOff + (float)sdx, x, xPrev, dxUsed,
                       pLo, pHi, t);
+        g_stagePrepS += std::chrono::duration<double>(std::chrono::steady_clock::now() - stagePrep0).count(); ++g_stagePrepGroups;
+        }
         if (dupRead) {
             model.levelOf(gframe).dyn.fireSink = nullptr;
             ++g_dupBatchRead[dupRd.all.load(std::memory_order_relaxed) ? 0 : (dupRd.count() || dupRd.scalar.load(std::memory_order_relaxed)) ? 1 : 2];
         }
+        ppStretch(8);
         ppSubMark(3);
         const std::vector<const Obj*>& near = env.near;
         const std::vector<const Obj*>& ports = env.ports;
@@ -2095,6 +2414,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
         const long long dupGround0 = g_trigLive.supGround;
         const auto lpSup0 = g_phaseProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};   // (--phaseprof / --layerprof: the supply's own time)
         if (!dupSkip && g_trigLive.supplyOn()) supplyPlaceMovers(env, gframe, grev);   // --trigsupply-group (trigshadow_live.hpp, P6-0): the movers of the supplied groups take the shadow's place for tick t (the block above, shared with the walk)
+        ppStretch(9);
         // dupbatch: this build left a SUPPLIED mover on the model's own placement (its rect lies below y = 0, supGround). That placement was made from the group's ticks, and no set noted its
         // reads (the mover has a slot): whoever follows this group must have every tick of it. Seen here, for the build it happens in -- the count in the key (why 5) only knows the builds before.
         const bool dupGroundHere = g_trigLive.supGround != dupGround0;
@@ -2104,6 +2424,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
         seen.clear();   // per GROUP, not per layer (see the note above)
         (void)x; (void)xPrev;
         const StepCtx K = dupSkip ? StepCtx{} : env.ctx();   // (a follower steps nothing here: no tick was built for it)
+        ppStretch(10);
         ppMark(0);
         // ---- phase 1: STEP every state of this group (parallel) -------------
         // Stepping is pure -- it reads the shared windows and writes only its
@@ -2338,6 +2659,35 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
             }
             return false;
         };
+        // --gridringpress: a ring within the next few ticks' arc of the body (the cube's plain arc as in heldRingInReach, at most 10 ticks, fixed rings and the moving rings' boxes).
+        auto ringNear = [&](const State& s) -> bool {
+            const Level& LV = model.levelOf(gframe);
+            if (LV.orbs.empty() && movRings.box.empty()) return false;
+            const double g = s.flip ? -kCubeG : kCubeG, vt = std::fabs(kCubeTerm), half = playerHalf(s.mode, s.mini != 0);
+            double x = (double)s.xAbs, y = (double)s.y, vy = (double)s.vy;
+            const double dx = (double)K.dxF;
+            if (dx == 0.0) return false;
+            if (movRings.anywhere > 0) return true;
+            for (int n = 0; n < 10 && y >= 0.0 && y <= LV.maxY; ++n) {
+                vy = std::max(-vt, std::min(vt, vy + g));
+                y += 0.225 * vy;
+                x += dx;
+                auto it = std::lower_bound(LV.orbs.begin(), LV.orbs.end(), x - orbMaxHw - half, [](const Obj& o, double xx) { return o.cx < xx; });
+                for (; it != LV.orbs.end() && it->cx - it->hw - half <= x; ++it)
+                    if (std::fabs(it->cx - x) <= it->hw + half && std::fabs(it->cy - y) <= it->hh + half) return true;
+                for (const MovRingBox& b : movRings.box)
+                    if (x >= b.x0 - half && x <= b.x1 + half && y >= b.y0 - half && y <= b.y1 + half) return true;
+            }
+            return false;
+        };
+        // The grid this state's button is held to on this tick: the layer's, or none where --gridgroundpress / --gridringpress unlock it.
+        auto gridOf = [&](const State& s, bool count = false) -> int {
+            if (gridNow > 1 && (K.t % gridNow) != 0) {
+                if (g_gridGroundPress && ((s.grounded && (!g_gridGroundPressCube || s.mode == 0)) || (s.mode == 0 && landingNear(s)))) return 1;
+                if (g_gridRingPress && ringNear(s)) { if (count) g_gridRingFreed.fetch_add(1, std::memory_order_relaxed); return 1; }
+            }
+            return gridNow;
+        };
         // The air prune of a pressed child, without the hold-towards-a-ring exception: the button does nothing for this cube on this tick.
         auto airPruned = [&](const State& s, bool edgeLocked, int forcedIn) -> bool {
             // (always on: the switch --airpressnear is removed)
@@ -2354,7 +2704,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
         // Is the pressed child of `s` one that only the hold-towards-a-ring exception keeps (the same reading stepKidAt makes of it)?
         auto heldRide = [&](const State& s) -> bool {
             if (s.mode != 0 || s.grounded || s.action != 1) return false;
-            const int gridS = (g_gridGroundPress && gridNow > 1 && (K.t % gridNow) != 0 && ((s.grounded && (!g_gridGroundPressCube || s.mode == 0)) || (s.mode == 0 && landingNear(s)))) ? 1 : gridNow;
+            const int gridS = gridOf(s);
             return airPruned(s, model.edgeLocked(s, gridS, K.t), mustPressAt((long long)K.t)) && heldRingInReach(s);
         };
         auto stepKidAt = [&](size_t i, bool mayTwin) {
@@ -2369,7 +2719,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 ppT = n;
             };
             // --gridgroundpress (search_census.hpp): the grid does not lock a grounded state, nor a cube with a landing within reach (the press on the landing tick is a GD jump too)
-            const int gridS = (g_gridGroundPress && gridNow > 1 && (K.t % gridNow) != 0 && ((s.grounded && (!g_gridGroundPressCube || s.mode == 0)) || (s.mode == 0 && landingNear(s)))) ? 1 : gridNow;
+            const int gridS = gridOf(s, true);
             // May the button change on this tick (model.hpp edgeLocked)?
             const bool edgeLocked = model.edgeLocked(s, gridS, K.t);
             const int forcedIn = mustPressAt((long long)K.t);   // --mustpress: the tick's button is given
@@ -2425,7 +2775,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
             // --worldkey (modifiers.hpp): the camera summary, the x curve at its change points (trigevent_camera.hpp dxHistStep)
             if (g_worldKey) kid.s.dxHist = dp::gdtrig::dxHistStep(s.dxHist, s.dx, kid.s.dx, (double)s.xAbs, (double)kid.s.xAbs, (long long)t);
             // the groups' on / off and the x-gate digest (trigevent_togstate.hpp)
-            togWorldStep(s, kid.s, input);
+            togWorldStep(s, kid.s, input, (long long)t);
             // --statecross: the late crossings of autonomous triggers this step made (search_key.hpp)
             if (g_stateCross && !dead) stateCrossNote(kid.s, s, t);
             // ---- --coins: collect, then kill whoever left one behind (rules.afterStep) ----
@@ -2438,6 +2788,11 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
             if (!dead && g_needSpeedX >= 0.0 && (double)s.xAbs < g_needSpeedX && (double)kid.s.xAbs >= g_needSpeedX
                 && ((int)speedCodeForDx((double)kid.s.dx) == g_needSpeedCode) == g_needSpeedNot)
                 DIE_AS(kDeathRule, "speed/required", nullptr);
+            // --needgmod: the same for the gravity factor the state carries as it crosses x (the shadow's own expression, shadow_step.hpp)
+            if (!dead && g_needGmodX >= 0.0 && (double)s.xAbs < g_needGmodX && (double)kid.s.xAbs >= g_needGmodX) {
+                const double gmNow = gravModOfCh(crossXOf((double)kid.s.xAbs, g_tpBack ? kid.s.tpBack : 0), g_gravTouch ? kid.s.gravTouch : 0, !g_rotQ.empty() ? (int)kid.s.rotChan : -1, kid.s.rev != 0, (uint32_t)kid.s.trig.word(0));
+                if ((std::fabs(gmNow - g_needGmodVal) < 0.005) == g_needGmodNot) DIE_AS(kDeathRule, "gmod/required", nullptr);
+            }
             // --deadband x0,x1[,mode[,y0,y1]] (modifiers.hpp): a box of WORLD coordinates the search must not be in -- the repair loop's phantom veto draws one around GD's dump state, and the wedge
             // hint ("crossed a mode portal in the wrong mode") forces the crossing with `--deadband x0,x1,<mode>`. The rule is the old tick's, as it stood at its removal:
             // [R] a589807d dp/src/dp/step.hpp:3250-3270, inside stepOne:
@@ -3109,7 +3464,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                     solved = true;
                 }
             }
-            if (qfHere) qfoldAccount(qfBefore);
+            if (qfHere) qfoldAccount(qfBefore); if (ffOn) followAccount(qfBefore);
             continue;   // next speed group -- skips the serial phase 2
         }
         // ---- phase 2: dedupe and record (serial, in order) ------------------
@@ -3170,7 +3525,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 }
             }
         }
-        if (qfHere) qfoldAccount(qfBefore);
+        if (qfHere) qfoldAccount(qfBefore); if (ffOn) followAccount(qfBefore);
         }   // speed group
         // ---- SAFE BANDS ------------------------------------------------------
         // How wide the frontier is at this tick, written out for the driver.
@@ -3864,6 +4219,8 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 break;
             }
         }
+        if (ffOn && ffMixed)
+            std::printf("followfmerge: t=%lld alive=%lld keys=%lld mixed=%lld lost=%lld spread=%.3f wmixed=%lld wlost=%lld wspread=%.3f\n", (long long)t, ffAlive, ffKeys, ffMixed, ffLost, ffSpread, ffWMixed, ffWLost, ffWSpread);
         if (qfHere)
             std::printf("qfold: t=%lld frontier=%zu kept=%zu lostq=%lld keys=%lld\n",
                         (long long)t, qfPre, nxt.size(), qfLost, qfKeys);
@@ -4534,7 +4891,7 @@ inline int searchBeam(E& e, const Rules& rules, SearchResult& out) {
                 bool dead = false;
                 kid.s = model.advance(s, input, K, dead, nullptr);
                 model.noteInput(s, kid.s, input);
-                togWorldStep(s, kid.s, input);
+                togWorldStep(s, kid.s, input, (long long)t);
                 model.fireGates(kid.s, s.action, input, K, frame, t, dead);
                 rules.afterStep(s, kid, input, K, frame, t, dead);
                 if (dead) continue;
@@ -4842,7 +5199,7 @@ inline int searchMontecarlo(E& e, const Rules& rules, SearchResult& out) {
             if (A.fireT >= 0) continue;
             if (xPrev < A.cx) break;   // sorted by cx
             A.fireT = (int)(t - 1) + A.delay;
-            A.fireX = A.lockLastX = xPrev;
+            A.fireX = A.lockLastX = xPrev; A.lockTick = -1;
         }
         GroupEnv env;
         double pLo = x, pHi = x;
@@ -4912,7 +5269,7 @@ inline int searchMontecarlo(E& e, const Rules& rules, SearchResult& out) {
             if (autoInit[i].fireT >= 0) {
                 A.fireT = autoInit[i].fireT;
                 A.fireX = autoInit[i].fireX;
-                A.lockLastX = autoInit[i].lockLastX;
+                A.lockLastX = autoInit[i].lockLastX; A.lockTick = -1;
                 continue;
             }
             size_t a = 1, b = last + 1;   // the first k in [1, last] with x >= cx
@@ -4922,7 +5279,7 @@ inline int searchMontecarlo(E& e, const Rules& rules, SearchResult& out) {
             }
             if (a <= last) {
                 A.fireT = (int)(t0 + (long long)a) + A.delay;
-                A.fireX = A.lockLastX = (double)path[a].s.xAbs;
+                A.fireX = A.lockLastX = (double)path[a].s.xAbs; A.lockTick = -1;
             } else {
                 A.fireT = -1;
             }
@@ -4960,7 +5317,7 @@ inline int searchMontecarlo(E& e, const Rules& rules, SearchResult& out) {
         for (size_t i = 0; i < g_autoTrig.size() && i < v.size(); ++i) {
             g_autoTrig[i].fireT = v[i].fireT;
             g_autoTrig[i].fireX = v[i].fireX;
-            g_autoTrig[i].lockLastX = v[i].lockLastX;
+            g_autoTrig[i].lockLastX = v[i].lockLastX; g_autoTrig[i].lockTick = -1;
         }
     };
     // What a lane hands Model::prepare on a tick, beyond its state's own fields.
@@ -5055,7 +5412,7 @@ inline int searchMontecarlo(E& e, const Rules& rules, SearchResult& out) {
                     if (A.fireT >= 0) continue;
                     if (P.xPrev < A.cx) break;   // sorted by cx
                     A.fireT = (int)(t - 1) + A.delay;
-                    A.fireX = A.lockLastX = P.xPrev;
+                    A.fireX = A.lockLastX = P.xPrev; A.lockTick = -1;
                 }
                 GroupEnv env;
                 double pLo = P.x, pHi = P.x;

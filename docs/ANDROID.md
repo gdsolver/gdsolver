@@ -1,9 +1,9 @@
 # Android (android64)
 
-Experimental. The results and solutions published here were measured on Windows (GD 2.2091, Geode 6.0.0) in a 1706x960 (16:9) window. At another resolution or texture quality, or on another platform (Android included), the same level can be solved differently and take a different time.
-The model's physics is Windows GD's, and Android GD has not been measured against it.
+Experimental. The results and solutions published here were measured on Windows (GD 2.2091, Geode 6.0.0) in a 2560x1440 (16:9) window. At another resolution or texture quality, or on another platform (Android included), the same level can be solved differently and take a different time.
+The model's physics is Windows GD's. The README's and the results' claims were not measured on Android; the only thing measured on a device is the one comparison below (official level 22).
 
-## What v0.8.1 for Android is
+## What the Android build is
 
 The same source tree as the Windows release, built for **Geometry Dash 2.2091 on Geode 6.0.0, arm64-v8a**
 (the Android build whose store version code is 43; `mod.json` names it as `gd.android`). Since v0.8.1 the
@@ -15,7 +15,7 @@ Every raw number the mod reads without a bindings name was measured again on tha
 `libcocos2dcpp.so` (sha256 `700588a06cc17cc963cc480cac4294f5cd55ee4cace062e69383e38c61b3b291`);
 they are the android64 column of `src/mod/gd_offsets.hpp` and `src/mod/gd_globals.hpp`, each with where it
 was found. `python tools/android_offsets.py --so libcocos2dcpp.so` re-checks all of them against the
-bindings' layout and that binary. Nothing the README or the results claim was measured on Android.
+bindings' layout and that binary. The README's and the results' claims were not measured on Android; the one thing measured on a device is the comparison below (official level 22).
 
 What is **not** there on Android:
 
@@ -30,7 +30,7 @@ What is **not** there on Android:
 ## A solve on a phone is not the Windows solve
 
 The same level can come out differently on a device, in the plan and in the time it takes. The mod asks the game itself, and what the game on a
-device reports is not always what the game on a PC reports. On official level 22, one phone (a 2410x1080 screen) and a Windows worker (a 1706x960
+device reports is not always what the game on a PC reports. In the v0.8.1 port's check (not repeated for v0.9.0), on official level 22, one phone (a 2410x1080 screen) and a Windows worker (a 2560x1440
 window) gave the solver different object rectangles: 3,092 of the 18,353 rows of the objects' export differed, each by 0.5 to 1 unit. The screen
 also differs (the camera's width and left edge, which camera-driven triggers read). Why the rectangles differ has not been pinned down; the
 textures' quality is the likely candidate. One dp call, replayed on that phone and on Windows with the same input files, gave the same plan and

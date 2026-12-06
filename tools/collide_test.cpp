@@ -167,8 +167,8 @@ int main(int argc, char** argv) {
     std::map<size_t, std::vector<long long>> diffAt;
     long long unsup = 0, diedMismatch = 0;
     std::map<int, long long> unsupBy;
-    std::set<int> gate; long long gateTick = -10;
-    std::set<int> ever;   // the once-per-contact gate carried from the previous tick when the rows are consecutive
+    dp::FlatSet<int> gate; long long gateTick = -10;
+    dp::FlatSet<int> ever;   // the once-per-contact gate carried from the previous tick when the rows are consecutive
     while (std::getline(f, line)) {
         const auto v = split(line, ',');
         if (v.size() < 8) continue;

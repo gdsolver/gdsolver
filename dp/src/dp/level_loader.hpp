@@ -1,4 +1,5 @@
 #pragma once
+#include "dp/tickrate.hpp"
 #include <cstdarg>
 #include <limits>
 #include <map>
@@ -6,6 +7,22 @@
 #include "dp/triggers.hpp"
 
 namespace dp {
+// --recleadsmove: has the x track's last stretch run at one forward speed? At least 31 rows (30 steps), each step's speed within 0.01 px / tick of the last one's, all going forward. A shorter track proves nothing about the speed past its end.
+inline bool xTrackConstantForward(const std::vector<std::pair<int, double>>& tr) {
+    const size_t n = tr.size();
+    if (n < 31) return false;
+    const int dtl = tr[n - 1].first - tr[n - 2].first;
+    if (dtl <= 0) return false;
+    const double vl = (tr[n - 1].second - tr[n - 2].second) / (double)dtl;
+    if (!(vl > 0.0)) return false;
+    for (size_t k = n - 1; k + 30 >= n; --k) {
+        const int dt = tr[k].first - tr[k - 1].first;
+        if (dt <= 0) return false;
+        const double v = (tr[k].second - tr[k - 1].second) / (double)dt;
+        if (std::fabs(v - vl) > 0.01) return false;
+    }
+    return true;
+}
 
 // OPT-IN and unused by default. Nothing passes --obb yet -- not the driver, not
 // the batch, not fidelity_diff -- so every level behaves exactly as before
@@ -542,11 +559,14 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                              && colTpRMod >= 0 && colTpRMod < kObjFields && colTpRMin >= 0
                              && colTpRMin < kObjFields && colTpRMax >= 0 && colTpRMax < kObjFields;
     // --tppush: a teleport's velocity, from the tp* force columns of its row (modifiers.hpp TpForce)
+    auto tpFlagsOf = [&](const std::string* f) {
+        return colTpFm >= 0 && colTpFm < kObjFields ? std::atoi(f[colTpFm].c_str()) : 0;
+    };
     auto tpForceOf = [&](const std::string* f) {
         TpForce t;
         if (!g_tpPush || !tpForceCols) return t;
         auto num = [&](int c) { return f[c].empty() ? 0.f : (float)std::atof(f[c].c_str()); };
-        t.fm = (uint8_t)(f[colTpFm].empty() ? 0 : std::atoi(f[colTpFm].c_str()));
+        t.fm = (uint8_t)(tpFlagsOf(f) & 7);   // Redirect Dash is independent of the force flags.
         t.f = num(colTpF);
         t.ang = num(colTpAng);
         t.rmod = num(colTpRMod);
@@ -556,8 +576,8 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
     };
     // --tpexitrot (modifiers.hpp): the exit a force's direction was read off -- a turned object standing at the
     // teleport's target -- and its Rotates, not lockrot ones, with the g_autoTrig entry that dates each
-    auto tpExitOf = [&](TpForce& t, double ex, double ey) {
-        if (!g_tpExitRot || t.fm == 0) return;
+    auto tpExitOf = [&](int uid, double ex, double ey) {
+        if (!g_tpExitRot) return;
         for (const auto& kv : rotObjPos) {
             if (std::fabs(kv.second.first - ex) > 0.5 || std::fabs(kv.second.second - ey) > 0.5) continue;
             const auto it = g_rotTailParts.find(kv.first);
@@ -572,16 +592,10 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                     }
             }
             if (rs.empty()) continue;
-            t.exitUid = kv.first;
-            g_tpExitRots[kv.first] = rs;
             loadPrintf("tpexitrot: exit uid %d at (%.0f,%.0f), %zu Rotate(s) turn it\n", kv.first, ex, ey, rs.size());
+            g_tpExitRots[uid] = std::move(rs);
             return;
         }
-    };
-    auto tpForceAt = [&](const std::string* f, double ex, double ey) {
-        TpForce t = tpForceOf(f);
-        tpExitOf(t, ex, ey);
-        return t;
     };
     // --tpexitmove (modifiers.hpp): the Moves that carry the exit of teleport `tpUid` standing at (ex, ey)
     auto tpExitMovesOf = [&](int tpUid, double ex, double ey) {
@@ -611,7 +625,7 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
     // rotated frame, and a count that accumulated across those would report
     // the same objects several times.
     g_formulaDriven = 0;
-    g_recLeadsN = 0;
+    g_recLeadsN = 0; g_recLeadsPast = 0;
     g_touchRecLeadsN = 0;
     g_freeModeCol = (colFree >= 0);
     g_trigGateCol = (colTouch >= 0 && colSpawn >= 0);
@@ -656,6 +670,7 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
         // a wide vector compiles and says nothing.
         TouchMask mask{}; float dx = 0, dy = 0; double dur = 0;
         int ease = 0; double erate = 2.0;
+        int aAnchorReal = -1; bool tgMv = false;   // --anchortogglemove: the earliest controller that MOVES it (not a Toggle root), and whether the anchor was moved to it
         int aAnchor = -1; float adx = 0, ady = 0; double adur = 0;
         int aease = 0; double aerate = 2.0;
         // The lockToPlayer window and WHICH controller opened it. The lock is
@@ -690,6 +705,7 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
         float andx = 0, andy = 0; double andur = 0;
         int aAnchorMove = -1;   // --anchormove (removed): the earliest-crossed controller that moves it
         double aMinCx = 1e18;   // --recleads: the smallest cx over its autonomous controllers
+        double aMinMoveCx = 1e18;   // --recleadsmove: the smallest cx over the autonomous controllers that MOVE it (not a Toggle root)
         int anease = 0; double anerate = 2.0;
         // --touchretimelag: the same threshold lag for a TOUCH-only object,
         // from the single controller (one TrigCtl, not the per-box sum, which
@@ -872,6 +888,11 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                 if (e.aAnchor < 0 || (*at)[b].cx < (*at)[(size_t)e.aAnchor].cx)
                     e.aAnchor = (int)b;
                 e.aMinCx = std::min(e.aMinCx, (*at)[b].cx);
+                if (std::fabs(c.dx) > 0.001f || std::fabs(c.dy) > 0.001f || c.tmode != 0 || c.lockTicks > 0.0 || c.lockYTicks > 0.0 || c.orbit)
+                {
+                    e.aMinMoveCx = std::min(e.aMinMoveCx, (*at)[b].cx);
+                    if (e.aAnchorReal < 0 || (*at)[b].cx < (*at)[(size_t)e.aAnchorReal].cx) e.aAnchorReal = (int)b;   // --anchortogglemove
+                }
                 if ((std::fabs(c.dx) > 0.001f || std::fabs(c.dy) > 0.001f || c.tmode != 0
                      || c.lockTicks > 0.0 || c.lockYTicks > 0.0 || c.orbit || (*at)[b].toggleRoot)
                     && (e.aAnchorMove < 0 || (*at)[b].cx < (*at)[(size_t)e.aAnchorMove].cx))
@@ -906,8 +927,17 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
         // pivotless Rotate at x 19,995 ahead of the +18 Move at 20,107 that the recording starts with,
         // shift -80). A Rotate with a pivot and a Toggle stay anchors: on a 32-level census their
         // objects mostly read shift 0 already, and moving their anchor broke them.
+        g_anchorTogN = 0;   // the printed count is this level's
         for (auto& kv : trigOf) {
             TrigOf& e = kv.second;
+            // --anchortogglemove: the anchor is a Toggle root (a switch, no motion) while a later controller does move it; the
+            // recording's first change is then the switch (a row whose position does not change), and pairing the move with it
+            // dates the move early by the gap between the two crossings.
+            if (e.aAnchor >= 0 && e.aAnchorReal >= 0 && e.aAnchorReal != e.aAnchor
+                && (*at)[(size_t)e.aAnchor].toggleRoot) {
+                ++g_anchorTogN;   // counted with the flag off too
+                if (g_anchorToggleMove) { e.aAnchor = e.aAnchorReal; e.tgMv = true; continue; }
+            }
             if (e.aAnchor < 0 || e.aAnchorMove < 0 || e.aAnchorMove == e.aAnchor) continue;
             // (always on: the switch --anchormove is removed)
             // --anchormove (removed): see level_loader.hpp, the pass before the anchor's own move.
@@ -1120,20 +1150,27 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                         first = s.t;
                         break;
                     }
-                if (first >= g_xTrack.front().first && first <= g_xTrack.back().first) {
+                // --recleadsmove: the track ends at the anchor (the flight's own x stops there); a first change a little after it is dated by the track's last speed (a constant-speed stretch, 600 ticks at most)
+                // ...and only when the track's last stretch ran at one speed (the 30 steps before its end within 0.01 px / tick of the last one, going forward): a speed portal or a turn just past the end would date the change by another flight
+const bool pastTrack = g_recLeadsMove && g_xTrack.size() >= 2 && first > g_xTrack.back().first && first - g_xTrack.back().first <= 600 && g_xTrack.back().first > g_xTrack[g_xTrack.size() - 2].first && xTrackConstantForward(g_xTrack);
+                if (first >= g_xTrack.front().first && (first <= g_xTrack.back().first || pastTrack)) {
                     double xAt = g_xTrack.front().second;
                     for (const auto& r : g_xTrack) {
                         if (r.first > first) break;
                         xAt = r.second;
                     }
-                    recLeads = xAt < tit->second.aMinCx;
-                    if (recLeads) {
-                        ++g_recLeadsN;
-                        if (g_dynDbg == o.uid)
-                            loadPrintf("recleads: uid=%d first change t=%d at x=%.1f, before the "
-                                       "nearest controller x=%.1f\n", o.uid, first, xAt,
-                                       tit->second.aMinCx);
+                    if (pastTrack) {
+                        const auto& pa = g_xTrack[g_xTrack.size() - 2]; const auto& pb = g_xTrack.back();
+                        xAt = pb.second + (pb.second - pa.second) / (double)(pb.first - pa.first) * (double)(first - pb.first);
                     }
+                    const double ctlCx = g_recLeadsMove ? tit->second.aMinMoveCx : tit->second.aMinCx;   // the controller x the question is asked against (--recleadsmove: the nearest one that MOVES it)
+recLeads = xAt < ctlCx;
+if (recLeads) {
+++g_recLeadsN;
+if (pastTrack) ++g_recLeadsPast;
+if (g_dynDbg == o.uid)
+loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %scontroller x=%.1f (the all-controllers minimum is %.1f)\n", o.uid, first, xAt, pastTrack ? " (dated past the track end)" : "", g_recLeadsMove ? "moving " : "", ctlCx, tit->second.aMinCx);
+}
                 }
             }
         }
@@ -1421,14 +1458,16 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                     || std::fabs(sm[k].cy - sm[0].cy) > 0.05f
                     || std::fabs(sm[k].hw - sm[0].hw) > 0.05f
                     || std::fabs(sm[k].hh - sm[0].hh) > 0.05f
-                    || sm[k].on != sm[0].on) { recFire = sm[k].t; break; }
+                    || (sm[k].on != sm[0].on && !(tit != trigOf.end() && tit->second.tgMv))) { recFire = sm[k].t; break; }
         }
         L.dyn.trigRecFire.push_back(recFire);
+        L.dyn.tgMv.push_back((tit != trigOf.end() && tit->second.tgMv) ? 1 : 0);
         // --touchrecleads (removed) (Dynamics::touchLeads): touch-controlled, the box chains move it nowhere, no autonomous
         // controller, and the recording's first change of position comes before the recorded attempt entered any
         // of its boxes (--rectouch; a box it never entered counts as later).
         {
             uint8_t lead = 0;
+            int ownMove = -1;   // --touchretimecause (Dynamics::recOwnMove)
             if (g_recTouchGiven && controlled && !formulaDriven && !autoMoves
                 && tit->second.aAnchor < 0 && tit->second.tlock <= 0.0 && recFire >= 0) {
                 bool still = true;
@@ -1441,6 +1480,7 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                         firstMove = sm[k].t;
                         break;
                     }
+                if (g_touchRetimeCause) ownMove = firstMove;
                 if (still && firstMove >= 0) {
                     int entry = -1;
                     for (int b = 0; b < kTouchBits && (size_t)b < g_touch.size(); ++b) {
@@ -1460,6 +1500,7 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                                o.uid, recFire);
             }
             L.dyn.touchLeads.push_back(lead);
+            L.dyn.recOwnMove.push_back(ownMove);
         }
         // --recanchorx (Dynamics::recAnchorX): the recording run's crossing of the anchor, from --xtrack,
         // when the recording changed before it.
@@ -1812,6 +1853,7 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
         // start".
         splitCommaFields(line, f, kObjFields);
         if (f[5].empty()) continue;
+        if (!g_uiUids.empty() && !f[7].empty() && g_uiUids.count(std::atoi(f[7].c_str()))) { ++g_uiDropped; continue; }   // --uiobjects (triggers.hpp): a UI object is in no collision section
         const int type = std::atoi(f[1].c_str());
         Obj o{std::atof(f[2].c_str()), std::atof(f[3].c_str()),
               std::atof(f[4].c_str()) / 2, std::atof(f[5].c_str()) / 2,
@@ -1999,7 +2041,9 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                            o.uid, o.cx, o.cy, o.tpY, o.tpRY, o.tpRX);
             }
             o.tpForce = tpForceOf(f);
-            tpExitOf(o.tpForce, o.tpEx, o.tpEy);   // --tpexitrot
+            const int tpFlags = tpFlagsOf(f);
+            const bool hasExitAngle = (tpFlags & 8) ? !(tpFlags & 16) : (o.tpEx != 0.0 || o.tpEy != 0.0);
+            if (hasExitAngle && ((o.tpForce.fm & 5) || (tpFlags & 8))) tpExitOf(o.uid, o.tpEx, o.tpEy);   // --tpexitrot
             if (o.id != 747) tpExitMovesOf(o.uid, o.tpEx, o.tpEy);   // --tpexitmove
             if (o.tpForce.fm || (o.tpKeep & 2)) tpActUids.push_back(o.uid);
             if (o.tpForce.fm)
@@ -2011,7 +2055,7 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
             // (m_orangePortal), NOT the tpy closed formula -- an old dump
             // without the tpex/tpey columns plans against a target measured
             // wrong on lv22 (705 saved vs 1905 real). Refresh objrects.
-            if (o.id != 747 && o.tpEx == 0.0 && o.tpEy == 0.0)
+            if (o.id != 747 && !hasExitAngle && !(tpFlags & 8))
                 loadPrintf("teleport: uid %d id %d at (%.0f,%.0f) has NO exit "
                            "columns (old objrects dump) - target unreliable, "
                            "refresh objrects\n", o.uid, o.id, o.cx, o.cy);
@@ -2037,6 +2081,9 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                        (o.tpEx == 0.0 && o.tpEy == 0.0) ? " - NO target in the dump" : "");
         }
         if (o.id == 2900) tpLevelTurns = true;
+        // --rotqgdarray (frames.hpp g_rotNotInArray): the queue objects GD's crossing array does not hold. Column 6 is the number of groups the object is in.
+        if ((o.id == 2899 || o.id == 2900) && g_trigGateCol && (f[colTouch] == "1" || (f[colSpawn] == "1" && f[6] == "0"))) g_rotNotInArray.insert(o.uid);
+        if ((o.id == 2899 || o.id == 2900) && g_trigGateCol && f[colSpawn] == "1" && f[colTouch] != "1") g_rotSpawnType.insert(o.uid);
         if (type == 23) { tpLevelDual = true; g_levelHasDualOn = true; }
         // --ctrltouch (modifiers.hpp): a touch-triggered Options trigger that switches player 1's
         // controls
@@ -2296,6 +2343,9 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                         pr.liveX.push_back(r.cx);
                         pr.liveY.push_back(r.cy);
                         pr.liveOn.push_back(r.on);
+                        pr.liveHw.push_back((float)r.hw);
+                        pr.liveHh.push_back((float)r.hh);
+                        pr.liveRot.push_back((float)r.rot);
                     }
             }
             pr.sup = o.uid >= 0 && (trigOf.count(o.uid) > 0 || g_supplyMoverUids.count(o.uid) > 0);
@@ -2614,7 +2664,7 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
             if (zm > 0.0 && !dropped) {
                 g_zoomTrigs.push_back({o.cx, zm,
                                        (f[23].empty() ? 0.0
-                                          : std::atof(f[23].c_str())) * 240.0,
+                                          : std::atof(f[23].c_str())) * kTicksPerSecond,
                                        f[25].empty() ? 2.0
                                           : std::atof(f[25].c_str()),
                                        f[24].empty() ? 0
@@ -2693,44 +2743,46 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
         else if (o.id == 3022 && g_teleportTrig) {
             const double tx = f[34].empty() ? 0.0 : std::atof(f[34].c_str());
             const double ty = f[35].empty() ? 0.0 : std::atof(f[35].c_str());
-            // --tpforceonly: no exit object but a force on: the force alone, the body kept in x and y (as the touch-triggered one below)
-            const bool forceOnly = g_shadowSupply && g_shadowStepModes && tx == 0.0 && ty == 0.0 && tpForceAt(f, tx, ty).fm != 0;
+            const int tpFlags = tpFlagsOf(f);
+            const bool hasTarget = (tpFlags & 8) ? !(tpFlags & 16) : (tx != 0.0 || ty != 0.0);
+            // No exit object: teleportPlayer still applies a force or redirects a dash (0x316560..0x31695a).
+            const bool forceOnly = g_shadowSupply && g_shadowStepModes && !hasTarget && (tpForceOf(f).fm != 0 || (tpFlags & 8));
             const uint8_t igx = (uint8_t)(forceOnly || (!f[19].empty() && std::atoi(f[19].c_str())) ? 1 : 0);
             const uint8_t igy = (uint8_t)(forceOnly || (!f[20].empty() && std::atoi(f[20].c_str())) ? 1 : 0);
             const uint8_t grav = (uint8_t)(f[18].empty() ? 0 : std::atoi(f[18].c_str()));
             const char* dropped = nullptr;
             if (g_trigGateCol && (f[colTouch] == "1" || f[colSpawn] == "1"))
                 dropped = "touch/spawn-triggered, not on the crossing queue";
-            else if (tx == 0.0 && ty == 0.0 && !forceOnly)
+            else if (!hasTarget && !forceOnly)
                 dropped = "without a target in the dump (no tpex/tpey)";
             else if (!igx && std::fabs(tx - o.cx) > 0.5 && !(tx > o.cx)
                      && !(g_tpBack && tx < o.cx))   // --tpback (modifiers.hpp)
                 dropped = "moving x backwards";
+            if (hasTarget && (tpFlags & 8)) tpExitOf(o.uid, tx, ty);   // --tpexitrot, for a dash redirected by a trigger
             tpExitMovesOf(o.uid, tx, ty);   // --tpexitmove
             if (dropped) {
                 // --tptrigspawn (removed) (modifiers.hpp): a spawned one with a target goes to cli.hpp's chain walk
-                const bool spawned = g_trigGateCol && f[colSpawn] == "1" && f[colTouch] != "1"
-                                     && (tx != 0.0 || ty != 0.0);
-                if (spawned) g_tpSpawned.push_back({o.cx, tx, ty, igx, igy, grav, o.uid, tpForceAt(f, tx, ty)});
+                const bool spawned = g_trigGateCol && f[colSpawn] == "1" && f[colTouch] != "1" && hasTarget;
+                if (spawned) g_tpSpawned.push_back({o.cx, tx, ty, igx, igy, grav, o.uid, tpForceOf(f)});
                 // --tptouch (modifiers.hpp): a touched one moves the state whose box overlaps it, unless its
                 // target is behind the box
-                const bool touched = g_trigGateCol && f[colTouch] == "1" && (tx != 0.0 || ty != 0.0)
+                const bool touched = g_trigGateCol && f[colTouch] == "1" && hasTarget
                                      && (igx || g_tpBack || tx >= o.cx - o.hw - 0.5);
                 if (touched)
                     g_tpTouchBoxes.push_back({o.cx, o.cy, o.hw, o.hh,
-                                              TpTrig{o.cx, tx, ty, igx, igy, grav, o.uid, tpForceAt(f, tx, ty)}, o.uid});
+                                              TpTrig{o.cx, tx, ty, igx, igy, grav, o.uid, tpForceOf(f)}, o.uid});
                 // --shadowsupply: a touched one with no exit object (tpex / tpey 0) still gives its force (GJBaseGameLayer::teleportPlayer: no target group, the force branch alone; a custom level
                 // t=5391, yvel 7.96 * sin 66 = 7.2718) and moves nothing: kept in x and y, so the old step leaves the body where it is as well
-                else if (g_shadowSupply && g_shadowStepModes && g_trigGateCol && f[colTouch] == "1" && tx == 0.0 && ty == 0.0 && tpForceAt(f, tx, ty).fm != 0) {
-                    g_tpTouchBoxes.push_back({o.cx, o.cy, o.hw, o.hh, TpTrig{o.cx, tx, ty, 1, 1, grav, o.uid, tpForceAt(f, tx, ty)}, o.uid});
-                    loadPrintf("teleporttrig: uid %d at x=%.0f is a touch trigger with a force and no exit: the force only (--shadowsupply)\n", o.uid, o.cx);
+                else if (forceOnly && g_trigGateCol && f[colTouch] == "1") {
+                    g_tpTouchBoxes.push_back({o.cx, o.cy, o.hw, o.hh, TpTrig{o.cx, tx, ty, 1, 1, grav, o.uid, tpForceOf(f)}, o.uid});
+                    loadPrintf("teleporttrig: uid %d at x=%.0f is a touch trigger with a force or dash redirect and no exit (--shadowsupply)\n", o.uid, o.cx);
                 }
                 loadPrintf("teleporttrig: uid %d at x=%.0f is %s - NOT modelled%s\n",
                            o.uid, o.cx, dropped,
                            spawned ? " (a crossing chain may fire it: --tptrigspawn, removed)"
                            : touched ? " (a state that touches it is moved: --tptouch)" : "");
             } else {
-                g_tpTrigs.push_back({o.cx, tx, ty, igx, igy, grav, o.uid, tpForceAt(f, tx, ty)});
+                g_tpTrigs.push_back({o.cx, tx, ty, igx, igy, grav, o.uid, tpForceOf(f)});
                 if (colChan >= 0 && !f[colChan].empty()) g_tpTrigs.back().chan = std::atoi(f[colChan].c_str());
                 loadPrintf("teleporttrig: uid %d at x=%.0f -> (%.1f, %.1f)%s%s grav %d\n",
                            o.uid, o.cx, tx, ty, igx ? " keepX" : "", igy ? " keepY" : "",
@@ -2752,15 +2804,15 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
                 dropped = "touch/spawn-triggered, not on the crossing queue";
             else if (gpl & 2)
                 dropped = "for player 2 only";
-            if (colGMod >= 0 && (gpl & 2) && !(g_trigGateCol && (f[colTouch] == "1" || f[colSpawn] == "1"))) g_gravTrigs2.push_back({o.cx, gm, o.uid});   // --shadowp2grav
+            if (colGMod >= 0 && ((gpl & 2) || (g_p2GravBoth && gpl == 0)) && !(g_trigGateCol && (f[colTouch] == "1" || f[colSpawn] == "1"))) g_gravTrigs2.push_back({o.cx, gm, o.uid});   // --shadowp2grav
             if (dropped) {
                 // --gravspawn (removed) (modifiers.hpp): a spawned one goes to cli.hpp's Spawn lookup
                 const bool spawned = g_trigGateCol && colGMod >= 0 && f[colSpawn] == "1"
                                      && f[colTouch] != "1" && !(gpl & 2);
                 if (spawned) g_gravSpawned.push_back({gm, o.uid, o.cx});
                 // --gravtouch (modifiers.hpp): a touched one is fired by the state whose box overlaps it
-                const bool touched = g_trigGateCol && colGMod >= 0 && f[colTouch] == "1" && !(gpl & 2);
-                if (touched) g_gravTouchBoxes.push_back({o.cx, o.cy, o.hw, o.hh, gm, o.uid});
+                const bool touched = g_trigGateCol && colGMod >= 0 && f[colTouch] == "1" && (!(gpl & 2) || g_dualGravTouch);   // --dualgravtouch: a player-2-only box too (it writes player 2 alone, GD flight calib_gravdualtouch)
+                if (touched) { g_gravTouchBoxes.push_back({o.cx, o.cy, o.hw, o.hh, gm, o.uid}); g_gravTouchBoxes.back().gpl = gpl; }
                 loadPrintf("gravtrig: uid %d at x=%.0f is %s - NOT modelled%s\n",
                            o.uid, o.cx, dropped,
                            spawned ? " (a crossing Spawn may fire it: --gravspawn, removed)"
@@ -3780,10 +3832,18 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
     }
     if (g_recLeadsN)
         loadPrintf("recleads: %d autonomous objects read as their recording (it moves before the "
-                   "player reaches any controller the walk found)\n", g_recLeadsN);
+                   "player reaches any controller the walk found)%s\n", g_recLeadsN, g_recLeadsPast ? (std::string("; ") + std::to_string(g_recLeadsPast) + " of them dated past the end of the x track by its last constant speed (--recleadsmove)").c_str() : "");
+    if (g_anchorTogN && (g_anchorToggleMove || g_anchorTogCount))
+        loadPrintf("anchortogglemove: %d objects have a Toggle root as the earliest controller and a later controller that moves them%s\n", g_anchorTogN, g_anchorToggleMove ? " (anchored on the mover)" : " (counted only)");
     if (g_touchRecLeadsN)
         loadPrintf("touchrecleads: %d touch objects no box moves read as their recording (it moves before "
                    "the recorded attempt entered any of their boxes)\n", g_touchRecLeadsN);
+    if (g_touchRetimeCause) {
+        const long long n = std::count_if(L.dyn.recOwnMove.begin(), L.dyn.recOwnMove.end(), [](int v) { return v >= 0; });
+        if (n)
+            loadPrintf("touchretimecause: %lld touch objects no box moves have a recorded motion of their own: a box "
+                       "entered after it does not re-time them\n", n);
+    }
     if (lockXN)
         loadPrintf("movelockx: %d objects a Move reaches in x are locked in x (speed portals and "
                    "triggers)\n", lockXN);
@@ -4396,6 +4456,8 @@ struct LoadLevelWrites {
     decltype(g_armBoxes) armBoxes;
     decltype(g_slideBoxes) slideBoxes;
     decltype(g_rotTrig) rotTrig;
+    decltype(g_rotSpawnType) rotSpawnType;
+    decltype(g_rotNotInArray) rotNotInArray;
     decltype(g_rotSpec) rotSpec;
     decltype(g_formulaDriven) formulaDriven{};
     decltype(g_freeModeCol) freeModeCol{};
@@ -4441,6 +4503,8 @@ struct LoadLevelWrites {
         armBoxes = g_armBoxes;
         slideBoxes = g_slideBoxes;
         rotTrig = g_rotTrig;
+        rotSpawnType = g_rotSpawnType;
+        rotNotInArray = g_rotNotInArray;
         rotSpec = g_rotSpec;
         formulaDriven = g_formulaDriven;
         freeModeCol = g_freeModeCol;
@@ -4485,6 +4549,8 @@ struct LoadLevelWrites {
         g_armBoxes = armBoxes;
         g_slideBoxes = slideBoxes;
         g_rotTrig = rotTrig;
+        g_rotSpawnType = rotSpawnType;
+        g_rotNotInArray = rotNotInArray;
         g_rotSpec = rotSpec;
         g_formulaDriven = formulaDriven;
         g_freeModeCol = freeModeCol;

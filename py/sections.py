@@ -38,12 +38,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gdtas.paths import DATA, LEVEL_DATA                      # noqa: E402
+from gdtas.tickrate import TICKS_PER_SECOND   # noqa: E402
 from itermap_from_log import RE_ITER, RE_VETO                 # noqa: E402
 
 # The window around a point of interest. A divergence is the FIRST tick the two
 # disagree, so the interesting state is behind it and the consequence ahead:
 # one second before, two after, at 240 ticks per second.
-PRE, POST = 240, 480
+PRE, POST = TICKS_PER_SECOND, 2 * TICKS_PER_SECOND
 # Points nearer than this belong to the same window; further apart they are
 # separate work. Needed because the fixup log is a HISTORY -- lv22 holds 5,900
 # rows over 110 iterations at 1,261 distinct ticks, whose median gap is ONE, and

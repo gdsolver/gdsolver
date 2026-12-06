@@ -6,7 +6,7 @@
 	},
 	"id": "gdsolver.solver",
 	"name": "GD Solver",
-	"version": "v0.8.1",
+	"version": "v0.9.0",
 	"developers": ["gdsolver"],
 	"description": "Automatically finds an input sequence that clears a level, with the game itself as the verifier.",
 	"tags": ["gameplay", "utility", "offline", "cheat"],
@@ -23,6 +23,32 @@
 			"name": "Choose the mode on Play",
 			"description": "Clicking a level's play button opens a menu: Normal, Replay or Solve. Off, a click just plays the level, as without the mod, and holding the play button opens the menu instead.",
 			"default": true
+		},
+		"solve-section-search": {
+			"type": "bool",
+			"name": "Section search",
+			"description": "On (default): a wall only the game can search past is handed to the section search, which asks the game. Off: Solve never hands a wall to the section search, so a wall only the game can search past will not be solved.",
+			"default": true
+		},
+		"solve-glitch": {
+			"type": "string",
+			"name": "Avoid glitches",
+			"description": "Off (default): search as usual. Glitches only: drops the routes that need frame-level precision, the gaps no hand can thread; the level may not be solved. Glitches + wave: also keeps the wave's button changes no faster than a hand can, keeps the wave off the terrain, and prefers fewer button changes and a line nearer the middle of its corridor. Experimental: where no route keeps that, it is dropped for that stretch (and the screen says so).",
+			"default": "Off",
+			"one-of": ["Off", "Glitches only", "Glitches + wave"]
+		},
+		"solve-search": {
+			"type": "string",
+			"name": "Search",
+			"description": "DP (default): the reachability DP, which the solver is built around. Beam: experimental, keeps the best states each tick; more likely not to be solved; follows coin routes. Monte Carlo: experimental, random playouts; more likely not to be solved. With Coins, or on a level with rotation, control windows or item gates, it cannot follow the call and the DP answers it (the log says so).",
+			"default": "DP",
+			"one-of": ["DP", "Beam", "Monte Carlo"]
+		},
+		"replay-fixed-step": {
+			"type": "bool",
+			"name": "Fixed replay step",
+			"description": "On: a Replay is advanced in fixed steps of 1/60 s, so it no longer depends on the length of the frames; on a monitor faster than 60 Hz the motion looks like 60 fps. Off (default): the replay runs on the game's own frame time, as it does without the mod.",
+			"default": false
 		},
 		"key-overlay": {
 			"type": "keybind",

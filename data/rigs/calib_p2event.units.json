@@ -1,0 +1,53 @@
+[
+ {
+  "unit": 0,
+  "event": 8,
+  "event_trigger_x": 300.0,
+  "chain_group": 200,
+  "marker_group": 100
+ },
+ {
+  "unit": 1,
+  "event": 34,
+  "event_trigger_x": 330.0,
+  "chain_group": 201,
+  "marker_group": 101
+ },
+ {
+  "what": "p2event",
+  "two_player": 1,
+  "orbs_x": [
+   1500.0,
+   2700.0,
+   3900.0,
+   5100.0
+  ],
+  "presses": [
+   [
+    1155,
+    1169,
+    1
+   ],
+   [
+    2079,
+    2093,
+    2
+   ],
+   [
+    3003,
+    3017,
+    3
+   ],
+   [
+    3926,
+    3942,
+    1
+   ],
+   [
+    3930,
+    3942,
+    2
+   ]
+  ]
+ }
+]

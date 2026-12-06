@@ -436,6 +436,13 @@ inline bool g_staticCamCol = false;
 // writes its own band and clears it too. It is in the dedupe key (search_key.hpp): two states that differ in it have different futures.
 constexpr uint8_t kBandAnchorA = 64;
 struct AnchorBandB { bool have = false; float floorY = 0.f, ceilY = 0.f; double exitX = 1e18; };   // exitX: the x of the first Static Camera exit (Y axis) past the anchor
+// --bandholdportal (on; --no-bandholdportal off): while the anchor's branch A reading is held (kBandAnchorA, before that exit), a single-mode portal (a Free Mode one too) leaves the band and the bit alone, as GD's
+// animateInDualGround does under a Static Camera that holds the band; it records its own y (State::bandRefY), and the exit puts back the band about that y for the body's mode. Without the flag the
+// portal wrote its band at once: a wave slid along the new band's ceiling where the game's band stood.
+// kBandHeldPortal (State::bandBranch bit 7) says such a portal has recorded its y: without it the exit puts back the anchor's band, with it the band is made about that y, the anchor's own y included (the mode may differ).
+constexpr uint8_t kBandHeldPortal = 128;
+inline bool g_bandHoldPortal = true;
+inline double bandHeightHeld(int mode) { return (mode == 1 || mode == 3 || mode == 4 || mode == 7) ? kBandFly : (mode == 2 ? kBandBall : kBandOther); }
 inline AnchorBandB g_anchorBandB;
 // The band animation, packed into State::bandAnim: bit 7 = target (1 = in),
 // bits 0-6 = ticks elapsed, 127 = settled. Measured on lv22's 21,140 ticks
@@ -469,6 +476,7 @@ inline FlyBand bandFor(double cy, double H) {
     b.ceilY = b.floorY + H;
     return b;
 }
+inline FlyBand heldExitBand(float refY, int mode) { return bandFor((double)refY, bandHeightHeld(mode)); }   // the band the exit puts back about a portal held under the Static Camera
 ;
 // Support persistence past a block's edge. This is just the hitbox: the cube
 // stays grounded while its 30-wide box still overlaps the block, i.e. while

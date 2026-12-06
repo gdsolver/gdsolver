@@ -106,12 +106,14 @@ struct GroupKey {
     uint8_t frame;
     uint8_t rev;
     uint64_t fsig;
+    uint8_t camTouch = 0;   // --camtouchrot: the state has touched a touch Rotate Gameplay since the anchor (g_camTouchNew; 0 without the flag): its camera timeline is its own
     bool operator==(const GroupKey& o) const {
-        return dx == o.dx && trig == o.trig && frame == o.frame && rev == o.rev && fsig == o.fsig;
+        return dx == o.dx && trig == o.trig && frame == o.frame && rev == o.rev && fsig == o.fsig && camTouch == o.camTouch;
     }
 };
+inline uint8_t camTouchOf(const State& s) { return (s.rotSpent & g_camTouchNew) != 0 ? 1 : 0; }
 inline GroupKey groupKeyOf(const State& s, float fallbackDx, uint64_t fsig) {
-    return GroupKey{(s.dx > 0.f) ? s.dx : fallbackDx, s.trig, s.frame, s.rev, fsig};
+    return GroupKey{(s.dx > 0.f) ? s.dx : fallbackDx, s.trig, s.frame, s.rev, fsig, camTouchOf(s)};
 }
 // Is `s` in the group `k`, as far as its own fields say (the fire signature aside: the caller holds
 // it per state)? groupKeyOf's fields, compared cheapest-first and stopping at the first that
@@ -119,7 +121,7 @@ inline GroupKey groupKeyOf(const State& s, float fallbackDx, uint64_t fsig) {
 // layer -- building the whole key there cost lv22's search 3% (measured on 8eb7b5dc).
 inline bool inGroup(const GroupKey& k, const State& s, float fallbackDx) {
     return ((s.dx > 0.f) ? s.dx : fallbackDx) == k.dx && s.trig == k.trig && s.frame == k.frame
-           && s.rev == k.rev;
+           && s.rev == k.rev && camTouchOf(s) == k.camTouch;
 }
 
 // --p2xoff: a second dual body that runs dx2 away from the first (State::dx2) meets the blocks,
@@ -168,6 +170,15 @@ struct GroupEnv {
     }
 };
 
+// --dynposdump T[,T...] (observation only; default none): at those ticks of a walk (--replay) every moving object of the group's windows is printed as the group's placement leaves it -- after prepareGroup AND the supply (g_rolloutPlaceHook)
+// -- dynposdump t=T uid=U cx=X cy=Y dcx=.. dcy=.., to be set beside the game's own positions (grouptrace) and see which kind of moving object the model puts elsewhere. It decides nothing.
+inline void dynPosDump(const GroupEnv& env) {
+    if (g_dynPosDumpT.empty() || std::find(g_dynPosDumpT.begin(), g_dynPosDumpT.end(), env.t) == g_dynPosDumpT.end()) return;
+    for (const std::vector<const Obj*>* lp : {&env.near, &env.ports, &env.pads, &env.orbs, &env.slps, &env.spds})
+        for (const Obj* o : *lp)
+            if (o && o->dynObj) std::printf("dynposdump t=%lld uid=%d cx=%.3f cy=%.3f dcx=%.3f dcy=%.3f\n", env.t, o->uid, (double)o->cx, (double)o->cy, (double)o->dcx, (double)o->dcy);
+}
+
 // Build one group's tick: place the moving geometry for tick t, open the doors the group has
 // opened, and gather the windows. `FS`: the slices of the group's frame (the search's come from
 // ModelWorld::slicesFor; a walk of one plan keeps its own). `gframe` / `gtrig`: the group's frame
@@ -179,6 +190,8 @@ inline void prepareGroup(ModelWorld& w, FrameSlices& FS, GroupEnv& e, int gframe
                          const TouchMask& gtrig, int gFire, const uint16_t* gFireB, float lockAt,
                          double x, double xPrev, float dxUsed, double wLo, double wHi,
                          long long t, const GroupOpts& opts = GroupOpts{}) {
+    PpPrepClock ppPrepClock;   // --phaseprof: this call's own seconds (progress.hpp)
+    if (g_lockXTick) { t_lockBuild = ++g_lockBuildNo; t_lockLayer = t; }   // dynamics.hpp AutoTrig::lockRead
     Level& L = w.L;
     if (g_shadowStepModes) e.sgen = g_shadowGroupGen.fetch_add(1, std::memory_order_relaxed) + 1;   // --shadowstep: the shadow re-reads the movers (shadow_step.hpp)
     e.w = &w;
@@ -203,7 +216,7 @@ inline void prepareGroup(ModelWorld& w, FrameSlices& FS, GroupEnv& e, int gframe
         Dynamics& D = LG.dyn;
         const int t1 = (int)t - 1;
         const bool sameKey = D.lastGroupKeyValid && D.lastGroupKey == gpKey;
-        const bool gpWill = (D.lastT == t1 || D.lastT == (int)t) && !sameKey;
+        const bool gpWill = (D.lastT == t1 || D.lastT == (int)t) && (!sameKey || g_prevOwn);   // (--prevown: constants.hpp)
         D.sqHead((int)t, gpWill, gtrig, gFireB);   // the quiet objects: which of them this group's walks (the previous place, seek, applyTriggers, groupPrevApply) pass by (dynamics.hpp)
         if (gpWill)
             gpDone = D.groupPrevPass(gtrig, gFire, gFireB, lockAt - (float)(x - xPrev), t1, xPrev);
@@ -213,7 +226,7 @@ inline void prepareGroup(ModelWorld& w, FrameSlices& FS, GroupEnv& e, int gframe
     }
     LG.dyn.seek((int)t, true);   // (applyTriggers follows below: see Dynamics::seek)
     seekOtherFrames(&LG, (int)t);   // --rotpretap only; serial here, before the workers
-    ppSubMark(4);   // --phaseprof's sub-buckets (progress.hpp)
+    ppSubMark(4); ppPrepClock.mark(4);   // --phaseprof's sub-buckets (progress.hpp)
     // ...and then the doors this group has (or has not) opened. Must come
     // after seek and before any window is built. `gFire` is the LATEST
     // firing tick in the group, so a state that touched the box early is
@@ -230,7 +243,7 @@ inline void prepareGroup(ModelWorld& w, FrameSlices& FS, GroupEnv& e, int gframe
     if (gpDone) LG.dyn.groupPrevApply();
     LG.dyn.sqAfterA();
     LG.dyn.lastGroupKey = gpKey; LG.dyn.lastGroupKeyValid = true;
-    ppSubMark(5);
+    ppSubMark(5); ppPrepClock.mark(5);
     { static const bool census = std::getenv("PP_CENSUS") != nullptr; if (g_phaseProf && census) LG.dyn.censusAlways((int)t, wLo, wHi); }   // (the census is a measurement of its own, and reads every placed-every-tick object: PP_CENSUS=1)
     // --trigsupply: the shadow's movers inside this group's window (widest bucket window + 40: a mover is kept by collect() against its own bucket's window); frame 0 only, as supplyPlaceMovers is
     thread_local SupHits supHits;
@@ -240,7 +253,7 @@ inline void prepareGroup(ModelWorld& w, FrameSlices& FS, GroupEnv& e, int gframe
     std::vector<const Obj*>& near = e.near;
     FS.near->forRange(wLo - 40, wHi + 40, [&](const Obj& o) { near.push_back(&o); });
     LG.dyn.collect(Dynamics::NEAR, wLo - 40, wHi + 40, near, supP);
-    ppSubMark(6);
+    ppSubMark(6); ppPrepClock.mark(6);
     // --trigdbg <tick>: the mask this GROUP applied, and where it left the
     // object named by --hazdbg. The resim prints the same pair from the
     // state's own mask (`resimwho:`), so the two lines can be put side by
@@ -287,7 +300,7 @@ inline void prepareGroup(ModelWorld& w, FrameSlices& FS, GroupEnv& e, int gframe
     LG.dyn.collect(Dynamics::SLOPE, wLo - 60, wHi + 60, e.slps, supP);
     FS.speed->forRange(wLo - 80, wHi + 80, [&](const Obj& o) { e.spds.push_back(&o); });
     LG.dyn.collect(Dynamics::SPEED, wLo - 80, wHi + 80, e.spds);
-    ppSubMark(7);
+    ppSubMark(7); ppPrepClock.mark(7);
     // touch-trigger boxes this group could reach this tick, with their bits
     // ...in THIS group's frame (see touchFor): a world-coordinate box is
     // unreachable once the frame turns, which silently shut every door in
@@ -417,12 +430,12 @@ inline void prepareGroup(ModelWorld& w, FrameSlices& FS, GroupEnv& e, int gframe
                     if (m.first == u) e.fol.push_back({wi, i, kBigSecDynCmd, m.second});
             }
     }
-    ppSubMark(8);
+    ppSubMark(8); ppPrepClock.mark(8);
     // Which ramps can veto which solid (SlopeVetoIndex): the same for every
     // state of the group, so worked out here once.
     if (opts.veto) w.vetoIdx.build(near, e.slps);
     solidOrderInto(near, e.nearSolid);
-    ppSubMark(9);
+    ppSubMark(9); ppPrepClock.mark(9);
 }
 
 // What --rotwatch keeps from one child's turn (print only).
@@ -513,7 +526,7 @@ inline State advanceState(const State& s, int input, const StepCtx& K, bool& dea
 // started mid-way keeps the binding the walk it continues had.
 // The world's tog update: one tick of State::tog / xgate for the step from `s` to `c` with `input` -- the Taps' button edges, the Toggle Orbs the press hits (the push path: the player's box at the parent row against the
 // orb's rect; State::mode 6 is the spider, `mini` 18 the small size) and the x-gate crossings (trigevent_togstate.hpp). The parent's x is the farthest x when --tpback has moved the player back (crossXOf).
-inline void togWorldStep(const State& s, State& c, int input, std::vector<gdtrig::TogChange>* out = nullptr) {
+inline void togWorldStep(const State& s, State& c, int input, long long t, std::vector<gdtrig::TogChange>* out = nullptr) {
     static thread_local std::vector<int> hits;
     gdtrig::OrbPlayer pl;
     pl.x = (double)s.xAbs; pl.y = (double)s.y; pl.vsize = s.mini ? 0.6 : 1.0; pl.spider = s.mode == 6;   // (State::mini is 0 / 1; this read `== 18`, the size portal's type, and a mini player had the full-size box)
@@ -524,7 +537,8 @@ inline void togWorldStep(const State& s, State& c, int input, std::vector<gdtrig
         t_bodyFiredOut.valid = false;
     } else
         gdtrig::togOrbPushHits(gdtrig::g_togTable, pl, input && !s.action, hits);
-    gdtrig::togStep(gdtrig::g_togTable, c.tog, c.xgate, crossXOf((double)s.xAbs, s.tpBack), crossXOf((double)c.xAbs, c.tpBack), (int)s.action, input, out, &hits);
+    const ButtonEdges be = g_tapByPlayer ? buttonEdges(input, (int)s.action, t) : ButtonEdges{};
+    gdtrig::togStep(gdtrig::g_togTable, c.tog, c.xgate, crossXOf((double)s.xAbs, s.tpBack), crossXOf((double)c.xAbs, c.tpBack), (int)s.action, input, out, &hits, g_tapByPlayer ? &be : nullptr);
 }
 
 // --trigsupply-group in a walk (search_dp.hpp installs both when it is included; each is a no-op unless a supplied group is on): `group` tells the shadow this tick's one-state group (the call the search makes per
@@ -555,7 +569,7 @@ inline State rollout(ModelWorld& w, const State& start, long long t0,
                 if (A.fireT >= 0) continue;
                 if (xPrev < A.cx) break;   // sorted by cx
                 A.fireT = (int)(t - 1) + A.delay;
-                A.fireX = A.lockLastX = xPrev;
+                A.fireX = A.lockLastX = xPrev; A.lockTick = -1;
                 std::printf("witnessauto: uid %d x=%.0f crossed at t=%lld, effect t=%d\n", A.uid,
                             A.cx, t - 1, A.fireT);
             }
@@ -567,6 +581,7 @@ inline State rollout(ModelWorld& w, const State& start, long long t0,
                      s.lockOff + (float)(x - (double)s.xAbs), x, xPrev, dxUsed, pLo, pHi, t,
                      GroupOpts{false, false, false});
         if (g_rolloutPlaceHook) g_rolloutPlaceHook(env, (int)s.frame, (int)s.rev);
+        dynPosDump(env);
         const StepCtx K = env.ctx();
         bool dead = false;
         const int frame0 = (int)s.frame;
@@ -574,7 +589,7 @@ inline State rollout(ModelWorld& w, const State& start, long long t0,
         // The groups' on / off and the x-gate digest; --togtrace prints each change at this walk's tick t
         {
             std::vector<gdtrig::TogChange> ch;
-            togWorldStep(s, c, (int)lvl[i], g_togTrace ? &ch : nullptr);
+            togWorldStep(s, c, (int)lvl[i], (long long)t, g_togTrace ? &ch : nullptr);
             for (const gdtrig::TogChange& e : ch) {
                 if (e.gate) std::printf("togtrace: t=%lld gate uid %d fired %d\n", t, e.uid, e.fired ? 1 : 0);
                 else std::printf("togtrace: t=%lld tap uid %d group %d %s\n", t, e.uid, e.group, e.on ? "on" : "off");
@@ -659,7 +674,7 @@ inline void fireAutoTriggers(const std::vector<State>& frontier, long long t) {
         // `frontier` holds states at t-1, so the crossing is t-1 and the effect lands `delay`
         // ticks later.
         A.fireT = (int)(t - 1) + A.delay;
-        A.fireX = A.lockLastX = xl;
+        A.fireX = A.lockLastX = xl; A.lockTick = -1;
         // --autoown: the most ticks a state still behind it needs to reach it at its own speed (dynamics.hpp).
         A.fireSpreadT = 0;
         for (const State& s : frontier) {

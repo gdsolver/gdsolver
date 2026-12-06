@@ -8,6 +8,8 @@
 // of it (a split) -- and a group whose key the previous layer did not have takes the timeline its first member was stepped in (GroupIn::world: the search knows it from
 // the arena node of the state), or, where the search cannot name one (the first layer of a search), a copy of the previous group with its touch history nearest in x.
 // The key a timeline is stored under also says how many x-crossing triggers its group has crossed (GroupIn below).
+#include "dp/tickrate.hpp"
+#include "dp/guard_hit.hpp"
 #include "dp/cam_model.hpp"
 #include "dp/trigevent.hpp"
 #include "dp/trigshadow_load.hpp"
@@ -28,10 +30,13 @@
 #include <unordered_set>
 
 #include "dp/cam_y_obs.hpp"   // --camy S2.1 (CamYGroup)
+#include "dp/thread_pool.hpp"
 #include "dp/game_event.hpp"   // State::evgate's chain (feedEvents)
 #include "dp/trigevent_togstate.hpp"   // the Taps (g_togTable.taps): a press is a token of that chain
 
 namespace dp {
+
+inline const Obj* shadowObjByUid(int uid, int frame);   // shadow_step.hpp
 
 // The world a second body's pass asked (cli.hpp twoBodyFromBirth, GDSOLVER_B2CHECK=1, observation only): the group keys given to the shadow while the pass ran, one value per
 // (tick, key) summed and also mixed in order, with how many there were.
@@ -42,7 +47,8 @@ inline std::atomic<long long> g_b2WorldGroups{0};
 
 struct TrigLive {
     using Clock = std::chrono::steady_clock;
-    struct Line { std::shared_ptr<gdtrig::TrigShadow> sh; double x = 0; bool taken = false; bool shared = false; uint64_t told = 0; uint64_t evtold = 0; dp::gdcam::CamState cam; uint16_t fb[kTouchBits] = {}; };   // cam: --trigshadowopts cammodel (the camera model's state along this timeline); told: the touch bits (State::trig) whose Events this timeline has been given (--trigshadowevents)
+    struct Line { bool camTouch = false;   // --camtouchrot (GroupIn::camTouch), for the world-merge key
+ std::shared_ptr<gdtrig::TrigShadow> sh; double x = 0; bool taken = false; bool shared = false; uint64_t told = 0; uint64_t evtold = 0; dp::gdcam::CamState cam; uint16_t fb[kTouchBits] = {}; std::shared_ptr<gdtrig::TrigShadow> orig; };   // orig: --worldmergecheck only, the timeline this line would hold if nothing had been shared with it   // cam: --trigshadowopts cammodel (the camera model's state along this timeline); told: the touch bits (State::trig) whose Events this timeline has been given (--trigshadowevents)
     bool on = false;
     // --trigshadowevents (default off, observation only; docs/ notes/p4_touch_event_wiring_design_1105_gd04.md): a timeline is told the touch calls of its group. A call is a bit set in the group's latch (State::trig, the
     // group key holds it) and not in the parent timeline's `told`; its Event is {kEvTouch, step = fireB[bit] + evShift, uid of the box} (trigevent_touch.hpp touchEventsFromLatch). The base shadow is loaded with
@@ -54,7 +60,8 @@ struct TrigLive {
     int evShift = 0;   // the step a call is filed under in the REPLAY of a parentless timeline, relative to the model's K.t of the call (fireB): 0 = the step fireB itself (trigshadow.hpp setTouchEvents: the game's tick + 1)
     bool built = false;
     std::vector<int> boxUid;   // bit b -> the touch trigger's uid (g_touch), built at the first group
-    long long evGiven = 0, evReplays = 0, evReplaySteps = 0, evNoTrack = 0, evOwedFresh = 0;
+    std::atomic<long long> evGiven{0};
+    long long evReplays = 0, evReplaySteps = 0, evNoTrack = 0, evOwedFresh = 0;
     double evReplayMs = 0;
     std::string dir, ext;
     std::string optList;   // --trigshadowopts (ensure())
@@ -75,7 +82,11 @@ struct TrigLive {
         // per call: a --replay walk sets singlePath (one group a tick on one path), and nothing cleared it, so every search after the first replay of the process ran with it: its second group of a layer then
         // "took the parent over twice", the supply was switched off for good (supplyGroups.clear()) and the shadow ran as an observer only. A search call starts with the supply it was built with.
         singlePath = false; layerMoved = false;
-        replayMemo = ReplayMemo{};   // (the replay kept for this call's later parentless timelines: another call has another x track and anchor)
+        // (the replay kept for this call's later parentless timelines: another call has another x track and anchor; --replaykeep: the searches of one ladder run the same inputs. The flags of this call are
+        // not parsed yet here, so the memo's own serial says whether the call that kept it asked for it.)
+        if (!(replayMemo.ladder != 0 && replayMemo.ladder == dp::g_ladderSerial)) replayMemo = ReplayMemo{};
+        replayMemo.search = 0;
+        camTouchDone = false;   // --camtouchrot: the queue and its seed are the call's
         if (!supplySaved.empty()) { supplyGroups = supplySaved; supplySaved.clear(); }
         if (built && dataSig() != builtSig) { built = false; levelChanged = true; }   // a new level's dump: supplyOn() asks !built, so the first group() of this call comes and ensure() builds the shadow again
         // the anchor check of group() (a supplied group a touch trigger behind the anchor acts on is dropped unless the anchor's history decides it) belongs to the CALL: anchorSeen was reset only with the level and the
@@ -86,6 +97,65 @@ struct TrigLive {
     // dp runs inside the game and a session solves level after level in ONE process, with the same data directory whose files are rewritten for each level: the shadow built for the first level (objects 0 for a level
     // whose dump was not written yet) kept running for every later one. The shadow is built again when the dump files it reads are not the ones it was built from (size and last-write time).
     std::string builtSig;
+    // --tslgroupsig: called by cliMainOnce once the call's flags are parsed AND its moving-geometry timeline is read (groupLayersFor). load() runs while the arguments are
+    // still being parsed, before that timeline: a generation or a flag it read then is the previous call's, so a check there matched a stale shadow (the signature of the
+    // call that built it) or failed by the accident of where in argv a flag stood. The shadow is built again for every call that reaches here: a call that reuses the one a
+    // previous call used ran from that call's leftovers even with the same recording (Grief t=16531: B 16547 against 16532 in a fresh process; a rebuild gives 16532 with the
+    // trace byte-identical to the fresh process's). Keeping the shadow and resetting the rest of the object (resetLevel() with the base kept, the supply kept or not) was tried and
+    // is not the same: with the supply kept it still gave 16547, with it emptied it matched only because the supply was off. A rebuild costs about 11 s (Grief, measured with seqcall).
+    void recheckGroups() {
+        if (!dp::g_tslGroupSig || !built) return;
+        keepLayers = dp::g_tslKeepLayers && dp::g_ladderSerial != 0 && keptSerial == dp::g_ladderSerial && keptGen == dp::g_groupLayersGen;   // --tslkeeplayers: the same ladder, the same timeline: the layers its last walk left are this attempt's history
+        tslRebuild = true;
+        built = false; levelChanged = true;
+    }
+    // --shadowloadcache (constants.hpp): the loader's work, kept for the next build of the process whose inputs are the same. The key is the bytes of every file loadTrigShadow reads (by path, in both directories),
+    // every field of its options, and the two globals it reads (g_collEvent, g_spawnBySource); a build whose key differs loads again. The kept shadow is a copy (the shadow shares what no step has written, CowPages /
+    // SharedConst), the result is copied, and g_areaWhy (the loader's one global write) is put back as the delta the load made on it.
+    struct ObjSz { int type; double w, h, radius; };
+    struct LoadCache {
+        std::string key; std::shared_ptr<const gdtrig::TrigShadow> S; gdtrig::TrigLoadResult R; std::map<int, std::string> areaDelta; long long hits = 0, misses = 0;
+        // what ensure() reads from objrects.txt after the load, for the same key (the bytes of that file are in it): osx0_ / osy0_ and the Tap analysis's object sizes
+        bool osxValid = false, osxHave = false, osxStart = false; std::vector<float> osx0, osy0; long long osxScaled = 0;
+        bool objValid = false, hasTeleport = false; std::unordered_map<int, ObjSz> objSize; std::vector<int> solid;
+    };
+    long long callBuilds = 0, callHits = 0; double callBuildMs = 0;   // this call's builds of the shadow, how many started from the kept load, and their seconds (cli.hpp prints them in [stages])
+    LoadCache slc;
+    static void slcMix(uint64_t& h, const void* p, size_t n) { const unsigned char* c = (const unsigned char*)p; for (size_t i = 0; i < n; ++i) { h ^= c[i]; h *= 1099511628211ULL; } }
+    static void slcStr(uint64_t& h, const std::string& s) { const uint64_t n = s.size(); slcMix(h, &n, sizeof n); slcMix(h, s.data(), s.size()); }
+    static void slcFile(uint64_t& h, const std::string& path) {
+        slcStr(h, path);
+        std::ifstream f(path, std::ios::binary);
+        if (!f) { const char z = 0; slcMix(h, &z, 1); return; }
+        const char one = 1; slcMix(h, &one, 1);
+        char buf[1 << 16]; uint64_t total = 0;
+        while (f.read(buf, sizeof buf) || f.gcount() > 0) { const size_t n = (size_t)f.gcount(); slcMix(h, buf, n); total += n; if (n < sizeof buf) break; }
+        slcMix(h, &total, sizeof total);
+    }
+    static std::string loadCacheKey(const gdtrig::TrigLoadOpts& o) {
+        // a field added to TrigLoadOpts must be added below: the size says so
+        #if defined(_MSC_VER) && defined(_M_X64)
+        static_assert(sizeof(gdtrig::TrigLoadOpts) == 304, "TrigLoadOpts changed: add the new field to TrigLive::loadCacheKey (trigshadow_live.hpp) and update this size");   // (MSVC x64 only: the layout of the strings and sets differs elsewhere)
+#endif
+        uint64_t h = 1469598103934665603ULL;
+        const bool bs[] = {o.noArea, o.noSpawn, o.doubleRotate, o.screenAreas, o.noWindow, o.noChannels, o.noItemCompare, o.noAreaEdit, o.noUncoveredAreas, o.noAngleArea, o.noRotFloat, o.noNestedRemap, o.noRemapMainObj, o.noSpawnDelayRemap, o.noBlockers,
+                           o.settingsInert, o.camLock, o.items, o.areaEditWide, o.follow, o.pickTok, o.areaXy0, o.areaAngle, o.areaRadial, o.areaScale, o.scaleTrig, o.pickup, o.remapChain, o.areaEOut, o.random, o.randomPin, o.collision,
+                           gdtrig::g_collEvent, dp::g_spawnBySource == 1, gdev::g_evCanonCheck};   // (g_evCanonCheck: ensure() keeps the solid uids only under it, so a load made without it must not serve a call that has it)
+        for (bool b : bs) { const char c = b ? 1 : 0; slcMix(h, &c, 1); }
+        slcMix(h, &o.areaPhase, sizeof(int)); slcMix(h, &o.spawnPhase, sizeof(int)); slcMix(h, &o.attemptNo, sizeof(int));
+        { std::vector<int> fu(o.firedUids.begin(), o.firedUids.end()); std::sort(fu.begin(), fu.end()); for (int u : fu) slcMix(h, &u, sizeof u); }
+        for (const std::string& d : {o.ref, o.extDir}) {
+            slcStr(h, d);
+            if (d.empty()) continue;
+            for (const char* n : {"objrects", "objgroups", "levelsettings", "areavar", "areas", "trigext", "areaeffect", "collblocks", "areaedit", "areafx", "triggers", "items", "rotgameplay"}) slcFile(h, d + "/" + n + ".txt");
+        }
+        for (const std::string* p : {&o.bitsFile, &o.areaTargetsFile, &o.stopDumpFile, &o.levelString}) { slcStr(h, *p); if (!p->empty()) slcFile(h, *p); }
+        char out[24]; std::snprintf(out, sizeof out, "%016llx", (unsigned long long)h);
+        return out;
+    }
+    bool tslRebuild = false, keepLayers = false;   // --tslkeeplayers: this rebuild is recheckGroups' (not a new level); the layers of the ladder's last walk are kept
+    long long keptSerial = 0; unsigned long long keptGen = 0;   // the ladder and the timeline generation group() last ran under
+    long long keptLayerRebuilds = 0;
     bool levelChanged = false;   // load() saw other dump files than the shadow was built from (ensure() starts from nothing)
     std::set<int> supplySaved;   // the supplied groups of a call whose supply was switched off (singlePath violation): the next call has them again
     std::set<int> namedGroups;   // --trigsupply-group G of this process (the groups the supply-all and the load tests add and drop are not)
@@ -93,7 +163,7 @@ struct TrigLive {
         std::string s;
         for (const std::string& d : {dir, ext}) {
             if (d.empty()) continue;
-            for (const char* f : {"objrects.txt", "objgroups.txt", "triggers.txt", "trigext.txt", "areas.txt", "rotgameplay.txt", "areaeffect.txt", "areaedit.txt", "areatargets.txt", "multi.txt", "stopdump.txt"}) {
+            for (const char* f : {"objrects.txt", "objgroups.txt", "triggers.txt", "trigext.txt", "areas.txt", "rotgameplay.txt", "areaeffect.txt", "areaedit.txt", "areatargets.txt", "multi.txt", "stopdump.txt", "collblocks.txt"}) {
                 const std::string p = d + "/" + f;
 #ifdef _WIN32
                 struct _stat64 st;
@@ -105,13 +175,18 @@ struct TrigLive {
                 s += std::to_string((long long)st.st_size) + ":" + std::to_string((long long)st.st_mtime) + ";";
             }
         }
+        if (dp::g_tapNarrowGate) s += "narrowgate;";
+        if (dp::g_shadowRandom) s += "random;";   // (a loader option that is a flag: a call with it does not keep a shadow built without it)
+        s += "sbs" + std::to_string(dp::g_spawnBySource) + ";";   // (the call's --levelflags, the same)
         return s;
     }
     // everything the previous level left in the object (the flags and the named groups stay)
+    std::unordered_set<int> narrowGate;   // --tapnarrowgate: the uids whose on / off the model's gates keep (built with the shadow; empty without the flag)
     void resetLevel() {
+        narrowGate.clear();
         base.reset(); init.clear(); boxUid.clear(); camTrace.clear();
-        stepMemo.clear(); shareSteps = false; replayMemo = ReplayMemo{}; osx0Have_ = false;
-        prev.clear(); cur.clear(); pend.clear(); supCur.reset(); supPre.clear(); supObj.clear(); supSlot.clear(); supFlat.clear(); supAny = false;
+        evTicks.clear(); evOrdMemo.clear(); evOwnPrev.clear(); evOwnCur.clear(); evcCarried = evcCarriedDiff = 0; evcFormLines = evcFormPlaces = evcFormNoTruth = 0; evcFormWorst = 0; evcFormUid.clear(); wmLayer.clear(); wmMerged = wmChecked = wmViolations = wmCollisions = 0; stepMemo.clear(); shareSteps = false; replayMemo = ReplayMemo{}; osx0Have_ = false;
+        prev.clear(); cur.clear(); pend.clear(); supCur.reset(); supPre.clear(); supPreP.reset(); supObj.clear(); supSlot.clear(); supFlat.clear(); supAny = false;
         supplyGroups = namedGroups; supplySaved.clear(); supplyUids.clear(); supplyGroups0.clear(); partialGroups.clear();
         anchorSeen = false; lastT = -1; layerJumps = 0; layerMoved = false; layerTake = false; anchorRngReported = false;
         objCount = covered = trigCount = trigRun = 0;
@@ -135,38 +210,120 @@ struct TrigLive {
     // flags and cli.hpp builds g_togTable again at the start of every call, while the shadow is built once and kept for the calls after it (ensure() returns at `built`). A second attempt of a ladder, or a later call of the same
     // process, therefore ran with the Tap chains off. The build's verdict is kept here, by Tap uid, and put back after the table is built again (restoreTapFlags, cli.hpp).
     bool tapFedKeep = false; int tapWinTicksKeep = 0; uint32_t tapWinMaskKeep = 0;
-    struct TapKeep { int uid; bool chain, perPress; int slot, cap, sat; bool narrow; };
+    std::vector<int> orbTokKeep;   // gdev::g_orbTokUids of the level (restoreTapFlags)
+    std::atomic<long long> orbTokFed{0};   // the orb tokens handed to a timeline (a report)
+    std::vector<int> pickTokKeep;   // gdev::g_pickTokUids of the level
+    std::atomic<long long> pickTokFed{0};
+    struct TapKeep { int uid; bool chain, perPress; int slot, cap, sat; bool narrow, countForm; };
     std::vector<TapKeep> tapKeep;
     std::vector<gdev::TapNearBox> tapNearKeep;
     double tapNearPxKeep = 0, tapNearPyKeep = 0;
     bool levelMayGoBackKeep = true;   // gdev::g_levelMayGoBack as the build decided it (evChainReset sets it back to true every call)
     std::vector<gdtrig::TapMove> tapMovesKeep;
+    std::vector<gdtrig::CountForm> countFormsKeep;   // --tapcountform
     double tapPastKeep[8] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
     // Only the NARROW Taps (a plain Move spawned at every press: tp.narrow) are put back for the calls after the build: their presses are counted by the state and the Move is applied to the movers in the pass, with no chain in the
     // timelines. The Taps whose chain the timeline runs (State::evgate) keep the behaviour they had: on in the build's own call, off in the calls after it.
+    std::vector<int> collIdsKeep;                 // --collevent: gdev::g_collIds / g_collRects as the build made them
+    std::vector<gdev::CollRect> collRectsKeep;
+    std::atomic<long long> collFedTokens{0};
+    static uint8_t collLook(double x, double y, double half, uint8_t prev);   // (defined after g_trigLive)
+    static uint8_t collBitsIn(const gdtrig::TrigShadow& Z, double x, double y, double half, uint8_t prev) {
+        uint8_t on = 0, unknown = 0;
+        for (const gdev::CollRect& r : gdev::g_collRects) {
+            const auto bi = Z.byUid.find(r.uid);
+            if (bi == Z.byUid.end()) continue;
+            const gdtrig::ObjState& o = Z.objs[(size_t)bi->second];
+            if (o.blind) { unknown |= (uint8_t)(1u << r.slot); continue; }
+            if (!o.on()) continue;
+            const float x0 = (float)o.x - (float)r.w * 0.5f, x1 = x0 + (float)r.w, y0 = (float)o.y - (float)r.h * 0.5f, y1 = y0 + (float)r.h;
+            const float px0 = (float)(x - half), px1 = (float)(x + half), py0 = (float)(y - half), py1 = (float)(y + half);
+            if (px0 <= x1 && x0 <= px1 && py0 <= y1 && y0 <= py1) on |= (uint8_t)(1u << r.slot);
+        }
+        return (uint8_t)(on | (prev & unknown));
+    }
     void restoreTapFlags() {
+        if (built) gdev::g_orbTokUids = orbTokKeep;   // (every call: evChainReset empties it)
+        if (built && dp::g_pickupTok) gdev::g_pickTokUids = pickTokKeep;
+        gdev::rootTokMerge();   // --touchroottok: the call's touch roots ride the same tokens
+        if (built && !collIdsKeep.empty()) { gdev::g_collFed = true; gdev::g_collIds = collIdsKeep; gdev::g_collRects = collRectsKeep; gdev::g_collLook = &TrigLive::collLook; }   // --collevent
         if (built) gdev::g_levelMayGoBack = levelMayGoBackKeep;   // (every call: evChainReset sets it back to true; also on a level with no Tap)
         if (!built || !tapFedKeep) return;
         bool any = false;
         for (gdtrig::TogTap& tp : gdtrig::g_togTable.taps)
-            for (const TapKeep& k : tapKeep) if (k.uid == tp.uid && k.narrow) { tp.chain = k.chain; tp.perPress = k.perPress; tp.slot = k.slot; tp.cap = k.cap; tp.sat = k.sat; tp.narrow = true; any = true; break; }
+            for (const TapKeep& k : tapKeep) if (k.uid == tp.uid && (k.narrow || k.countForm)) { tp.chain = k.chain; tp.perPress = k.perPress; tp.slot = k.slot; tp.cap = k.cap; tp.sat = k.sat; tp.narrow = k.narrow; tp.countForm = k.countForm; any = true; break; }
         if (!any) return;
         gdev::g_tapNear = tapNearKeep; gdev::g_tapNearPx = tapNearPxKeep; gdev::g_tapNearPy = tapNearPyKeep;
         gdev::g_tapFed = true; gdev::g_tapWinTicks = tapWinTicksKeep; gdev::g_tapWinMask = tapWinMaskKeep;
         gdtrig::g_tapMoves = tapMovesKeep;
+        gdtrig::g_countForms = countFormsKeep;
         for (int i = 0; i < 8; ++i) gdev::g_tapPastX[i] = tapPastKeep[i];
+    }
+    // --tapcountform: is this counts-only Tap's world what CountForm can put on a state? Its group (no Spawn) holds only Pickups and screen / colour triggers; the items they feed are fed by them alone and read by
+    // one Count at the cap, itself crossed (not spawned or touched); the Count's group holds only plain Spawn Moves and Spawn Toggles with no delay; every other Toggle on a toggled object is a crossing one
+    // before the Tap. Reads the level's triggers only.
+    void countFormTry(gdtrig::TogTap& tp, const gdtrig::TrigShadow& S, const std::map<int, const gdtrig::TrigDef*>& tdOf, int capCount) {
+        const auto trigsIn = [&](int g) { std::vector<const gdtrig::TrigDef*> r; const auto m = S.members.find(g); if (m != S.members.end()) for (size_t i : m->second) { const auto it = tdOf.find(S.objs[i].uid); if (it != tdOf.end()) r.push_back(it->second); } return r; };
+        const auto no = [&](const std::string& why) { std::printf("trigshadowlive:   Tap %d: not a Count form (%s)\n", tp.uid, why.c_str()); };
+        std::set<int> items, own;
+        for (const gdtrig::TrigDef* d : trigsIn(tp.target)) { own.insert(d->uid); if (d->id == 1817) items.insert(d->pkItem); else if (d->id != 899 && d->id != 1006 && d->id != 1007) return no("its group holds trigger " + std::to_string(d->uid) + " (id " + std::to_string(d->id) + ")"); }
+        const gdtrig::TrigDef* count = nullptr;
+        for (const auto& kv : tdOf) { const gdtrig::TrigDef& c = *kv.second;
+            if (c.id == 3619 || c.id == 3641) return no("the level has an item trigger the form does not follow (" + std::to_string(c.id) + ")");
+            if (c.id == 1817 && items.count(c.pkItem) && !own.count(c.uid)) return no("another Pickup feeds the item");
+            if ((c.id == 1611 || c.id == 1811) && items.count(c.cntItem)) { if (count || c.id != 1611) return no("more than one Count, or an Instant Count"); count = &c; } }
+        if (!count || count->cntCount != capCount || capCount < 1 || count->spawn || count->touch) return no("no crossed Count at the cap");
+        gdtrig::CountForm f; f.tapUid = tp.uid; f.slot = tp.slot; f.thresh = capCount;
+        std::set<int> toggles;
+        // the Count switches its target group itself (on or off as it fires): the form does that for no object, so a group holding anything but triggers refuses it (a custom level: a Count on three saws)
+        { const auto cm = S.members.find(count->target); if (cm != S.members.end()) for (size_t i : cm->second) if (!tdOf.count(S.objs[i].uid)) return no("the Count's group holds object " + std::to_string(S.objs[i].uid) + ", which the Count switches"); }
+        for (const gdtrig::TrigDef* d : trigsIn(count->target)) {
+            const auto m = S.members.find(d->target);
+            if (d->id == 901 && d->spawn && !d->touch && !d->lockPlayer && !d->lockCam && d->center == 0 && d->chan == 0 && !d->mvtgt && !d->dynmode && !d->lockrot && d->sdelay == 0) {
+                gdtrig::TapMove mv; mv.tapUid = tp.uid; mv.dx = d->ox; mv.dy = d->oy; mv.dur = d->dur; mv.kind = d->ease; mv.rate = d->erate;
+                if (m != S.members.end()) for (size_t j : m->second) mv.uids.push_back(S.objs[j].uid);
+                f.moves.push_back(std::move(mv));
+            } else if (d->id == 1049 && d->spawn && !d->touch && d->sdelay == 0) {
+                toggles.insert(d->uid);
+                if (m != S.members.end()) for (size_t j : m->second) (d->togon == 1 ? f.onUids : f.offUids).push_back(S.objs[j].uid);
+            } else return no("the Count's group holds trigger " + std::to_string(d->uid) + " (id " + std::to_string(d->id) + ")");
+        }
+        std::unordered_set<int> switched(f.onUids.begin(), f.onUids.end()); switched.insert(f.offUids.begin(), f.offUids.end());
+        for (const auto& kv : S.members) { bool holds = false; for (size_t j : kv.second) if (switched.count(S.objs[j].uid)) { holds = true; break; }
+            if (!holds) continue;
+            // Every other trigger on such a group must be one that never switches objects on or off (a Toggle Block 1594, a Count / Instant Count / Pickup with a group switch, a Tap ... would be
+            // overwritten by the state's form), or a Toggle crossed before the Tap.
+            static const std::set<int> keeps = {901, 1346, 1347, 2067, 1814, 1935, 899, 1006, 1007, 915, 1520, 1612, 1613, 1268};
+            for (const auto& td : tdOf) { const gdtrig::TrigDef& o = *td.second; if (o.target == kv.first && !toggles.count(o.uid) && !keeps.count(o.id) && !(o.id == 1049 && !o.spawn && !o.touch && o.cx < tp.cx)) return no("trigger " + std::to_string(o.uid) + " (id " + std::to_string(o.id) + ") may also switch a toggled object"); } }
+        tp.countForm = true;
+        std::printf("trigshadowlive:   Tap %d: Count form -- Count %d (item count %d): %zu Move(s), %zu object(s) switched on, %zu off, put on each state from its own count and age\n", tp.uid, count->uid, capCount, f.moves.size(), f.onUids.size(), f.offUids.size());
+        gdtrig::g_countForms.push_back(std::move(f));
     }
     void ensure() {
         if (built) return;
+        struct BuildTimer { TrigLive* s; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(); ~BuildTimer() { s->callBuildMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); ++s->callBuilds; } } buildTimer{this};
         tapFedKeep = false;
-        if (levelChanged) { std::printf("trigshadowlive: the level data changed (%s): the shadow is built again\n", dir.c_str()); resetLevel(); levelChanged = false; }
+        if (levelChanged) {
+            std::printf("trigshadowlive: the level data changed (%s): the shadow is built again\n", dir.c_str());
+            const bool keepAnn = dp::g_tslKeepLayers && tslRebuild;   // the announce the call made before this first group is the call's own, not a leftover
+            const GroupIn sgin = gin; const auto sann = annIn;
+            const bool kl = keepAnn && keepLayers;
+            const auto sprev = prev; const auto scur = cur; const auto sOwnPrev = evOwnPrev; const auto sOwnCur = evOwnCur; const long long sLastT = lastT, sJumps = layerJumps;
+            resetLevel();
+            if (keepAnn) { gin = sgin; annIn = sann; }
+            if (kl) { prev = sprev; cur = scur; evOwnPrev = sOwnPrev; evOwnCur = sOwnCur; lastT = sLastT; layerJumps = sJumps; ++keptLayerRebuilds; }
+            levelChanged = false; tslRebuild = false;
+        }
         built = true;
         builtSig = dataSig();
         gdtrig::TrigLoadOpts lo;
         lo.ref = dir;
         lo.extDir = ext;
-        lo.collision = true;   // (observation only: the shadow runs everything it can -- a collblocks.txt in the directory, the Areas with a separate ease-out)
-        lo.areaEOut = true;
+        lo.collision = gdtrig::g_collEvent;   // only under --collevent: the mod writes collblocks.txt only then, and one left in the data dir by such a run must not switch the block model on in a run without it
+        lo.areaEOut = true;   // (observation only: the shadow runs everything it can -- the Areas with a separate ease-out)
+        lo.areaXy0 = dp::g_shadowAreaXy0;   // constants.hpp --shadowareaxy0
+        lo.follow = dp::g_shadowFollowTrig;   // constants.hpp --shadowfollowtrig
+        lo.pickTok = dp::g_pickupTok && events;   // triggers.hpp --pickuptok
         { std::ifstream f(dir + "/areatargets.txt"); if (f) lo.areaTargetsFile = dir + "/areatargets.txt"; else if (!ext.empty()) { std::ifstream g(ext + "/areatargets.txt"); if (g) lo.areaTargetsFile = ext + "/areatargets.txt"; } }   // (the flight's own directory when the reference's has none)
         { const std::string sd = (ext.empty() ? dir : ext) + "/stopdump.txt"; std::ifstream f(sd); if (f) lo.stopDumpFile = sd; }
         // --trigshadowopts: the loader's options of tools/trig_replay.cpp that the layer B check has not had (observation only; coverage measured on a custom level with trig_replay --coveronly, the options one by one on a base
@@ -195,13 +352,39 @@ struct TrigLive {
                 else if (o == "all") { lo.remapChain = lo.areaEditWide = lo.areaAngle = lo.areaRadial = lo.areaScale = lo.items = true; multiOpt = true; }
             }
         }
+        if (dp::g_shadowRandom) lo.random = lo.randomPin = true;   // constants.hpp --shadowrandom
         auto S = std::make_shared<gdtrig::TrigShadow>();
         const std::vector<gdtrig::TrigTracked> none;
-        gdtrig::loadTrigShadow(*S, lo, none);
+        gdtrig::TrigLoadResult lr;
+        bool slcHit = false, slcOn = false;
+        {
+            const std::string slcKey = dp::g_shadowLoadCache ? loadCacheKey(lo) : std::string();
+            slcOn = !slcKey.empty();
+            if (!slcKey.empty() && slc.S && slc.key == slcKey) {
+                S = std::make_shared<gdtrig::TrigShadow>(*slc.S);
+                lr = slc.R;
+                for (const auto& kv : slc.areaDelta) gdtrig::g_areaWhy[kv.first] = kv.second;
+                ++slc.hits; ++callHits; slcHit = true;
+                std::printf("trigshadowlive: shadowloadcache: the loader's result is reused (key %s, %lld hit(s), %lld load(s))\n", slcKey.c_str(), slc.hits, slc.misses);
+            } else {
+                const std::map<int, std::string> whyBefore = gdtrig::g_areaWhy;
+                lr = gdtrig::loadTrigShadow(*S, lo, none);
+                if (!slcKey.empty()) {
+                    slc.key = slcKey; slc.S = std::make_shared<const gdtrig::TrigShadow>(*S); slc.R = lr; slc.areaDelta.clear(); ++slc.misses; slc.osxValid = slc.objValid = false;
+                    for (const auto& kv : gdtrig::g_areaWhy) { const auto b = whyBefore.find(kv.first); if (b == whyBefore.end() || b->second != kv.second) slc.areaDelta[kv.first] = kv.second; }
+                } else { slc.S.reset(); slc.key.clear(); }
+            }
+        }
         {   // osx0 / osy0: the scale each object's row in this call's objrects holds, over the level string's (scx / sscx), by the shadow's object index (see osx0_)
             osx0Have_ = false; osx0_.clear(); osy0_.clear(); osx0Scaled_ = 0; gdev::g_objrectsStartScale = false;
-            std::ifstream of(dir + "/objrects.txt"); std::string ol;
-            if (of && std::getline(of, ol)) {
+            const bool osxReuse = slcHit && slc.osxValid;   // --shadowloadcache: the same key means the same objrects.txt bytes and the same shadow, so the same table
+            if (osxReuse) {
+                osx0Have_ = slc.osxHave; osx0_ = slc.osx0; osy0_ = slc.osy0; osx0Scaled_ = slc.osxScaled; gdev::g_objrectsStartScale = slc.osxStart;
+                if (osx0Scaled_) std::printf("osx0: the call's objrects holds %lld of %zu objects at a scale other than the level string's\n", osx0Scaled_, osx0_.size());
+            }
+            std::ifstream of; std::string ol;
+            if (!osxReuse) of.open(dir + "/objrects.txt");
+            if (!osxReuse && of && std::getline(of, ol)) {
                 std::vector<std::string> hd; { size_t p = 0; while (p <= ol.size()) { size_t q = ol.find(',', p); if (q == std::string::npos) q = ol.size(); hd.push_back(ol.substr(p, q - p)); p = q + 1; } }
                 auto col = [&](const char* n) { for (size_t i = 0; i < hd.size(); ++i) if (hd[i] == n) return (int)i; return -1; };
                 const int cU = col("uid"), cSx = col("scx"), cSy = col("scy"), cS0x = col("sscx"), cS0y = col("sscy");
@@ -225,6 +408,7 @@ struct TrigLive {
                     if (osx0Scaled_) std::printf("osx0: the call's objrects holds %lld of %zu objects at a scale other than the level string's\n", osx0Scaled_, n);
                 }
             }
+            if (slcOn && !osxReuse) { slc.osxValid = true; slc.osxHave = osx0Have_; slc.osx0 = osx0_; slc.osy0 = osy0_; slc.osxScaled = osx0Scaled_; slc.osxStart = gdev::g_objrectsStartScale; }
         }
         if (multiOpt) {   // multi.txt (cfg stopdump=1): every trigger object's m_isMultiTriggered
             std::ifstream mf((ext.empty() ? dir : ext) + "/multi.txt");
@@ -243,22 +427,27 @@ struct TrigLive {
             std::vector<gdtrig::TapMove> narrowMoves;
             std::vector<gdev::TapNearBox> nearIv;
             double pastBase[8]; for (double& p : pastBase) p = std::numeric_limits<double>::infinity();
-            struct ObjSz { int type; double w, h, radius; };
             std::unordered_map<int, ObjSz> objSize;   // objrects.txt by uid: how big a member is, and whether it can be touched at all
             bool hasTeleport = false;   // a teleport portal whose exit lies behind it (exit x < the portal's x): the player's x can go back, so "past x" is not an x the player stays beyond (an id-747 portal keeps x; an exit ahead only skips forward)
-            {
+            const bool objReuse = slcHit && slc.objValid;   // --shadowloadcache: the same objrects.txt bytes: what this pass read from it the last time
+            std::vector<int> solidNew;
+            if (objReuse) { objSize = slc.objSize; hasTeleport = slc.hasTeleport; for (int su : slc.solid) evcSolid.insert(su); }
+            if (!objReuse) {
                 std::ifstream of(dir + "/objrects.txt"); std::string ol;
                 if (of && std::getline(of, ol)) {
                     std::vector<std::string> hd; { size_t p = 0; while (p <= ol.size()) { size_t q = ol.find(',', p); if (q == std::string::npos) q = ol.size(); hd.push_back(ol.substr(p, q - p)); p = q + 1; } }
                     auto col = [&](const char* n) { for (size_t i = 0; i < hd.size(); ++i) if (hd[i] == n) return (int)i; return -1; };
                     const int cT = col("type"), cW = col("w"), cH = col("h"), cU = col("uid"), cR = col("radius"), cX = col("cx"), cTx = col("tpex"), cI = col("id");
+                    const int cN = col("notouch");   // --evcanoncheck: the objects a body can meet
                     if (cT >= 0 && cW >= 0 && cH >= 0 && cU >= 0) while (std::getline(of, ol)) {
                         std::vector<std::string> f; size_t p = 0; while (p <= ol.size()) { size_t q = ol.find(',', p); if (q == std::string::npos) q = ol.size(); f.push_back(ol.substr(p, q - p)); p = q + 1; }
                         if ((int)f.size() <= std::max({cT, cW, cH, cU})) continue;
                         if (cX >= 0 && cTx >= 0 && cI >= 0 && (int)f.size() > std::max({cX, cTx, cI}) && std::atoi(f[cI].c_str()) != 747 && std::atof(f[cTx].c_str()) != 0.0 && std::atof(f[cTx].c_str()) < std::atof(f[cX].c_str()) - std::atof(f[cW].c_str())) hasTeleport = true;   // (the exit lies behind the portal's own box; an id-747 portal puts the body at its own x, collide.hpp teleportPlayer, and its tpex is only a nominal exit beside it)
                         objSize[std::atoi(f[cU].c_str())] = {std::atoi(f[cT].c_str()), std::atof(f[cW].c_str()), std::atof(f[cH].c_str()), cR >= 0 && (int)f.size() > cR ? std::atof(f[cR].c_str()) : 0.0};
+                        if (gdev::g_evCanonCheck) { const int ty = std::atoi(f[cT].c_str()); if (ty != 7 && ty != 20 && !(cN >= 0 && (int)f.size() > cN && std::atoi(f[cN].c_str()) != 0)) { const int su = std::atoi(f[cU].c_str()); evcSolid.insert(su); solidNew.push_back(su); } }   // (not a decoration (7), not a modifier (20), not NoTouch)
                     }
                 }
+                if (slcOn) { slc.objValid = true; slc.objSize = objSize; slc.hasTeleport = hasTeleport; slc.solid = solidNew; }
             }
             gdev::g_levelMayGoBack = hasTeleport || objSize.empty();   // (objrects.txt unread: not known; plus the triggers below: Reverse / Rotate Gameplay)
             for (const gdtrig::TrigDef& t : S->triggers()) if (t.id == 1917 || t.id == 2900) { gdev::g_levelMayGoBack = true; break; }
@@ -268,7 +457,7 @@ struct TrigLive {
             bool tooLong = false;
             int slots = 0;
             for (gdtrig::TogTap& tp : gdtrig::g_togTable.taps) {
-                tp.chain = false; tp.slot = -1; tp.cap = 255;
+                tp.chain = false; tp.slot = -1; tp.cap = 255; tp.countForm = false;
                 const auto m = S->members.find(tp.target);
                 if (m == S->members.end()) continue;
                 for (size_t i : m->second) if (tdOf.count(S->objs[i].uid)) { tp.chain = true; break; }
@@ -305,7 +494,8 @@ struct TrigLive {
                                     mvs.push_back(std::move(m));
                                 } else narrowBad = true;
                             } else if (d.id != 1006 && d.id != 1007 && d.id != 899 && d.id != 1817 && d.id != 1611 && d.id != 1811 && !(counts && d.id == 1049)) narrowBad = true;
-                            { long long& sp = counts ? spanB : spanA; sp = std::max(sp, acc + (long long)std::ceil((d.dur + d.sdelay) * 240.0)); }
+                            const double delayMax = d.srange != 0.f ? std::max(0.0, d.sdelay + std::fabs(d.srange)) : d.sdelay;
+                            { long long& sp = counts ? spanB : spanA; sp = std::max(sp, acc + (long long)std::ceil((d.dur + delayMax) * kTicksPerSecond)); }
                             if (d.id != 1268 && d.id != 1817 && d.id != 1611 && d.id != 1811 && d.id != 1616 && d.id != 899 && d.id != 1006 && d.id != 1007) {   // what the chain can change about the world the player meets: a trigger that moves, toggles or transforms its target group's members (Color / Pulse / Alpha, the Spawn / Stop / Pickup / Count triggers do not)
                                 const auto tm = S->members.find(d.target);
                                 if (tm != S->members.end()) for (size_t j : tm->second) {
@@ -318,7 +508,7 @@ struct TrigLive {
                                     reachJ.emplace_back(j, reach);
                                 }
                             }
-                            if (d.id == 1268) work.push_back({d.target, acc + (long long)std::ceil(d.sdelay * 240.0)});
+                            if (d.id == 1268) work.push_back({d.target, acc + (long long)std::ceil(delayMax * kTicksPerSecond)});
                             else if (d.id == 1817) items.insert(d.pkItem);
                             else if (d.id == 1611 || d.id == 1811 || d.id == 1049 || d.id == 1616) {}
                             else if (!counts) perPress = true;
@@ -377,6 +567,25 @@ struct TrigLive {
                     }
                 }
                 else chainTaps.insert(tp.uid);
+                if (dp::g_tapNarrowGate && tp.narrow) {   // what the Counts reading this Tap's items switch: the Count's target, and what a Toggle behind it (through Spawns) switches
+                    std::set<int> seen;
+                    std::vector<std::pair<int, bool>> todo;   // (group, its objects are switched)
+                    for (const auto& kv : tdOf) if (kv.second->id == 1611 && items.count(kv.second->cntItem)) todo.push_back({kv.second->target, true});
+                    while (!todo.empty()) {
+                        const auto [g, switched] = todo.back();
+                        todo.pop_back();
+                        if (!seen.insert(g * 2 + (switched ? 1 : 0)).second) continue;
+                        const auto mm = S->members.find(g);
+                        if (mm == S->members.end()) continue;
+                        for (size_t oi : mm->second) {
+                            const auto it = tdOf.find(S->objs[oi].uid);
+                            if (it == tdOf.end()) { if (switched) narrowGate.insert(S->objs[oi].uid); }
+                            else if (it->second->id == 1049) todo.push_back({it->second->target, true});
+                            else if (it->second->id == 1268) todo.push_back({it->second->target, false});
+                        }
+                    }
+                }
+                if (dp::gdev::g_tapCountForm && !perPress && tp.slot >= 0) countFormTry(tp, *S, tdOf, capCount);
             }
             const long long win = spanMax + gdev::kTapLag;
             // THE LIMITS BELOW ARE THE CAPACITY OF THE FIELDS, NOT A RULE ABOUT THE GAME: 8 chain Taps (State::tapN / tapAge are 8 bytes each), 31 steps of window per press (State::tapWin is 32 bits, one of them the edge heard now),
@@ -384,9 +593,10 @@ struct TrigLive {
             // the chains were run (the recording supplies the group, State::tog gates the plain objects). They read from the level's triggers; a wider field lifts them.
             if (!chainTaps.empty() && (slots > 8 || tooLong)) {   // more chain Taps than State::tapN holds, or an effect that runs longer than the window the key's fields hold: the chain is not run (the recording supplies it, as before)
                 std::printf("trigshadowlive: %zu Tap(s) (1595) hold a trigger in their group but the shadow does not run them: %s;%s\n", chainTaps.size(), slots > 8 ? "more than 8 chain Taps (State::tapN)" : "an effect runs longer than the key's window (31 steps per press, 255 after a count: State::tapWin / tapAge)", spanNote.c_str());
-                for (gdtrig::TogTap& tp : gdtrig::g_togTable.taps) { tp.chain = false; tp.slot = -1; tp.narrow = false; }
-                chainTaps.clear(); narrowTaps.clear(); narrowMoves.clear();
+                for (gdtrig::TogTap& tp : gdtrig::g_togTable.taps) { tp.chain = false; tp.slot = -1; tp.narrow = false; tp.countForm = false; }
+                chainTaps.clear(); narrowTaps.clear(); narrowMoves.clear(); gdtrig::g_countForms.clear(); narrowGate.clear();
             }
+            if (!narrowGate.empty()) std::printf("trigshadowlive: --tapnarrowgate: %zu object(s) a Count fed by a narrow Tap switches take no on / off from the shadow\n", narrowGate.size());
             if (!chainTaps.empty() || !narrowTaps.empty()) {
                 {   // a narrow Tap is modelled too (the groups its Move reaches are supplied by the shadow: without it they fall back to the recording), but hands over no calls: its presses are counted by the state, not run by a chain
                     std::set<int> fedTaps = chainTaps; fedTaps.insert(narrowTaps.begin(), narrowTaps.end());
@@ -396,11 +606,12 @@ struct TrigLive {
                 tapMovesKeep = narrowMoves; gdtrig::g_tapMoves = narrowMoves;
                 gdev::g_tapWinTicks = (int)win; gdev::g_tapWinMask = win >= 32 ? 0xffffffffu : ((1u << win) - 1u);
                 gdev::g_tapNear = nearIv; tapNearKeep = nearIv;
-                for (int i = 0; i < 8; ++i) { gdev::g_tapPastX[i] = pastBase[i] + (std::isinf(pastBase[i]) ? 0.0 : (double)win * gdev::kMaxStepPx); tapPastKeep[i] = gdev::g_tapPastX[i]; }
+                for (int i = 0; i < 8; ++i) { gdev::g_tapPastX[i] = pastBase[i] + (std::isinf(pastBase[i]) ? 0.0 : (double)win * gdev::kMaxStepPx()); tapPastKeep[i] = gdev::g_tapPastX[i]; }
                 for (int i = 0; i < 8; ++i) if (!std::isinf(gdev::g_tapPastX[i])) std::printf("trigshadowlive:   Tap slot %d: its count leaves the key past x %.1f (the farthest an object it moves can reach, + the player's travel in the effect window)\n", i, gdev::g_tapPastX[i]);
-                gdev::g_tapNearPx = tapNearPxKeep = (double)win * gdev::kMaxStepPx; gdev::g_tapNearPy = tapNearPyKeep = (double)win * gdev::kMaxVyStepPx;
+                gdev::g_tapNearPx = tapNearPxKeep = (double)win * gdev::kMaxStepPx(); gdev::g_tapNearPy = tapNearPyKeep = (double)win * gdev::kMaxVyStepPx;
                 tapFedKeep = true; tapWinTicksKeep = gdev::g_tapWinTicks; tapWinMaskKeep = gdev::g_tapWinMask;
-                tapKeep.clear(); for (const gdtrig::TogTap& tp : gdtrig::g_togTable.taps) tapKeep.push_back({tp.uid, tp.chain, tp.perPress, tp.slot, tp.cap, tp.sat, tp.narrow});
+                tapKeep.clear(); for (const gdtrig::TogTap& tp : gdtrig::g_togTable.taps) tapKeep.push_back({tp.uid, tp.chain, tp.perPress, tp.slot, tp.cap, tp.sat, tp.narrow, tp.countForm});
+                countFormsKeep = gdtrig::g_countForms;
                 std::printf("trigshadowlive: %zu of the level's %zu Tap(s) (1595) hold a trigger in their group: the shadow runs those chains from the presses the states raise (State::evgate); the key sees them as a count per Tap and the last %lld steps (State::tapN / tapWin)\n", chainTaps.size(), gdtrig::g_togTable.taps.size(), win);
                 for (const gdtrig::TogTap& tp : gdtrig::g_togTable.taps) if (tp.chain) std::printf("trigshadowlive:   Tap %d (cx %.0f, stop %s) group %d: slot %d, counted up to %d%s\n", tp.uid, tp.cx, tp.stopCx < 1e299 ? std::to_string((long long)tp.stopCx).c_str() : "none", tp.target, tp.slot, tp.cap, tp.narrow ? " (narrow: its plain Move is applied in the pass from the presses counted, no chain in the timeline)" : "");
             }
@@ -412,12 +623,34 @@ struct TrigLive {
             // window did not name is kept as a box too, as the loader-left-out kind (2: the shadow reads its Activate Group column): its Event comes from the latch of the call whose window holds it, as for the others.
             for (const gdtrig::TrigDef& d : S->triggers()) if (d.id == 1594 && d.touch && !tb.count(d.uid)) tb[d.uid] = 2;
             if (!tb.empty()) { S->setToggleBoxes(tb); std::printf("trigshadowlive: %zu touch Toggle Block(s) (1594) run in the shadow\n", tb.size()); }
+            orbTokKeep.clear(); for (const auto& kv : tb) orbTokKeep.push_back(kv.first);   // (a map: sorted) the orbs a fire outside the window is told for by a token (game_event.hpp kOrbTok)
+            gdev::g_orbTokUids = orbTokKeep;
         }
+        S->supplyCentre = dp::g_supplyCentre;   // constants.hpp --trigsupplycentre
+        S->timeCover = dp::g_shadowTimeCover;   // constants.hpp --shadowtimecover
         S->finish();
+        if (events) {
+            if (dp::g_pickupTok) {   // triggers.hpp --pickuptok
+                std::set<int> pk;
+                for (const gdtrig::TrigDef& d : S->triggers()) if (d.id == 1817 && d.touch && !d.spawn && lr.pickRun.count(d.uid)) pk.insert(d.uid);
+                pickTokKeep.assign(pk.begin(), pk.end());
+                gdev::g_pickTokUids = pickTokKeep;
+                std::printf("trigshadowlive: pickuptok: %zu touch Pickup(s) (1817) told to the shadow when the body meets them\n", pickTokKeep.size());
+            }
+            gdev::rootTokMerge();   // --touchroottok
+        }
+        camWatch(*S, dir);
+        if (dp::g_shadowTimeCover) { std::printf("shadowtimecover: %zu unrun trigger(s) cover their objects until they are seen to fire:", S->lateCount()); for (const gdtrig::TrigDef& t : S->triggers()) if (S->lateTrig_.count(t.uid)) std::printf(" %d:%d@%.0f%s", t.uid, t.id, t.cx, t.spawn ? "s" : ""); std::printf("\n"); }
         if (S->eventsFed()) {   // a report: the Event triggers of the level and how many the shadow runs (their groups' Toggles with them)
             size_t nEv = 0, nRun = 0;
             for (const gdtrig::TrigDef& t : S->triggers()) if (t.id == 3604) { ++nEv; if (S->modelled(t.uid)) ++nRun; }
             std::printf("trigshadowlive: %zu Event trigger(s) (3604) in the dump, %zu run (the game events are handed over: State::evgate)\n", nRun ? nEv : nEv, nRun);
+            if (dp::g_groupCensus || gdev::g_evOrderKey) {   // --evorderkey / DP_GROUPCENSUS: which events' tick still matters (trigshadow.hpp evTickTable)
+                evTicks.clear(); size_t nFix = 0;
+                std::unordered_map<int, int> objId; { std::ifstream f(dir + "/objrects.txt"); std::string line; std::getline(f, line); const auto head = gdtrig::tsSplit(gdtrig::tsTrim(line), ','); size_t ci = 0, cu = 0; for (size_t i = 0; i < head.size(); ++i) { if (head[i] == "id") ci = i; if (head[i] == "uid") cu = i; } while (std::getline(f, line)) { const auto c = gdtrig::tsSplit(gdtrig::tsTrim(line), ','); if (c.size() > std::max(ci, cu)) objId[std::atoi(c[cu].c_str())] = std::atoi(c[ci].c_str()); } }
+                for (const auto& kv : S->evTickTable(objId)) { const long long w = kv.second.fixed ? (long long)std::llround(kv.second.window * kTicksPerSecond) : -1; evTicks[kv.first] = w; nFix += kv.second.fixed; if (dp::g_groupCensus) std::printf("evtick: event %d: %s, window %.3f s%s%d (uid %d)\n", kv.first, kv.second.fixed ? "tick-free after its window" : "tick kept", kv.second.window, kv.second.fixed ? " " : " because of id ", kv.second.why, kv.second.whyUid); }
+                std::printf("evtick: %zu of %zu listened event(s) tick-free after their window\n", nFix, evTicks.size());
+            }
         }
         if (!tableFile.empty()) writeTable(*S);
         if (events) {
@@ -427,7 +660,30 @@ struct TrigLive {
         for (size_t i = 0; i < S->objs.size(); ++i) if (S->coveredObject(i)) ++covered;
         trigCount = S->triggers().size();
         for (const gdtrig::TrigDef& d : S->triggers()) if (S->modelled(d.uid)) ++trigRun;
+        collIdsKeep.clear(); collRectsKeep.clear();
+        if (gdtrig::g_collEvent) {   // --collevent: the block IDs the run P1 Collision triggers name, and their blocks (trigshadow.hpp g_collEvent)
+            size_t nT = 0;
+            for (const gdtrig::TrigDef& d : S->triggers()) {
+                if (d.id != 1815 || !d.collPlayer || !S->modelled(d.uid)) continue;
+                ++nT;
+                if (std::find(collIdsKeep.begin(), collIdsKeep.end(), d.collB) == collIdsKeep.end() && (int)collIdsKeep.size() < gdev::kCollSlots) collIdsKeep.push_back(d.collB);
+            }
+            for (size_t sl = 0; sl < collIdsKeep.size(); ++sl) for (const auto& b : S->collBlocks) if (b.blockId == collIdsKeep[sl]) collRectsKeep.push_back({(int)sl, b.uid, b.w, b.h});
+            if (!collIdsKeep.empty()) { gdev::g_collFed = true; gdev::g_collIds = collIdsKeep; gdev::g_collRects = collRectsKeep; gdev::g_collLook = &TrigLive::collLook; }
+            std::printf("trigshadowlive: --collevent: %zu P1 Collision trigger(s) run, %zu block ID(s), %zu block(s)%s\n", nT, collIdsKeep.size(), collRectsKeep.size(),
+                        supplyAll || !supplyGroups.empty() ? "" : " (no group is supplied: the states cannot look)");
+        }
         init = S->objs;
+        if (dp::g_hazRandomUnknown) {   // --hazrandomunknown: the objects a Random's Toggle off may have switched off in the game (constants.hpp)
+            dp::g_hazRandomUids.clear();
+            for (int u : S->randomOffUids()) dp::g_hazRandomUids.insert(u);
+            std::printf("hazrandomunknown: %zu object(s) in a group a Toggle off behind a Random the shadow does not run may switch off (not hit past the recording's end)\n", dp::g_hazRandomUids.size());
+        }
+        if (dp::g_tapMoverOn) {   // --tapmoveron keeps its own set (constants.hpp g_tapRandomUids): the objects a Random's Toggle off may have switched are not put back by a Tap's on
+            dp::g_tapRandomUids.clear();
+            for (int u : S->randomOffUids()) dp::g_tapRandomUids.insert(u);
+            std::printf("tapmoveron: %zu object(s) in a group a Toggle off behind a Random may switch off (left as the recording has them)\n", dp::g_tapRandomUids.size());
+        }
         base = S;
         crossBuilt = false;   // (the x-crossing split's table is this shadow's)
         on = true;
@@ -479,6 +735,7 @@ struct TrigLive {
                 gi = supplyGroups.erase(gi);
                 continue;
             }
+            if (bnd == 4 || bnd == 3) for (size_t i : mi->second) camBoundUids.insert(S->objs[i].uid);   // bnd 3: a Move locked to the player X acts on the group -- its value follows the shadow's own x curve, which stood still past the recording's end (a custom level's object, a floor 1790 px behind the game's): --noplaceformula keeps the formulas for it
             if (bnd == 4) std::printf("trigsupply: group %d is supplied although a camera X reader (a Move locked to the camera X, a screen Area Move along x) acts on its group %d (--trigsupplycam): its value follows the camera model; a timeline whose camera was uncertain keeps the model's placement\n", *gi, bVia);
             if (bnd == 1) {   // AUD-871: the camera is not an input in every tick; the owner of a group is fixed at load, so a group that reads it stays on the old path
                 std::printf("trigsupply: group %d is NOT supplied: a trigger that reads the camera (a screen Area / a camera-locked Move) acts on its group %d\n", *gi, bVia);
@@ -520,13 +777,16 @@ struct TrigLive {
     // --trigshadowcheck N (W0 of the wiring, notes/trigshadow-wiring-plan-1104.md): every Nth layer, the moving geometry the model placed for a group (its Obj, after model.prepare) is held against the
     // same group's shadow timeline -- the model's position of each mover the shadow's triggers move, against the shadow's before this layer's step (tick t-1) and after it (tick t). Observation only:
     // nothing the search reads is written. The cost of the snapshot and of the comparison is timed per compared layer.
+    struct EvAlt { uint64_t evg = 0, world = 0; bool sat = false; uint32_t edges = 0; bool keyDiff = false, heldDiff = false; uint64_t evKey = 0, pk = 0; uint8_t tn[8] = {}, ta[8] = {}; };   // --evcanoncheck: a member's own chain and the line it was stepped in
     struct SnapObj { int uid; double x, y; };
     struct Pending { uint64_t key; double x; Line* parent; float dx = 0.0f; int frame = 0; bool snap = false; std::vector<SnapObj> objs; uint64_t wk = 0, fs = 0; long long parents = 0; uint64_t parentKey = 0; bool hasParentKey = false; bool parentNamed = false;   // parentNamed: the parent is the one the group names (its look key or its world), not a guess
-                     uint64_t bits = 0; uint16_t fb[kTouchBits] = {};
+                     uint64_t bits = 0; uint32_t btn = 0; uint16_t fb[kTouchBits] = {};   // btn: the bits whose call was the button phase's (State::trigBtn)
                      uint64_t evg = 0;   // the group's State::evgate (the game events its members raised that an Event trigger listens for): the timeline is told the ones its parent was not (feedEvents)
                      bool cross = false; uint32_t cross0 = 0, cross1 = 0;   // the group's GroupIn counts (the x-crossing split), for the check after its step
                      double wy = std::nan("");   // the world y of the walk's single state (frame 0), NaN where a group has many states (the search): then a vertical channel's crossing waits
                      double wx = std::nan("");   // the world x of the walk's single state in a turned frame (1 / 3: world x = +-the lateral coordinate), NaN where a group has many states (the search): then the crossing reads 0 as before (a live group's lateral part is not known; making the search wait for it stalled lv22, T89)
+                     bool camTouch = false;   // GroupIn::camTouch
+                     std::vector<EvAlt> alts = {};   // GroupIn::alts
                      std::shared_ptr<gdtrig::TrigShadow> sh; bool stepped = false; CamYGroup camY; dp::gdcam::CamLive live; };   // camY: --camy S2.1, this group's camera timeline input at tick t (camYTickFor)   // sh / stepped: --trigsupply-group stepped this group's timeline at group() already (stepNow)   // bits / fb: the group's touch latch and the latest entry tick of each box (--trigshadowevents)
     std::vector<Pending> pend;
     // --trigshadowlive also counts the worlds of the restructure draft (notes/restructure_design_draft_1105.md section 2): per layer, the number of distinct (touch mask, fire signature, xc) -- the group key without dx / frame / rev --
@@ -537,12 +797,12 @@ struct TrigLive {
     std::map<long long, long long> worldHist;   // worlds a layer -> number of layers
     // dupbatch (search_dp.hpp): the search hands ALL the groups of a layer to group() first and keeps what each call left as the current group (view()); it then makes one of them current again
     // (activate) before it places that group's geometry. actPend names that group in `pend` for the calls that used to mean "the group just given" (-1: the last one given to group(), as before).
-    struct View { std::shared_ptr<gdtrig::TrigShadow> cur; gdtrig::CowPages<gdtrig::ObjState> pre; std::vector<int> tp, grav; long long pendIdx = -1; };
+    struct View { std::shared_ptr<gdtrig::TrigShadow> cur; gdtrig::CowPages<gdtrig::ObjState> pre; std::shared_ptr<const gdtrig::CowPages<gdtrig::ObjState>> preP; const gdtrig::CowPages<gdtrig::ObjState>& preObjs() const { return preP ? *preP : pre; } std::vector<int> tp, grav; long long pendIdx = -1; };
     long long actPend = -1;
     Pending& pendCur() { return (actPend >= 0 && (size_t)actPend < pend.size()) ? pend[(size_t)actPend] : pend.back(); }
     const Pending& pendCur() const { return (actPend >= 0 && (size_t)actPend < pend.size()) ? pend[(size_t)actPend] : pend.back(); }
-    View view() const { View v; v.cur = supCur; v.pre = supPre; v.tp = tpFires_; v.grav = gravFires_; v.pendIdx = (long long)pend.size() - 1; return v; }
-    void activate(const View& v, long long t) { supCur = v.cur; supPre = v.pre; tpFires_ = v.tp; tpFiresTick_ = t; gravFires_ = v.grav; gravFiresTick_ = t; actPend = v.pendIdx; }
+    View view() const { View v; v.cur = supCur; { const PpClock c(g_phaseProf ? &g_ppPreCopy[0] : nullptr); if (supPreP) v.preP = supPreP; else v.pre = supPre; } v.tp = tpFires_; v.grav = gravFires_; v.pendIdx = (long long)pend.size() - 1; return v; }
+    void activate(const View& v, long long t) { supCur = v.cur; { const PpClock c(g_phaseProf ? &g_ppPreCopy[1] : nullptr); supPreP = v.preP; if (!supPreP) supPre = v.pre; } tpFires_ = v.tp; tpFiresTick_ = t; gravFires_ = v.grav; gravFiresTick_ = t; actPend = v.pendIdx; }
     void parents(long long n) { if (on && !pend.empty()) pendCur().parents = n; }
     // --trigsupply-group G (P6-0 of the wiring, default off; notes/p6_supply_order_1105_gd04.md, notes/p6_prereq_valueat_dcx_argv_1105_gd03.md): the movers of group G take the SHADOW's place instead of the model's Dynamics
     // placement. The shadow of a layer's group is normally stepped in endLayer (after every group of the layer is known, so that a parent timeline is taken over by its last claimant), which is AFTER model.prepare has
@@ -552,6 +812,8 @@ struct TrigLive {
     bool xcont = false;                                          // --trigshadowxcont: a parentless timeline's replay goes on past the end of the x track, along the x of the earlier layers of this call (seenX)
     std::map<long long, std::vector<std::pair<float, double>>> seenX;   // per tick, the (dx, x) of the groups the call has had at that layer (--trigshadowxcont)
     long long xcontSteps = 0, xcontReplays = 0;
+    long long evRaisedFiled = 0;   // replayInto, --evraised: the events filed into replays
+    long long evPreGiven = 0, evPreUnknown = 0;   // replayInto, --evpre: the events filed for the firings before the anchor; firings whose uid the level does not have
     long long evEnteredGiven = 0;   // replayInto: the touch Events given for triggers the attempt had entered before the anchor and the model keeps no box for
     long long gapSteps = 0, gapReplays = 0;   // replayInto: the ticks between the end of the x track and a layer, walked in a straight line (a gap before this change was one jump)
     long long supGround = 0;     // supplied movers left on the model's placement because GD's rect of them lies wholly below y = 0 (the rect's top is then raised to 0: its centre is not the position)
@@ -575,15 +837,15 @@ struct TrigLive {
     // A group that crosses on this tick (cross0 < cross1) and a group that crossed before (cross1 on both sides) would store under one key; the search salts the first (GroupIn::salt), and the layer after
     // finds its timeline by `world`: the store key of the group that stepped the group's first member, which the search knows from the arena (search_dp.hpp WorldRange). `world` is also how any group whose
     // key the previous layer lacks finds its parent, before the guess by touch history and x below is tried.
-    struct GroupIn { bool cross = false; uint32_t cross0 = 0, cross1 = 0; bool salt = false; bool hasWorld = false; uint64_t world = 0; uint64_t evg = 0; };   // evg: the group's State::evgate (its members share it: the signature of the group's key holds it)
+    struct GroupIn { bool cross = false; uint32_t cross0 = 0, cross1 = 0; bool salt = false; bool hasWorld = false; uint64_t world = 0; uint64_t evg = 0; bool camTouch = false; std::vector<EvAlt> alts = {}; bool own = false; uint32_t btn = 0; };   // btn: State::trigBtn of the group's states (the signature of the key holds it)   // own: --lockxkey, the parent is the first member's own line (world), not the look key's   // camTouch: --camtouchrot, the group's states have touched a bound Rotate Gameplay   // evg: the group's State::evgate (its members share it: the signature of the group's key holds it)
     GroupIn gin;   // the next group()'s (group() takes it and clears it: every other caller gives none)
     static uint64_t crossMix(uint64_t k, uint64_t v) { k ^= v + 0x9e3779b97f4a7c15ULL + (k << 6) + (k >> 2); return k * 0xff51afd7ed558ccdULL; }
-    static uint64_t storeKeyOf(uint64_t k, const GroupIn& in) { if (!in.cross) return k; uint64_t s = crossMix(k, 0x78630000ULL + in.cross1); return in.salt ? crossMix(s, 0x73616c74ULL + in.cross0) : s; }
-    static uint64_t lookKeyOf(uint64_t k, const GroupIn& in) { return in.cross ? crossMix(k, 0x78630000ULL + in.cross0) : k; }
+    static uint64_t storeKeyOf(uint64_t k, const GroupIn& in) { if (in.camTouch) k = crossMix(k, 0x63746368ULL); if (!in.cross) return k; uint64_t s = crossMix(k, 0x78630000ULL + in.cross1); return in.salt ? crossMix(s, 0x73616c74ULL + in.cross0) : s; }
+    static uint64_t lookKeyOf(uint64_t k, const GroupIn& in) { if (in.camTouch) k = crossMix(k, 0x63746368ULL); return in.cross ? crossMix(k, 0x78630000ULL + in.cross0) : k; }
     std::vector<GroupIn> annIn;   // announce: each announced key's GroupIn (empty: none)
     void announce(long long t, const std::vector<uint64_t>& keys, const std::vector<GroupIn>& ins) { if (!on || !take) return; annT = t; annKeys = keys; annIn = ins; }
     long long parentByWorld = 0;   // groups whose key the previous layer lacked and whose parent is the timeline their first member was stepped in
-    long long crossSteps = 0, crossShort = 0, crossOver = 0;   // timelines stepped for a group with counts; those that had passed fewer / more running triggers than the group has crossed (stepNow)
+    std::atomic<long long> crossSteps{0}, crossShort{0}, crossOver{0};   // timelines stepped for a group with counts; those that had passed fewer / more running triggers than the group has crossed (stepNow)
     // channel 0's queue: the prefix maximum of its x, and the running triggers among its first n. Of the level the shadow is built for: this object outlives a level in the mod (one game, many levels), so
     // the table is dropped with the level (resetLevel) and wherever `base` is made -- not told by base's address, which the next level's shadow can be given again.
     std::vector<double> crossPm; std::vector<uint32_t> crossRun; bool crossBuilt = false;
@@ -618,7 +880,7 @@ struct TrigLive {
         if (!on || !S.have) return;
         endLayer();   // (what the last search or walk left pending)
         prev.clear(); cur = S.lines; lastT = S.t;
-        stepMemo.clear(); layerMoved = false; layerTake = false; actPend = -1;
+        stepMemo.clear(); wmLayer.clear(); layerMoved = false; layerTake = false; actPend = -1;
         ++restoredLayers;
     }
     size_t savedBytes(const SavedLayer& S) const {   // (every line counted whole: the pages a save shares with the live timelines or with another save are counted again, on the safe side of the cap)
@@ -729,11 +991,13 @@ struct TrigLive {
     }
     bool supplyAll = false;     // --trigsupply-all (default off): every group the shadow's Moves / Rotates / Scales target that passes the load tests is supplied, as if named with --trigsupply-group
     bool supplyCam = false;     // --trigsupplycam: a group a Move locked to the camera X acts on can be supplied (default off: it stays on the model's placement, AUD-871)
-    long long supCamBlind = 0;  // supplied group-layers left on the model's placement because the timeline's camera was not certain
+    std::atomic<long long> supCamBlind{0};  // supplied group-layers left on the model's placement because the timeline's camera was not certain
     int dbgFrame = 0, dbgRev = 0;   // the group being supplied (diagnosis print only)
     long long dbgParents = 0;
     std::set<int> partialGroups;                  // the supplied groups that are supplied for their covered members only
     std::vector<int> supplyUids;                // the uids of those groups' objects, built with the shadow
+    std::unordered_set<int> camBoundUids;       // the uids of the supplied groups a camera X reader or a Move locked to the player X acts on: a timeline can leave them blind (or still), so --noplaceformula does not count them as covered
+    bool covers(int uid) const { return hasSlot(uid) && !camBoundUids.count(uid); }
     struct SupVal { double x = 0, y = 0, px = 0, py = 0, rot = 0; bool pon = true; float sx = 1.f, sy = 1.f, psx = 1.f, psy = 1.f; };   // psx / psy: the own scale BEFORE this tick's step   // pon: the object's disable counter >= 0 BEFORE this tick's step (T29: the collision-time on/off)
     // the current group's supplied movers: place after its step (x, y) and before it (px, py). A flat table over supplyUids (slot = index in the sorted list), refilled in place for each timeline: a hash map of ~4,000
     // entries built and torn down for every group step was a heap allocation per mover.
@@ -751,6 +1015,20 @@ struct TrigLive {
     }
     std::shared_ptr<gdtrig::TrigShadow> supCur;
     gdtrig::CowPages<gdtrig::ObjState> supPre;
+    using Objs = gdtrig::CowPages<gdtrig::ObjState>;
+    std::shared_ptr<const Objs> supPreP;   // --preshare: the same, one object per step (supPre is then not written)
+    // Every READER of the current group's timeline goes through these (stage B, step 1: a group's turn on another thread). A thread's override -- the view the search installs around a group's turn
+    // (--supview, constants.hpp) -- stands in for the members above, which only the thread that steps and activates groups writes.
+    static inline thread_local const View* tlView = nullptr;
+    static inline thread_local long long tlViewTick = -1;
+    const std::shared_ptr<gdtrig::TrigShadow>& curSh() const { return tlView ? tlView->cur : supCur; }
+    const Objs& preObjs() const { if (tlView) return tlView->preObjs(); return supPreP ? *supPreP : supPre; }
+    struct ViewScope {   // installs `v` for this thread while it lives
+        const View* was; long long wasTick;
+        ViewScope(const View* v, long long t) : was(tlView), wasTick(tlViewTick) { if (v) { tlView = v; tlViewTick = t; } }
+        ~ViewScope() { tlView = was; tlViewTick = wasTick; }
+        ViewScope(const ViewScope&) = delete; ViewScope& operator=(const ViewScope&) = delete;
+    };
     bool supAny = false;
     // The objects' own scale AS THE CALL'S OBJRECTS HOLDS IT, as a ratio to the level string's (objrects scx / sscx, sscx = GameObject::m_startScaleX): ObjState::osx / osy is the ratio to the level-string
     // scale (the timeline replays every Scale from tick 0), while the model's objects -- the objrects and obb a call reads -- stand as the reset that wrote them left them, with every Scale an earlier
@@ -764,10 +1042,10 @@ struct TrigLive {
     float osy0Of(size_t ix) const { return osx0Have_ && ix < osy0_.size() && osy0_[ix] != 0.f ? osy0_[ix] : 1.f; }
     bool supVal(size_t slot, SupVal& v) const {
         const int ix = supObj[slot];
-        if (ix < 0 || !supCur) return false;
-        const gdtrig::ObjState& o = supCur->objs[(size_t)ix];
+        if (ix < 0 || !curSh()) return false;
+        const gdtrig::ObjState& o = curSh()->objs[(size_t)ix];
         if (o.blind) return false;   // a camera-locked Move stepped it with an uncertain camera (or it turned about such an object): its place is not the game's, the model's placement stays for it
-        const gdtrig::ObjState& q = supPre[(size_t)ix];
+        const gdtrig::ObjState& q = preObjs()[(size_t)ix];
         const float d0x = osx0Of((size_t)ix), d0y = osy0Of((size_t)ix);
         v.x = o.x; v.y = o.y; v.rot = o.rot; v.sx = o.osx / d0x; v.sy = o.osy / d0y; v.psx = q.osx / d0x; v.psy = q.osy / d0y; v.px = q.x; v.py = q.y; v.pon = q.on();
         return true;
@@ -775,14 +1053,14 @@ struct TrigLive {
     // the own scale since the objrects were written (osx / osx0) of ANY object of the shadow, supplied or not: a mover with a recording is in no slot (supVal), but the timeline carries every member of a
     // scaled group along. Read only; false while the objrects has no sscx column (the dump's scale is then not known).
     bool ownScaleAt(int uid, float& sx, float& sy, float& psx, float& psy) const {
-        if (!base || !supCur || !osx0Have_) return false;
+        if (!base || !curSh() || !osx0Have_) return false;
         const auto bi = base->byUid.find(uid);
         if (bi == base->byUid.end()) return false;
         const size_t ix = (size_t)bi->second;
-        if (ix >= supPre.size() || ix >= supCur->objs.size()) return false;
-        const gdtrig::ObjState& o = supCur->objs[ix];
+        if (ix >= preObjs().size() || ix >= curSh()->objs.size()) return false;
+        const gdtrig::ObjState& o = curSh()->objs[ix];
         if (o.blind) return false;
-        const gdtrig::ObjState& q = supPre[ix];
+        const gdtrig::ObjState& q = preObjs()[ix];
         const float d0x = osx0Of(ix), d0y = osy0Of(ix);
         sx = o.osx / d0x; sy = o.osy / d0y; psx = q.osx / d0x; psy = q.osy / d0y;
         return true;
@@ -815,24 +1093,74 @@ struct TrigLive {
             supFlat.assign((size_t)supplyUids.back() + 1, -1);
             for (size_t i = 0; i < supplyUids.size(); ++i) supFlat[(size_t)supplyUids[i]] = (int)i;
         }
-        supCur.reset(); supPre.clear(); supAny = false; unsupMovers_ = -1; ++supGen;
+        supCur.reset(); supPre.clear(); supPreP.reset(); supAny = false; unsupMovers_ = -1; ++supGen;
     }
-    bool supplyOn() const { return on && (!supplyGroups.empty() || (supplyAll && !built)); }   // --trigsupply-all: the groups are chosen when the shadow is built (ensure(), at the first group)
+    bool supplyOn() const { return on && (!supplyGroups.empty() || (supplyAll && !built) || (dp::g_timelineAlone && gdev::g_timelineForPlayer)); }   // (--timelinealone: a timeline that only fires at the player is stepped too)   // --trigsupply-all: the groups are chosen when the shadow is built (ensure(), at the first group)
     // The player-effect Teleports (id 3022) the current group's timeline fired in ITS step at tick t (stepNow: trigger uids in firing order, the timeline's own crossing / spawn-chain / touch decision). Filled with
     // supplyOn() (every group is stepped in group() then) right after the step, before model.prepare and the parallel step of the group's states, and read-only until the next group(): the same discipline as valueAt.
     // Nobody read TrigShadow::events before (written, never read). tpFiresAt(t) is the list for tick t of the group last stepped, empty for any other tick. The trigger's own parameters (tpx / tpy / tpg ...) are the
     // reader's own table by uid (the old model's Teleport registry), TrigShadow::Event::raw is the objrects columns as text and needs no parsing for that.
     std::vector<int> tpFires_; long long tpFiresTick_ = -1;
-    const std::vector<int>& tpFiresAt(long long t) const { static const std::vector<int> none; return t == tpFiresTick_ ? tpFires_ : none; }
+    const std::vector<int>& tpCur() const { return tlView ? tlView->tp : tpFires_; }
+    const std::vector<int>& tpFiresAt(long long t) const { static const std::vector<int> none; return t == (tlView ? tlViewTick : tpFiresTick_) ? tpCur() : none; }
     // The Gravity triggers (id 2066) the same step fired (TrigShadow::gravChanges: the timeline's Spawn chain / Event decision, not the x crossing or a touch of the model), uids in firing order. Filled and read as tpFiresAt.
     std::vector<int> gravFires_; long long gravFiresTick_ = -1;
-    const std::vector<int>& gravFiresAt(long long t) const { static const std::vector<int> none; return t == gravFiresTick_ ? gravFires_ : none; }
+    // the step's Gravity fires, newest first (the callers reverse): the entries of step `lastT`, and with --gravlate (triggers.hpp) the late ones of the step before, which were made after that step's own
+    // list was taken, as -(uid) - 1
+    template <class Sh> static void gravFiresOf(const Sh& m, long long lastT, std::vector<int>& out) {
+        for (auto gi = m.gravChanges.rbegin(); gi != m.gravChanges.rend() && (gi->step == lastT || (g_gravLate && gi->step == lastT - 1)); ++gi) {
+            if (gi->step == lastT) { if (!(g_gravLate && gi->late)) out.push_back(gi->uid); }
+            else if (gi->late) out.push_back(-gi->uid - 1);
+        }
+    }
+    // What a layer keeps of a timeline's step: the Teleport fires and the Gravity fires (gravFiresOf) of step `lastT`, in firing order. The ONE place both the step (stepTask) and its check (wmVerify) take
+    // them from, and what dptest drives: a site with its own loop is how --gravlate was left with nothing to read (the --grouppar rewrite, 2026-11-30).
+    template <class Sh> static void stepFiresOf(const Sh& m, long long lastT, std::vector<int>& tp, std::vector<int>& grav) {
+        tp.clear(); grav.clear();
+        for (auto ei = m.events.rbegin(); ei != m.events.rend() && ei->step == lastT; ++ei) tp.push_back(ei->uid);   // newest first -> reverse to the firing order
+        std::reverse(tp.begin(), tp.end());
+        gravFiresOf(m, lastT, grav);
+        std::reverse(grav.begin(), grav.end());
+    }
+    const std::vector<int>& gravCur() const { return tlView ? tlView->grav : gravFires_; }
+    const std::vector<int>& gravFiresAt(long long t) const { static const std::vector<int> none; return t == (tlView ? tlViewTick : gravFiresTick_) ? gravCur() : none; }
     bool valueAt(int uid, double& x, double& y, double& px, double& py) const {
         const int sl = slotOf(uid);
         SupVal v;
         if (sl < 0 || !supVal((size_t)sl, v)) return false;
         x = v.x; y = v.y; px = v.px; py = v.py;
         return true;
+    }
+    // --shadowareay (T219): the pieces of the supply's place of one mover for a state to put its own Area displacement on (TrigShadow::areaYSole / areaYPieces). false = not placed again: the object is blind, no
+    // Area reaches it as the only one, the Area is not the shape areaYDisp has, or no Area ran in this step.
+    // The sole Area of a mover is asked once per slot and set of slots (the Areas' targets and arrays do not change with the timeline; their values do, and areaYShapeOk is asked every time): ayBySlot_[slot] is the
+    // Area's uid, -1 none, -2 not asked yet. The answer is the same whoever asks, so a race writes the same value.
+    mutable std::unique_ptr<std::atomic<int>[]> ayBySlot_; mutable std::atomic<long long> ayGen_{-1}; mutable std::mutex ayMu_;
+    // the Area (uid) that is the mover's sole one and has the shape areaYDisp places again, -1 none (the slot's answer, not tied to a tick)
+    int areaYAreaOf(int uid) const {
+        const int sl = slotOf(uid);
+        if (sl < 0 || !curSh()) return -1;
+        const int ix = supObj[(size_t)sl];
+        if (ix < 0) return -1;
+        if (ayGen_.load() != supGen) {   // (asked from the prepare threads too: the table is made once per generation, under the lock)
+            std::lock_guard<std::mutex> lk(ayMu_);
+            if (ayGen_.load() != supGen) {
+                std::unique_ptr<std::atomic<int>[]> t(new std::atomic<int>[supObj.size()]);
+                for (size_t i = 0; i < supObj.size(); ++i) t[i].store(-2);
+                ayBySlot_ = std::move(t); ayGen_.store(supGen);
+            }
+        }
+        int au = ayBySlot_[(size_t)sl].load();
+        if (au == -2) { const gdtrig::AreaDef* d = curSh()->areaYSole((size_t)ix); au = d ? d->uid : -1; ayBySlot_[(size_t)sl].store(au); }
+        return au;
+    }
+    bool areaYAt(int uid, double& bx, double& by, double& cx, const gdtrig::AreaDef*& def) const {
+        const int au = areaYAreaOf(uid);
+        if (au < 0) return false;
+        const int ix = supObj[(size_t)slotOf(uid)];
+        if (curSh()->objs[(size_t)ix].blind) return false;
+        def = curSh()->areaDefPtr(au);
+        return def && gdtrig::TrigShadow::areaYShapeOk(*def) && curSh()->areaYPieces((size_t)ix, bx, by, cx);
     }
     // the current group's supplied movers whose place after its step is in [x0, x1] (uid, x): what Dynamics::collect adds to the group's lists when the model's own place left them out (dynamics.hpp SupHits).
     // Read-only like valueAt, by slot in ascending order.
@@ -865,15 +1193,15 @@ struct TrigLive {
     void supplyHitsScan(double x0, double x1, std::vector<std::pair<int, double>>& out) const {
         for (size_t i = 0; i < supObj.size(); ++i) {
             if (supObj[i] < 0) continue;
-            const gdtrig::ObjState& o = supCur->objs[(size_t)supObj[i]];
+            const gdtrig::ObjState& o = curSh()->objs[(size_t)supObj[i]];
             if (!o.blind && o.x >= x0 && o.x <= x1) out.emplace_back(supplyUids[i], o.x);
         }
     }
     void supplyHits(double x0, double x1, std::vector<std::pair<int, double>>& out) const {
-        if (!supCur) return;
+        if (!curSh()) return;
         static std::mutex mu;   // the arrays are the one thing this reader writes: one caller at a time
         std::lock_guard<std::mutex> lk(mu);
-        const gdtrig::CowPages<gdtrig::ObjState>& objs = supCur->objs;
+        const gdtrig::CowPages<gdtrig::ObjState>& objs = curSh()->objs;
         SupXIndex& ix = supIx_;
         if (ix.gen != supGen || ix.slots != supObj.size() || ix.pages != objs.pageCount()) {
             ix.gen = supGen; ix.slots = supObj.size(); ix.pages = objs.pageCount();
@@ -1347,16 +1675,16 @@ struct TrigLive {
         std::printf("trigsupply: parents of new keys: %lld picked among the timelines told only this group's own touches (entered at the same ticks), %lld fell back to the nearest in x (the old pick)\n", parentOwnHistory, parentFallback);
         std::printf("trigsupply: parents of new keys: %lld took the timeline their first member was stepped in (before the pick above)\n", parentByWorld);
         if (savedLayers || restoredLayers) std::printf("trigsupply: --ladderprefix: %lld layers' timelines kept by a save, %lld given back to a resumed attempt\n", savedLayers, restoredLayers);
-        std::printf("trigsupply: x-crossing split: %lld timelines stepped for a group with crossing counts; %lld had passed fewer running triggers than the group has crossed, %lld more\n", crossSteps, crossShort, crossOver);
+        std::printf("trigsupply: x-crossing split: %lld timelines stepped for a group with crossing counts; %lld had passed fewer running triggers than the group has crossed, %lld more\n", crossSteps.load(), crossShort.load(), crossOver.load());
         std::printf("trigsupply: vertical-channel crossings that waited because the step had no world y (frame 0, a group of many states): %lld\n", (long long)gdtrig::g_vertWaitsY.load());
         if (take) std::printf("trigsupply: take-over: %lld layers took their parents over, %lld layers copied (a key the previous layer lacks)\n", takeLayers, takeCopyLayers);
         std::printf("trigsupply: movers collected at the shadow's place (the model's own place was outside the window): %lld\n", (long long)g_supHitAdded.load());
         if (supIx_.calls) std::printf("trigsupply: the windows' movers by x: %lld calls read %lld of the timeline's pages again (%.2f a call; %zu pages hold a supplied object), %lld arrays; %lld pages opened for their range (%.2f a call); %lld calls checked against the scan\n", supIx_.calls, supIx_.pagesRead, (double)supIx_.pagesRead / (double)supIx_.calls, supIx_.page.size(), supIx_.arrays, supIx_.pagesOpened, (double)supIx_.pagesOpened / (double)supIx_.calls, supIx_.checked);
-        if (supCamBlind && !supN) std::printf("trigsupply: no mover-tick supplied; %lld group steps left on the model's placement: a Move locked to the camera stepped with a camera the model was not certain of\n", supCamBlind);
+        if (supCamBlind && !supN) std::printf("trigsupply: no mover-tick supplied; %lld group steps left on the model's placement: a Move locked to the camera stepped with a camera the model was not certain of\n", supCamBlind.load());
         if (!supN) return;
         std::printf("trigsupply: %lld supplied mover-ticks in %lld group steps: position bit-equal to the model's placement for %lld (%.3f%%), equal as float for %lld (%.3f%%), dcx / dcy bit-equal for %lld (%.3f%%)\n",
                     supN, supGroupsDone, supExact, 100.0 * (double)supExact / (double)supN, supF, 100.0 * (double)supF / (double)supN, supDExact, 100.0 * (double)supDExact / (double)supN);
-        if (supCamBlind) std::printf("trigsupply: %lld group steps left on the model's placement: a Move locked to the camera stepped with a camera the model was not certain of\n", supCamBlind);
+        if (supCamBlind.load()) std::printf("trigsupply: %lld group steps left on the model's placement: a Move locked to the camera stepped with a camera the model was not certain of\n", supCamBlind.load());
         if (supGround) std::printf("trigsupply: %lld mover-ticks left on the model's placement: GD's rect of the mover lies wholly below y = 0 (its top is raised to 0, so the rect's centre is not the position)\n", supGround);
         std::printf("trigsupply: not held against the game's rows: no --trigshadowgd %lld, touch latch is not the game's %lld, box entry ticks differ %lld, the group's x is not the game's %lld\n", supSkipNoDir, supSkipBits, supSkipFb, supSkipX);
         if (!full) {   // a repeated report: the uids in one line (how many, how many of them differ from the model's placement somewhere, and the largest differences with their uids)
@@ -1386,33 +1714,371 @@ struct TrigLive {
     // The game events (State::evgate): the chain of (step, events) behind the group's digest, from the one its parent timeline was told (Line::evtold) to the group's own, oldest first. A timeline with no parent (the replay of
     // the first layer) is told them by step (they follow the anchor, whose digest is 0); a timeline that has run the step of the pass that raised them is told at once, after it (raiseEvent: the spawn the game made inside that step).
     // A told digest that is not on the group's chain (the parent's world raised events this group's did not) cannot be undone: it is counted (evNotAncestor) and the group's events are given all the same.
-    long long evFedNodes = 0, evNotAncestor = 0, evListenerCalls = 0;
-    void feedEvents(gdtrig::TrigShadow& S, const Pending& p, uint64_t toldDig, bool inOrder) {
-        if (p.evg == 0 || p.evg == toldDig || !(S.eventsFed() || S.groupTogglesFed())) return;
-        std::vector<gdev::EvNode> chain;
+    std::atomic<long long> evFedNodes{0}, evNotAncestor{0}, evListenerCalls{0};
+    // --evcanoncheck (game_event.hpp): every member lineage of the group stepped for itself and held against the group's timeline `g` (content and camera state).
+    long long evcCause[2][5][3] = {};   // the differences by [the two parent lines already held other contents][how the chains differ, evChainDiffer][0 the camera alone, 1 an object's place, 2 other content]
+    // How a member's chain differs from the group's, by the Taps' tokens along the whole chains: 0 the same chain; 1 another number of presses of some Tap; 2 the same numbers, a differing token no older than the key's
+    // window (g_tapWinTicks) at step `now`; 3 the same numbers, every differing token older than that; 4 the Taps' tokens are the same (only game events / contacts / their steps differ).
+    static int evChainDiffer(uint64_t a, uint64_t b, long long now, size_t* edges, bool* lastKindDiff) {   // edges[0 / 1]: the Tap tokens on a / b; lastKindDiff: some Tap's newest token is a press on one and a release on the other
+        if (a == b) return 0;
+        std::map<int, std::vector<std::pair<long long, int>>> t[2];   // Tap index -> (step, kind), oldest first
+        for (int s = 0; s < 2; ++s) {
+            std::vector<gdev::EvNode> chain;
+            evChain(s ? b : a, 0, chain);
+            for (size_t i = chain.size(); i-- > 0;)
+                for (const int e : chain[i].events)
+                    if (gdev::isTapTok(e)) t[s][(e - gdev::kTapTok) >> 2].push_back({chain[i].step, (e - gdev::kTapTok) & 3});
+        }
+        std::set<int> ids;
+        for (int s = 0; s < 2; ++s) for (const auto& kv : t[s]) { ids.insert(kv.first); edges[s] += kv.second.size(); }
+        bool differ = false, counts = false; long long newest = std::numeric_limits<long long>::min();
+        for (const int id : ids) {
+            const auto &u = t[0][id], &v = t[1][id];
+            if (!u.empty() && !v.empty() && u.back().second != v.back().second) *lastKindDiff = true;
+            const auto presses = [](const std::vector<std::pair<long long, int>>& w) { size_t n = 0; for (const auto& x : w) if (x.second == 1) ++n; return n; };
+            if (presses(u) != presses(v)) counts = true;
+            size_t k = 0; while (k < u.size() && k < v.size() && u[k] == v[k]) ++k;
+            if (k == u.size() && k == v.size()) continue;
+            differ = true;
+            if (k < u.size()) newest = std::max(newest, u.back().first);
+            if (k < v.size()) newest = std::max(newest, v.back().first);
+        }
+        return counts ? 1 : !differ ? 4 : (now - newest <= gdev::g_tapWinTicks ? 2 : 3);
+    }
+    long long evcLast[2][2] = {};   // the same cases with equal edge counts, below the cap or not, by [a Tap's newest token differs in kind][the two states' held button differs]
+    long long evcCnt[2][2][2] = {}, evcEdgeOff = 0;   // the "press counts differ" cases by [the chains hold the same number of Tap edges][the two states' State::tapN differ][a count at its cap]; evcEdgeOff: of them, a member whose chain's edges are not its tapN's sum
+    // The objects a body can meet (objrects: type not 7 or 20, no NoTouch), and the differing lineages by them: [0] some such object stands elsewhere, [1] else some differs in angle, switch, scale or blindness,
+    // [2] none differs (decorations or the commands alone); the camera's differences are counted apart. evcHitCause: [0] / [1] by [parents already differ][how the chains differ].
+    mutable std::map<int, std::pair<long long, double>> evcHitUid;   // uid -> lineages in which it stands elsewhere, and by how much at most
+    std::unordered_set<int> evcSolid; long long evcHit[3] = {}, evcHitCam[3] = {}, evcHitCause[2][5][2] = {}; double evcHitWorst = 0;
+    int evcHitClass(const gdtrig::TrigShadow& a, const gdtrig::TrigShadow& b, double* worst) const {
+        int c = 2;
+        for (size_t i = 0; i < a.objs.size() && i < b.objs.size(); ++i) {
+            const gdtrig::ObjState& u = a.objs[i]; const gdtrig::ObjState& v = b.objs[i];
+            if (!evcSolid.count(u.uid)) continue;
+            const double d = std::max(std::fabs(u.x - v.x), std::fabs(u.y - v.y));
+            if (d > 0) { c = 0; *worst = std::max(*worst, d); auto& w = evcHitUid[u.uid]; ++w.first; w.second = std::max(w.second, d); }
+            else if (c == 2 && (u.rot != v.rot || u.counter != v.counter || u.blind != v.blind || u.asx != v.asx || u.asy != v.asy || u.osx != v.osx || u.osy != v.osy)) c = 1;
+        }
+        return c;
+    }
+    long long evcPendBase = 0, evcPendGroups = 0;   // groups, and groups with --crosspendkey's split counted in
+    long long evcNoWorld = 0;   // members with no line of the layer before: not among the lineages compared
+    long long evcKind[3] = {}, evcKindDiff[3] = {};   // 0 the group's own line and chain (the same computation: must not differ), 1 the group's chain on another line, 2 another chain
+    long long evcGroups = 0, evcLines = 0, evcSat = 0, evcDiff = 0, evcDiffSat = 0, evcNoLine = 0, evcPlaceDiff = 0, evcCamDiff = 0; double evcWorst = 0; std::map<std::string, long long> evcWhy;
+    // --evcanoncheck across layers: a member lineage stepped for itself keeps its timeline for the next layers (up to kEvcDepth of them), found by its group of that layer and its evKey, or the evKey it
+    // came from where it raised an event on the last step; past the depth it takes the group's line again.
+    struct EvOwn { std::shared_ptr<gdtrig::TrigShadow> sh; uint64_t told = 0, evtold = 0; dp::gdcam::CamState cam; int depth = 0; bool truth = false; };   // truth (a Count form): the line was begun before the member's first press and carried since, so it has run the Count
+    static constexpr int kEvcDepth = 16;   // (a Count form's check carries its lineages for good: the presses before the group line's told are not in it)
+    std::map<std::pair<uint64_t, uint64_t>, EvOwn> evOwnPrev, evOwnCur; long long evcCarried = 0, evcCarriedDiff = 0;
+    long long evcFormLines = 0, evcFormPlaces = 0, evcFormNoTruth = 0; std::map<int, std::pair<long long, double>> evcFormUid; mutable double evcFormWorst = 0;
+    void countFormOn(gdtrig::TrigShadow& S, const EvAlt& a) const {
+        for (const gdtrig::CountForm& f : gdtrig::g_countForms) {
+            if (a.tn[f.slot] < f.thresh) continue;
+            for (const gdtrig::TapMove& m : f.moves) { const double w = gdtrig::countFormShare(m, a.ta[f.slot] + gdtrig::countFormMoveLat());
+                for (int uid : m.uids) { const auto it = S.byUid.find(uid); if (it != S.byUid.end()) { gdtrig::ObjState& o = S.objs.mut((size_t)it->second); o.x += m.dx * w; o.y += m.dy * w; } } }
+            if (a.ta[f.slot] + gdtrig::countFormTogLat() > 0) {
+                for (int uid : f.onUids) { const auto it = S.byUid.find(uid); if (it != S.byUid.end()) S.objs.mut((size_t)it->second).counter = 0; }
+                for (int uid : f.offUids) { const auto it = S.byUid.find(uid); if (it != S.byUid.end()) S.objs.mut((size_t)it->second).counter = -1; }
+            }
+        }
+    }
+    void evCanonVerify(const Pending& p, const gdtrig::TrigShadow& g, const dp::gdcam::CamState& gcam, double wx, double wy) {
+        ++evcGroups;
+        const gdtrig::Hash2 hg = g.contentHash();
+        if (lastT != evcCurT) { evcPrevT = evcCurT; evcCurT = lastT; }
+        uint64_t parKey = 0; bool hasPar = false;
+        for (const auto& kv : prev) if (&kv.second == p.parent) { parKey = kv.first; hasPar = true; break; }
+        evcHist[{evcCurT, p.key}] = {parKey, hasPar ? evcPrevT : -1, hg.a, p.evg, p.x, p.cross0, p.cross1, p.frame, evcWatchY(g)};
+        for (const EvAlt& a : p.alts) {
+            const auto wi = prev.find(a.world);
+            if (wi == prev.end() || !wi->second.sh) { ++evcNoLine; continue; }
+            ++evcLines; if (a.sat) ++evcSat;
+            const int kind = a.evg != p.evg ? 2 : (p.parent == &wi->second ? 0 : 1);
+            ++evcKind[kind];
+            // (a Count form: the lineage is told by its chain, which holds the presses; evKey does not)
+            const bool form = !gdtrig::g_countForms.empty();
+            uint64_t ck = a.evKey, cp = a.pk;
+            if (form) { ck = a.evg; cp = 0; std::lock_guard<std::mutex> lk(gdev::g_evChainMu); const auto it = gdev::g_evChain.find(a.evg); if (it != gdev::g_evChain.end()) cp = it->second.prev; }
+            auto ow = evOwnPrev.find({a.world, ck}); if (ow == evOwnPrev.end()) ow = evOwnPrev.find({a.world, cp});
+            Line from = wi->second; int depth = 0;
+            if (ow != evOwnPrev.end()) { from.sh = ow->second.sh; from.told = ow->second.told; from.evtold = ow->second.evtold; from.cam = ow->second.cam; depth = ow->second.depth; ++evcCarried; }
+            gdtrig::TrigShadow z(*from.sh);
+            Pending q = p; q.parent = &from; q.evg = a.evg;
+            gdev::g_feedCountTaps = true; feed(z, q, from.told); gdev::g_feedCountTaps = false;
+            setCamAt(z, lastT);
+            dp::gdcam::CamState zc = from.cam;
+            if (camModelOn) camModelStep(z, zc, p.x, p.frame, &p.live, true, p.camTouch);
+            z.step(lastT, wx, wy);
+            if (camModelOn) camModelAfter(z, zc);
+            const gdtrig::Hash2 hz = z.contentHash();
+            const bool truth = !form || (ow != evOwnPrev.end() ? ow->second.truth : (a.tn[gdtrig::g_countForms[0].slot] == 0));
+            const bool cam = !camModelOn || dp::gdcam::camSame(zc, gcam);
+            if (form || depth + 1 < kEvcDepth) evOwnCur.emplace(std::make_pair(p.key, ck), EvOwn{std::make_shared<gdtrig::TrigShadow>(z), p.bits, a.evg, zc, depth + 1, truth});
+            if (hz.a == hg.a && hz.b == hg.b && cam) continue;
+            std::unique_ptr<gdtrig::TrigShadow> formed;   // --tapcountform: the group's timeline with the member's Count forms on it, as its pass sees it
+            if (form && !truth) { ++evcFormNoTruth; continue; }
+            if (form) { formed = std::make_unique<gdtrig::TrigShadow>(g); countFormOn(*formed, a); ++evcFormLines; }
+            if (depth > 0) ++evcCarriedDiff;
+            ++evcDiff; ++evcKindDiff[kind]; if (a.sat) ++evcDiffSat; if (!cam) ++evcCamDiff;
+            bool moved = false;
+            for (size_t i = 0; i < g.objs.size() && i < z.objs.size(); ++i) { const double d = std::max(std::fabs(g.objs[i].x - z.objs[i].x), std::fabs(g.objs[i].y - z.objs[i].y)); if (d > 0) { moved = true; evcWorst = std::max(evcWorst, d); } }
+            if (moved) ++evcPlaceDiff;
+            if (moved && kind == 1 && hasPar) {
+                evcTrace(a.world, parKey);
+                evcLockEnsure();
+                long long lk = 0, other = 0;
+                for (size_t i = 0; i < g.objs.size() && i < z.objs.size(); ++i) if (evcSolid.count(g.objs[i].uid) && (g.objs[i].x != z.objs[i].x || g.objs[i].y != z.objs[i].y)) { if (evcLockUids.count(g.objs[i].uid)) ++lk; else ++other; }
+                if (lk + other) ++evcLockCase[!other ? 0 : lk ? 1 : 2]; evcLockObj[0] += lk; evcLockObj[1] += other;
+                if (evcSamples < 12) {
+                    ++evcSamples; std::printf("evc309: t=%lld x=%.1f", (long long)lastT, p.x);
+                    int n = 0; for (size_t i = 0; i < g.objs.size() && i < z.objs.size() && n < 4; ++i) if (g.objs[i].x != z.objs[i].x || g.objs[i].y != z.objs[i].y) { ++n; std::printf(" | uid %d group's %.2f,%.2f own %.2f,%.2f", g.objs[i].uid, (double)g.objs[i].x, (double)g.objs[i].y, (double)z.objs[i].x, (double)z.objs[i].y); }
+                    std::printf("\n");
+                }
+            }
+            const char* why = g.worldDiff(z);
+            ++evcWhy[why ? why : (cam ? "(hash only)" : "camera")];
+            bool parentsDiffer = false;
+            if (p.parent && p.parent->sh && p.parent != &wi->second) { const gdtrig::Hash2 pa = p.parent->sh->contentHash(), pb = wi->second.sh->contentHash(); parentsDiffer = pa.a != pb.a || pa.b != pb.b || (camModelOn && !dp::gdcam::camSame(p.parent->cam, wi->second.cam)); }
+            else if (!p.parent) parentsDiffer = true;
+            const bool contentSame = hz.a == hg.a && hz.b == hg.b;
+            size_t edges[2] = {};
+            bool lastKind = false;
+            const int how = evChainDiffer(a.evg, p.evg, (long long)lastT, edges, &lastKind);
+            if (how == 1 && edges[0] == edges[1]) ++evcLast[lastKind ? 1 : 0][a.heldDiff ? 1 : 0];
+            ++evcCause[parentsDiffer ? 1 : 0][how][contentSame ? 0 : (moved ? 1 : 2)];
+            const int hit = evcHitClass(formed ? *formed : g, z, &evcHitWorst);
+            if (form && hit == 0) {   // beyond the shadow's float rounding (0.01 px, five times below what GD's recordings keep)
+                double w = 0.0;
+                for (size_t i = 0; i < formed->objs.size() && i < z.objs.size(); ++i) { const gdtrig::ObjState &u = formed->objs[i], &v = z.objs[i]; if (!evcSolid.count(u.uid)) continue; const double d = std::max(std::fabs(u.x - v.x), std::fabs(u.y - v.y)); w = std::max(w, d); if (d > 0.01) { auto& e = evcFormUid[u.uid]; ++e.first; e.second = std::max(e.second, d); } }
+                if (w > 0.01) ++evcFormPlaces; evcFormWorst = std::max(evcFormWorst, w); }
+            ++evcHit[hit]; if (!cam) ++evcHitCam[hit]; if (hit < 2) ++evcHitCause[parentsDiffer ? 1 : 0][how][hit];
+            if (hit == 0 && kind == 1 && hasPar) {
+                evcHitTrace(a.world, parKey);
+                if (evcHitAt < 16) {
+                    ++evcHitAt;
+                    const auto ga = evcHist.find({evcPrevT, parKey}), ow = evcHist.find({evcPrevT, a.world});
+                    if (ga != evcHist.end() && ow != evcHist.end())
+                        std::printf("evchitat: layer %lld group x %.3f q %u/%u watch %.3f own-step %.3f | parent line x %.3f q %u/%u watch %.3f | own line x %.3f q %u/%u watch %.3f\n", (long long)lastT, p.x, p.cross0, p.cross1, evcWatchY(g), evcWatchY(z), ga->second.x, ga->second.q0, ga->second.q1, ga->second.watch, ow->second.x, ow->second.q0, ow->second.q1, ow->second.watch);
+                }
+            }
+            if (how == 1) { ++evcCnt[edges[0] == edges[1] ? 1 : 0][a.keyDiff ? 1 : 0][a.sat ? 1 : 0]; if (edges[0] != a.edges) ++evcEdgeOff; }
+        }
+    }
+    // Where two lineages of a "same chain, another line" difference parted: every stored line is written down (its parent line and what its group was made with), and the two parent lines are walked back to the line
+    // they share. Counted by what differed between its two children there, and at the first pair on the way down whose contents differ.
+    struct EvcRec { uint64_t parKey = 0; long long parT = -1; uint64_t hash = 0, evg = 0; double x = 0; uint32_t q0 = 0, q1 = 0; int frame = 0; double watch = std::nan(""); };   // watch: the y of the object EVC_WATCH_UID names
+    int evcWatchUid = -2; std::map<std::string, long long> evcHitSplit; int evcHitShown = 0, evcHitAt = 0;
+    double evcWatchY(const gdtrig::TrigShadow& z) {
+        if (evcWatchUid == -2) { const char* e = std::getenv("EVC_WATCH_UID"); evcWatchUid = e ? std::atoi(e) : -1; }
+        const auto it = z.byUid.find(evcWatchUid);
+        return it == z.byUid.end() ? std::nan("") : z.objs[it->second].y;
+    }
+    // the split of a lineage pair whose body-meeting objects differ: what told the two children of the shared line apart, and the same at the first pair on the way down whose watched object differs
+    void evcHitTrace(uint64_t ka, uint64_t kb) {
+        std::vector<std::pair<EvcRec, EvcRec>> path; std::vector<long long> at;
+        long long ta = evcPrevT, tb = evcPrevT;
+        while (!(ka == kb && ta == tb)) {
+            const auto a = evcHist.find({ta, ka}), b = evcHist.find({tb, kb});
+            if (a == evcHist.end() || b == evcHist.end()) { ++evcHitSplit["no common line found"]; return; }
+            path.push_back({a->second, b->second}); at.push_back(ta);
+            ka = a->second.parKey; ta = a->second.parT; kb = b->second.parKey; tb = b->second.parT;
+        }
+        if (path.empty()) { ++evcHitSplit["one parent line"]; return; }
+        size_t i = path.size();
+        while (i > 0 && path[i - 1].first.watch == path[i - 1].second.watch) --i;
+        std::string s = "split by" + evcInputs(path.back().first, path.back().second) + "; the watched object first differs ";
+        if (i == 0) s += "nowhere on the way";
+        else s += std::to_string(path.size() - i) + " layers below, there by" + evcInputs(path[i - 1].first, path[i - 1].second);
+        ++evcHitSplit[s];
+        if (evcHitShown < 4 && i > 0) {
+            ++evcHitShown;
+            for (size_t j = path.size(); j-- > 0 && j + 4 > i - 1;) std::printf("evchitpath: layer %lld a x %.4f q %u/%u y %.3f | b x %.4f q %u/%u y %.3f\n", at[j], path[j].first.x, path[j].first.q0, path[j].first.q1, path[j].first.watch, path[j].second.x, path[j].second.q0, path[j].second.q1, path[j].second.watch);
+        }
+    }
+    std::map<std::pair<long long, uint64_t>, EvcRec> evcHist; long long evcCurT = -1, evcPrevT = -1; int evcSamples = 0; std::map<std::string, long long> evcSplit;
+    static std::string evcInputs(const EvcRec& a, const EvcRec& b) {
+        std::string s;
+        if (a.x != b.x) s += " x";
+        if (a.q0 != b.q0 || a.q1 != b.q1) s += " crossings";
+        if (a.evg != b.evg) s += " chain";
+        if (a.frame != b.frame) s += " frame";
+        return s.empty() ? " none" : s;
+    }
+    // The Moves locked to the player's x or y, and the objects of their target groups. Of each "places differ" case: whether the objects that differ are all such objects, some, or none. And per search layer past the
+    // first such trigger: how far apart the members of a group stand in x (they read one placement), and how many distinct x the members cross each such trigger at.
+    bool evcLockInit = false; std::unordered_set<int> evcLockUids; std::vector<std::pair<int, double>> evcLockTrig;   // (uid, cx)
+    std::unordered_map<uint32_t, uint64_t> evcDig; long long evcOffGroups = 0, evcBGroups = 0, evcBLayers = 0, evcBMax = 0;
+    long long evcLockCase[3] = {}, evcLockObj[2] = {};   // cases: all / some / none of the differing objects are lock objects; objects: lock / other
+    long long evcLkGroups = 0, evcLkMembers = 0, evcLkDistinct = 0, evcLkMaxDistinct = 0, evcLkApart = 0; double evcLkSpread = 0, evcLkMaxSpread = 0;
+    std::map<int, std::pair<long long, std::set<float>>> evcCross;   // trigger uid -> states that crossed it, their distinct x after the crossing step
+    // --lockxkey: the least x of a Move locked to the player's x among the level's triggers (+inf: none)
+    double lockXFirst = std::nan(""); const void* lockXFor = nullptr;
+    double lockXFrom() {
+        if (!base) ensure();
+        if (!base) return std::numeric_limits<double>::infinity();
+        if (lockXFor != (const void*)base.get()) { lockXFor = (const void*)base.get(); lockXFirst = std::numeric_limits<double>::infinity(); for (const auto& t : base->triggers()) if (t.lockPX) lockXFirst = std::min(lockXFirst, t.cx); }
+        return lockXFirst;
+    }
+    void evcLockEnsure() {
+        if (evcLockInit || !base) return;
+        evcLockInit = true;
+        std::set<int> targets;
+        for (const auto& t : base->triggers()) if (t.lockPX || t.lockPY) { targets.insert(t.target); evcLockTrig.push_back({t.uid, t.cx}); }
+        for (const int g : targets) { const auto mi = base->members.find(g); if (mi == base->members.end()) continue; for (const size_t i : mi->second) evcLockUids.insert(base->objs[i].uid); }
+    }
+    template <class States, class Arena> void evcLockCensus(const States& cur, const std::vector<uint32_t>& groupOf, size_t ngroups, const Arena& arena, long long t) {
+        evcLockEnsure();
+        if (evcLockTrig.empty() || cur.empty()) return;
+        {   // the groups a key on the lock crossings' x would make: along each lineage (arena node -> its parent), a digest of the x after every step that crossed a locked Move's x
+            std::set<std::pair<uint32_t, uint64_t>> pairs; std::map<uint32_t, std::set<uint64_t>> per;
+            for (size_t i = 0; i < cur.size(); ++i) {
+                const uint32_t node = cur[i].parent;
+                uint64_t dg = 0;
+                if (node < arena.size()) { const auto it = evcDig.find(arena[node].parent()); if (it != evcDig.end()) dg = it->second; }
+                const float x = (float)cur[i].xAbs, dx = (float)cur[i].dx;
+                if (dx > 0.f) for (const auto& tr : evcLockTrig) if ((double)(x - dx) < tr.second && (double)x >= tr.second) { uint32_t b = 0; std::memcpy(&b, &x, 4); dg = gdtrig::wkMix(dg, ((uint64_t)(uint32_t)tr.first << 32) | b); }
+                evcDig[node] = dg;
+                pairs.insert({groupOf[i], dg}); per[groupOf[i]].insert(dg);
+            }
+            evcOffGroups += (long long)ngroups; evcBGroups += (long long)pairs.size(); ++evcBLayers;
+            for (const auto& kv : per) evcBMax = std::max(evcBMax, (long long)kv.second.size());
+            (void)t;
+        }
+        double first = evcLockTrig[0].second; for (const auto& t : evcLockTrig) first = std::min(first, t.second);
+        std::vector<std::set<float>> xs(ngroups); std::vector<long long> n(ngroups, 0);
+        for (size_t i = 0; i < cur.size(); ++i) {
+            const float x = (float)cur[i].xAbs, dx = (float)cur[i].dx;
+            if (dx > 0.f) for (const auto& t : evcLockTrig) if ((double)(x - dx) < t.second && (double)x >= t.second) { auto& c = evcCross[t.first]; ++c.first; c.second.insert(x); }
+            if ((double)x > first) { xs[groupOf[i]].insert(x); ++n[groupOf[i]]; }
+        }
+        for (size_t j = 0; j < ngroups; ++j) {
+            if (xs[j].empty()) continue;
+            const double sp = (double)*xs[j].rbegin() - (double)*xs[j].begin();
+            ++evcLkGroups; evcLkMembers += n[j]; evcLkDistinct += (long long)xs[j].size(); evcLkMaxDistinct = std::max(evcLkMaxDistinct, (long long)xs[j].size());
+            evcLkSpread += sp; evcLkMaxSpread = std::max(evcLkMaxSpread, sp); if (xs[j].size() > 1) ++evcLkApart;
+        }
+    }
+    void evcTrace(uint64_t ka, uint64_t kb) {
+        std::vector<std::pair<EvcRec, EvcRec>> path;   // newest first
+        long long ta = evcPrevT, tb = evcPrevT;
+        while (!(ka == kb && ta == tb)) {
+            const auto a = evcHist.find({ta, ka}), b = evcHist.find({tb, kb});
+            if (a == evcHist.end() || b == evcHist.end()) { ++evcSplit["no common line found"]; return; }
+            path.push_back({a->second, b->second});
+            ka = a->second.parKey; ta = a->second.parT; kb = b->second.parKey; tb = b->second.parT;
+        }
+        if (path.empty()) { ++evcSplit["one parent line"]; return; }
+        size_t i = path.size();
+        while (i > 0 && path[i - 1].first.hash == path[i - 1].second.hash) --i;
+        std::string s = "split by" + evcInputs(path.back().first, path.back().second) + "; contents first differ ";
+        if (i == 0) s += "nowhere on the way (camera or another state alone)";
+        else s += std::to_string(path.size() - i) + " layers below, there by" + evcInputs(path[i - 1].first, path[i - 1].second) + " (split at layer " + std::to_string(ta) + ")";
+        ++evcSplit[s];
+    }
+    // The parent timeline a group names: the previous layer's line under the group's look key, or else the one its first member was stepped in (GroupIn::world). --evcanon (game_event.hpp): where the look key's
+    // line was told a chain that is not on this group's (it is another lineage's world under an equal key: its Tap presses came on other ticks), the first member's own line is taken, whose chain this one continues.
+    auto namedParent(uint64_t lk, const GroupIn& in) {
+        auto it = prev.find(lk);
+        if (!in.hasWorld) return it;
+        if (in.own) { const auto wi = prev.find(in.world); if (wi != prev.end()) return wi; }   // --lockxkey: the look key names the x of this layer, which another lineage may have stood at a layer ago
+        if (it != prev.end()) {
+            if (!(gdev::g_evCanon || gdev::g_evOrderKey) || !in.evg || it->second.evtold == in.evg) return it;
+            std::vector<gdev::EvNode> chain;
+            if (evChain(in.evg, it->second.evtold, chain)) return it;
+            if (gdev::g_evOrderKey && dropToldInOrder(chain, it->second.evtold)) return it;   // ...or the same events as the key sees them
+            const auto wi = prev.find(in.world);
+            return wi != prev.end() ? wi : it;
+        }
+        return prev.find(in.world);
+    }
+    // --evorderkey: is the chain `toldDig` the oldest part of `chain` (newest first, back to the root) as the group's key sees them at the layer -- the same events, step by step, and the same step
+    // for each event whose step the key keeps (not tick-free, or its window open)? Then `chain` loses those nodes (true); else it is left as it is.
+    bool dropToldInOrder(std::vector<gdev::EvNode>& chain, uint64_t toldDig) const {
+        std::vector<gdev::EvNode> told;
+        evChain(toldDig, 0, told);
+        if (told.empty() || told.size() > chain.size()) return false;
+        if (told.back().prev != chain.back().prev) return false;   // both from the start (0), or from the same older history the walk no longer holds
+        for (size_t i = 0; i < told.size(); ++i) {
+            const gdev::EvNode &a = chain[chain.size() - 1 - i], &b = told[told.size() - 1 - i];
+            if (a.events != b.events) return false;
+            if (a.step != b.step) for (const int e : a.events) {
+                if (gdev::isTapTok(e)) continue;
+                const auto w = evTicks.find(e);
+                if (w == evTicks.end() || w->second < 0 || lastT - std::min(a.step, b.step) <= w->second + 1) return false;
+            }
+        }
+        chain.resize(chain.size() - told.size());
+        return true;
+    }
+    // the nodes of the chain from `evg` back to (not including) the digest already told, newest first; false where `toldDig` is not on the chain (the whole chain is then given)
+    static bool evChain(uint64_t evg, uint64_t toldDig, std::vector<gdev::EvNode>& chain) {
         bool reached = toldDig == 0;
         {
             std::lock_guard<std::mutex> lk(gdev::g_evChainMu);
-            for (uint64_t d = p.evg; d != 0 && chain.size() < 4096; ) {
+            uint64_t d = evg;
+            for (; d != 0 && chain.size() < 4096; ) {
                 if (d == toldDig) { reached = true; break; }
                 const auto it = gdev::g_evChain.find(d);
                 if (it == gdev::g_evChain.end()) break;
                 chain.push_back(it->second);
                 d = it->second.prev;
             }
+            if (!reached && d != 0 && chain.size() >= 4096) dp::guardHit("trigshadow_live feedEvents: the event-chain walk", 4096, "the events a node was told of were cut");
         }
+        return reached;
+    }
+    // --worldmerge's memo condition: the (step, events) a step of a parent timeline is GIVEN (feedEvents): what it reads of the two digests. Empty where it is given nothing.
+    using FedEvents = std::vector<std::pair<long long, std::vector<int>>>;
+    static FedEvents fedEvents(const gdtrig::TrigShadow& S, uint64_t evg, uint64_t toldDig) {
+        FedEvents r;
+        if (evg == 0 || evg == toldDig || !(S.eventsFed() || S.groupTogglesFed() || gdev::g_collFed || !gdev::g_orbTokUids.empty() || !gdev::g_pickTokUids.empty())) return r;
+        std::vector<gdev::EvNode> chain; evChain(evg, toldDig, chain);
+        r.reserve(chain.size()); for (const gdev::EvNode& n : chain) r.push_back({n.step, n.events});
+        return r;
+    }
+    void feedEvents(gdtrig::TrigShadow& S, const Pending& p, uint64_t toldDig, bool inOrder) {
+        if (p.evg == 0 || p.evg == toldDig || !(S.eventsFed() || S.groupTogglesFed() || gdev::g_collFed || !gdev::g_orbTokUids.empty() || !gdev::g_pickTokUids.empty())) return;
+        std::vector<gdev::EvNode> chain;
+        const bool reached = evChain(p.evg, toldDig, chain);
         if (!reached) ++evNotAncestor;
+        // --evorderkey: the parent's line was told a chain of the same events in the same order at other steps (its group's key is this one's). Only what lies beyond it is told: the whole chain again
+        // would run its events a second time.
+        if (!reached && gdev::g_evOrderKey) dropToldInOrder(chain, toldDig);
         long long lastStep = std::numeric_limits<long long>::min();
         const long long raisedBefore = S.eventsRaised;
-        struct Tally { long long& n; const gdtrig::TrigShadow& z; long long b; ~Tally() { n += z.eventsRaised - b; } } tally{evListenerCalls, S, raisedBefore};
+        struct Tally { std::atomic<long long>& n; const gdtrig::TrigShadow& z; long long b; ~Tally() { n += z.eventsRaised - b; } } tally{evListenerCalls, S, raisedBefore};
         for (size_t i = chain.size(); i-- > 0;) {
             const gdev::EvNode& n = chain[i];
             if (!inOrder && n.step != lastStep) { S.endEventStep(); lastStep = n.step; }
             for (const int e : n.events) {
+                if (gdev::isOrbTok(e)) {   // a Toggle Orb the body fired outside the call's touch-box window (game_event.hpp kOrbTok): the call the latch makes for a box of the window (feedTouch)
+                    const size_t oi = (size_t)((e - gdev::kOrbTok) >> 2); const bool button = ((e - gdev::kOrbTok) & 1) != 0, before = ((e - gdev::kOrbTok) & 2) != 0;
+                    if (oi >= gdev::g_orbTokUids.size()) continue;
+                    if (inOrder) S.addTouchEvent(n.step - (before ? 1 : 0) + evShift, gdev::g_orbTokUids[oi], button); else S.fireTouchLate(gdev::g_orbTokUids[oi], button);
+                    ++evFedNodes; ++orbTokFed;
+                    if (gdev::g_orbDbgUid >= 0) gdev::orbDbgOnce(inOrder ? "fed-replay" : "fed", gdev::g_orbTokUids[oi], (long long)n.step, before ? 1 : 0);
+                    continue;
+                }
+                if (gdev::isPickTok(e)) {   // --pickuptok (game_event.hpp kPickTok): the body met a touch Pickup no box stands for
+                    const size_t pi = (size_t)(e - gdev::kPickTok);
+                    if (pi >= gdev::g_pickTokUids.size()) continue;
+                    if (inOrder) S.addTouchEvent(n.step + evShift, gdev::g_pickTokUids[pi], false); else S.fireTouchLate(gdev::g_pickTokUids[pi], false);
+                    ++evFedNodes; ++pickTokFed;
+                    continue;
+                }
+                if (gdev::isCollTok(e)) {   // --collevent: player 1's contact with a block ID started / ended at the end of that step (game_event.hpp kCollTok)
+                    const size_t slot = (size_t)((e - gdev::kCollTok) >> 1);
+                    if (slot >= gdev::g_collIds.size()) continue;
+                    if (inOrder) S.addPlayerContact(n.step, gdev::g_collIds[slot], ((e - gdev::kCollTok) & 1) != 0); else S.playerContactLate(gdev::g_collIds[slot], ((e - gdev::kCollTok) & 1) != 0);
+                    ++evFedNodes; ++collFedTokens;
+                    continue;
+                }
                 if (gdev::isTapTok(e)) {   // a Tap's press / release (game_event.hpp kTapTok): the game's toggleGroupTriggered on the Tap's group (trigtouch.hpp TapDecider's rule: a press applies the Tap's toggle mode, a release the opposite)
                     const size_t ti = (size_t)((e - gdev::kTapTok) >> 2); const int kind = (e - gdev::kTapTok) & 3;
                     if (ti >= gdtrig::g_togTable.taps.size() || !S.groupTogglesFed()) continue;
                     const gdtrig::TogTap& tp = gdtrig::g_togTable.taps[ti];
+                    if (tp.countForm && !gdev::g_feedCountTaps) continue;   // --tapcountform: the state puts the Count on its own world
                     const bool on = kind == 1 ? tp.ttog == 1 : tp.ttog != 1;
                     if (inOrder) S.addGroupToggleEvent(n.step + 1, tp.target, on, tp.uid); else S.toggleGroupLate(tp.target, on, tp.uid);   // (the head of the step after the pass that saw the edge, as toggleGroupLate)
                     ++evFedNodes;
@@ -1433,8 +2099,9 @@ struct TrigLive {
         if (!owed) return;
         for (size_t b = 0; b < boxUid.size() && b < (size_t)kTouchBits; ++b) {
             if (!((owed >> b) & 1ull) || boxUid[b] < 0) continue;
-            if (inOrder) S.addTouchEvent((long long)p.fb[b] + evShift, boxUid[b]);
-            else S.fireTouchLate(boxUid[b]);
+            const bool button = b < 32 && ((p.btn >> b) & 1u) != 0;   // the button phase's call (State::trigBtn): after the step's updateSpawns (TrigShadow::fireTouch)
+            if (inOrder) S.addTouchEvent((long long)p.fb[b] + evShift, boxUid[b], button);
+            else S.fireTouchLate(boxUid[b], button);
             ++evGiven;
             static const bool evDbg = std::getenv("TSEV_DBG") != nullptr;   // read once
             if (evDbg && evGiven <= 40) {   // diagnosis: the Event given, and the tick the game's player first overlapped that box (--trigshadowgd)
@@ -1449,12 +2116,60 @@ struct TrigLive {
     // --trigshadowopts cam (a measurement: the game's own camera of the flight, camtrace.csv of the directory -- cfg areadump=1; the loop has no such record, so a camera MODEL is the end state): the camera the screen
     // Areas read at step t, set by the caller before each step exactly as tools/trig_replay.cpp does (the window 569 wide, 320 high, over the zoom)
     dp::gdcam::CamModel camModel; bool camModelOn = false;
-    long long camCertain = 0, camUncertain = 0;   // layers (per timeline) whose model camera X was / was not the follow formula (a Static Camera that moves X or a left / right Camera Edge is active)
+    std::atomic<long long> camCertain{0}, camUncertain{0};   // layers (per timeline) whose model camera X was / was not the follow formula (a Static Camera that moves X or a left / right Camera Edge is active)
     // the model camera of a timeline at step t: cs advanced with the player x of the group; Y is not modelled (screen-type Areas read the camera X only: notes camera_model_1105_gd04.md), the window follows the zoom
-    void camModelStep(gdtrig::TrigShadow& Z, dp::gdcam::CamState& cs, double x, int frame = 0, const dp::gdcam::CamLive* live = nullptr) {
+    // --camtpvoid: steps whose previous camera was taken back, the objects of the screen Areas / camera locks in force then, and how many of those the supply places (not blind yet)
+    std::atomic<long long> camTpVoids{0}, camTpArea{0}, camTpLock{0}, camTpSupplied{0};
+    void camTpVoid(gdtrig::TrigShadow& Z, dp::gdcam::CamState& cs) {
+        cs.cenX = -1e30f;
+        std::vector<size_t> area, lock;
+        if (!Z.voidPrevCam(area, lock)) return;
+        ++camTpVoids; camTpArea += (long long)area.size(); camTpLock += (long long)lock.size();
+        if (area.empty() && lock.empty()) return;
+        std::unordered_set<size_t> acted(area.begin(), area.end());
+        acted.insert(lock.begin(), lock.end());
+        for (int ix : supObj) if (ix >= 0 && acted.count((size_t)ix) && !Z.objs[(size_t)ix].blind) ++camTpSupplied;
+    }
+    // --camtouchrot: the call's bound touch Rotate Gameplay boxes (frames.hpp g_camTouchEnts), made at the call's first group
+    bool camTouchDone = false, camTouchWasBound = false;
+    std::vector<CamTouchEnt> camTouchBox;
+    std::atomic<long long> camTouchSteps{0}, camTouchRanged{0};
+    void camTouchBind() {
+        if (camTouchDone) return;
+        camTouchDone = true;
+        camTouchBox.clear();
+        if (!camModelOn || (g_camTouchEnts.empty() && !camTouchWasBound)) return;
+        std::vector<std::pair<double, double>> at;
+        for (const CamTouchEnt& e : g_camTouchEnts) at.push_back({e.cx, e.cy});
+        const std::vector<char> bound = camModel.bindTouch(at);
+        long long seeded = 0;
+        for (size_t k = 0; k < bound.size(); ++k) if (bound[k]) { camTouchBox.push_back(g_camTouchEnts[k]); seeded += g_camTouchEnts[k].seeded ? 1 : 0; }
+        camTouchWasBound = !camTouchBox.empty();
+        if (!g_camTouchEnts.empty()) std::printf("camtouchrot: %zu of the queue's %zu touch Rotate Gameplay trigger(s) are held per timeline (%lld spent in the anchor's seed); the camera X is unknown from x %.1f\n",
+                                                  camTouchBox.size(), g_camTouchEnts.size(), seeded, camModel.unknownMinX);
+    }
+    // a row of the x track in a box (the model's test: the centre within the box widened by the player's half size -- the cube's, the largest)
+    void camTouchRow(dp::gdcam::CamState& cs, double wx, double wy) {
+        for (const CamTouchEnt& e : camTouchBox) if (std::fabs(wx - e.cx) <= e.hw + 15.0 && std::fabs(wy - e.cy) <= e.hh + 15.0) cs.touchLatch = true;
+    }
+    // no place known but x: any bound box at that x (spentOnly: only those the seed has spent, whose touch no state bit can show); a turned frame's x says nothing, so any such box counts
+    void camTouchRange(dp::gdcam::CamState& cs, double x, int frame, bool spentOnly) {
+        if (cs.touchLatch) return;
+        for (const CamTouchEnt& e : camTouchBox) {
+            if (spentOnly && !e.seeded) continue;
+            if (frame != 0 || (x >= e.cx - e.hw - 15.0 - g_camTouchSpan && x <= e.cx + e.hw + 15.0 + g_camTouchSpan)) { cs.touchLatch = true; ++camTouchRanged; return; }
+        }
+    }
+    // `predicted`: x is the search's x of the tick being stepped, which a teleport of that tick is not in yet (an x of the track has it)
+    void camModelStep(gdtrig::TrigShadow& Z, dp::gdcam::CamState& cs, double x, int frame = 0, const dp::gdcam::CamLive* live = nullptr, bool predicted = false, bool touched = false) {
+        if (predicted && !camTouchBox.empty()) camTouchRange(cs, x, frame, true);
+        if (touched || cs.touchLatch) {   // --camtouchrot: the camera the step before called certain is not to be read either
+            std::vector<size_t> a, b; cs.cenX = -1e30f; Z.voidPrevCam(a, b); ++camTouchSteps;
+        }
+        if (predicted && dp::gdcam::g_camTpVoid && dp::gdcam::CamModel::jumped(cs, x)) camTpVoid(Z, cs);
         float zoom = 1.0f;
         double wx = x, wy = 0.0; stepCoords(frame, x, wx, wy);   // the crossing coordinates, as the shadow's own step takes them
-        const float px = camModel.step(cs, x, &zoom, nullptr, wx, supplyWorld ? wy : std::nan(""), live);
+        const float px = camModel.step(cs, x, &zoom, nullptr, wx, supplyWorld ? wy : std::nan(""), live, touched);
         Z.cam.l = px; Z.cam.b = 0.0; Z.cam.w = (double)(569.0f / zoom); Z.cam.h = (double)(320.0f / zoom);
         Z.cam.ok = !cs.uncertain; Z.cam.okY = false;
         if (cs.uncertain) ++camUncertain; else ++camCertain;
@@ -1466,8 +2181,9 @@ struct TrigLive {
     }
     // The second half of the model camera's tick, after the shadow's own step: under a follow Static Camera whose target a trigger moves the game's camera reads the target as this tick left it
     // (CamModel::resolveLive). The camera handed before the step was uncertain; the one placed here is what the next step's camera-locked Moves read.
-    long long camLiveSteps = 0, camLivePlaced = 0, camLiveYPlaced = 0;
+    std::atomic<long long> camLiveSteps{0}, camLivePlaced{0}, camLiveYPlaced{0};
     void camModelAfter(gdtrig::TrigShadow& Z, dp::gdcam::CamState& cs) {
+        if (cs.fedRead < Z.watchReach.size()) camFire(Z, cs);
         if (!cs.liveNeed && !cs.liveYNeed) return;
         ++camLiveSteps;
         dp::gdcam::CamLive lv;
@@ -1480,6 +2196,49 @@ struct TrigLive {
         if (placed) { c.l = (double)left; c.ok = true; ++camLivePlaced; --camUncertain; ++camCertain; }
         if (cs.cenYOk) { c.b = (double)cs.cenY - c.h * 0.5; c.okY = true; ++camLiveYPlaced; }
         if (placed || cs.cenYOk) Z.setStepCam(c);
+        if (cs.nPend && c.ok) { c.ok = false; Z.setStepCam(c); --camCertain; ++camUncertain; }   // (a camera trigger fired in this tick: the camera placed for it left that out)
+    }
+    // --shadowcamfire: the spawn-fired camera triggers this timeline's shadow has called since the last look go to its camera model
+    std::unordered_map<int, int> camFedByUid;   // uid -> CamModel::fedTrigs index
+    std::atomic<long long> camFed{0};
+    void camFire(gdtrig::TrigShadow& Z, dp::gdcam::CamState& cs) {
+        for (; cs.fedRead < Z.watchReach.size(); ++cs.fedRead) {
+            const auto it = camFedByUid.find(Z.watchReach[cs.fedRead].second);
+            if (it != camFedByUid.end()) { camModel.fed(cs, it->second); ++camFed; }
+        }
+        if (cs.nPend && Z.cam.ok) { gdtrig::Cam c = Z.cam; c.ok = false; Z.setStepCam(c); --camCertain; ++camUncertain; }
+    }
+    // --shadowcamfire: which of the level's spawn-fired camera triggers the shadow sees every call of. The level string's trigger is matched to the dumped object by id and place (the one object there; a place
+    // two triggers share stays unknown)
+    void camWatch(gdtrig::TrigShadow& S, const std::string& dir) {
+        camFedByUid.clear();
+        if (!dp::g_shadowCamFire || !camModelOn || camModel.spawnCams.empty()) return;
+        std::vector<std::vector<int>> at(camModel.spawnCams.size());
+        std::ifstream f(dir + "/objrects.txt");
+        std::string line;
+        std::getline(f, line);
+        std::map<std::string, size_t> col;
+        { const auto head = gdtrig::tsSplit(gdtrig::tsTrim(line), ','); for (size_t i = 0; i < head.size(); ++i) col[head[i]] = i; }
+        if (col.count("id") && col.count("cx") && col.count("cy") && col.count("uid")) {
+            const size_t need = std::max({col["id"], col["cx"], col["cy"], col["uid"]});
+            while (std::getline(f, line)) {
+                const auto c = gdtrig::tsSplit(gdtrig::tsTrim(line), ',');
+                if (c.size() <= need) continue;
+                const int id = std::atoi(c[col["id"]].c_str());
+                if (id != 1913 && id != 1914 && id != 1916 && id != 1935 && id != 2062 && id != 2900) continue;
+                const double x = std::atof(c[col["cx"]].c_str()), y = std::atof(c[col["cy"]].c_str());
+                for (size_t k = 0; k < at.size(); ++k) { const auto& w = camModel.spawnCams[k]; if (w.id == id && std::fabs(w.x - x) < 0.01 && std::fabs(w.y - y) < 0.01) at[k].push_back(std::atoi(c[col["uid"]].c_str())); }
+            }
+        }
+        std::vector<int> fed;
+        for (size_t k = 0; k < at.size(); ++k) {
+            if (at[k].size() != 1 || !S.spawnSeen(at[k][0])) continue;
+            camFedByUid[at[k][0]] = (int)k; S.watchSpawn(at[k][0], camModel.spawnCams[k].multi); fed.push_back((int)k);
+        }
+        camModel.setFed(fed);
+        std::printf("shadowcamfire: %zu of %zu spawn-fired camera trigger(s) are received from the shadow:", fed.size(), at.size());
+        for (const auto& kv : camFedByUid) std::printf(" %d:%d@%.0f", kv.first, camModel.spawnCams[(size_t)kv.second].id, camModel.spawnCams[(size_t)kv.second].x);
+        std::printf("; the camera X is unknown from x %.1f\n", camModel.unknownMinX);
     }
     struct CamT { double x, y, zoom; };
     std::map<long long, CamT> camTrace;
@@ -1526,9 +2285,10 @@ struct TrigLive {
         if (taken) S.rng_ = g_anchorRng;
     }
     void replayInto(gdtrig::TrigShadow& S, const Pending& p, dp::gdcam::CamState* cs = nullptr) {
+        if (cs && !camTouchBox.empty() && lastT > 1 && ((!replay && !events) || g_xTrack.empty())) cs->touchLatch = true;   // --camtouchrot: no rows to say what the path before this layer touched
         if (!replay && !events) return;
         // The touch triggers the attempt had entered before the anchor (--touchentered uid:tick) that the model keeps no box for -- a trigger whose chain moves only things with a recording, which the model reads
-        // from the record -- are not in boxUid, so no latch bit tells the shadow of them and the replay never fired them: an Area Move entered at tick 2620 (c139771614 uid 19878, the Area under the block 12693)
+        // from the record -- are not in boxUid, so no latch bit tells the shadow of them and the replay never fired them: an Area Move entered at tick 2620 (c<custom> uid 19878, the Area under the block 12693)
         // stood unfired, and the block the game moves 1 px by tick 4936 stayed where the level has it (the spider pad's teleport then landed 1.09 px low). Each of them is told to the replay at its entry tick,
         // as a box's call is (fireB + evShift), when the shadow models it.
         if (events && g_touchEnteredGiven) {
@@ -1539,6 +2299,22 @@ struct TrigLive {
                 ++evEnteredGiven;
             }
         }
+        // --evpre: the rings and pads fired before the anchor are in no state's event chain (the anchor's State::evgate is 0), so their listeners are told here, one firing at a time; the shadow's own
+        // once-a-step stamp per (event, key) holds as in the game (gameEventTriggered)
+        if (events && g_evRaisedGiven) {   // --evraised: the events the game itself raised, in its order; the firings of --evpre are among their sources
+            for (const auto& f : g_evRaised)
+                if (f.second < g_evPreAnchor && gdev::evListened(f.first)) { S.addGameEvent(f.second + 1, f.first); ++evRaisedFiled; }
+        } else if (events && !g_evPre.empty()) {
+            for (const auto& f : g_evPre) {
+                if (f.second >= g_evPreAnchor) continue;
+                const Obj* o = shadowObjByUid(f.first, 0);
+                if (!o) { ++evPreUnknown; continue; }
+                int e[2];
+                gdev::eventsOfFiring((int)o->type, e);
+                for (const int ev : e)
+                    if (gdev::evListened(ev)) { S.addGameEvent(f.second + 1, ev); ++evPreGiven; }
+            }
+        }
         feed(S, p, 0, true);
         if (g_xTrack.empty()) { ++evNoTrack; return; }
         const auto r0 = Clock::now();
@@ -1547,15 +2323,23 @@ struct TrigLive {
         bool dbgDone = false;
         long long lastDone = -1; size_t lastK = (size_t)-1;
         const bool worldRows = supplyWorld && g_xTrackW.size() == g_xTrack.size();   // --trigshadowworld: the track's rows have the world x, y and frame
+        uint8_t collPrev = 0;   // --collevent: up to the call's anchor no state looked: the contacts are taken from the rows that hold the world y (frame 0), the box from the track's rotation and mini columns
         size_t xi = 0;
         struct RandLogScope { RandLogScope() { gdtrig::g_randLogReplay = true; } ~RandLogScope() { gdtrig::g_randLogReplay = false; } } randLogScope;   // --trigshadowrandlog: the draws of this replay
         for (const auto& kv : g_xTrack) {
             const size_t k = xi++;
             if (kv.first >= lastT) break;
+            if (cs && camModelOn && !camTouchBox.empty()) { if (g_xTrackW.size() == g_xTrack.size()) camTouchRow(*cs, g_xTrackW[k][0], g_xTrackW[k][1]); else camTouchRange(*cs, kv.second, 0, false); }
             if (cs && camModelOn) camModelStep(S, *cs, kv.second); else setCamAt(S, kv.first);
             if (worldRows) S.step(kv.first, g_xTrackW[k][0], g_xTrackW[k][1]); else
             S.step(kv.first, kv.second, 0.0);
             if (cs && camModelOn) camModelAfter(S, *cs);
+            if (gdev::g_collFed && kv.first <= gdev::g_collAnchorT && worldRows && (int)g_xTrackW[k][2] == 0) {
+                const bool turned = k < g_xTrackRot.size();   // (a track without prot / pmini: the unturned full-size box)
+                const uint8_t now = collBitsIn(S, g_xTrackW[k][0], g_xTrackW[k][1], turned ? gdev::collHalf(g_xTrackRot[k].second ? 0.6 : 1.0, (double)g_xTrackRot[k].first) : 15.0, collPrev);
+                for (size_t sl = 0; sl < gdev::g_collIds.size(); ++sl) if ((now ^ collPrev) & (1u << sl)) S.playerContactLate(gdev::g_collIds[sl], (now & (1u << sl)) != 0);
+                collPrev = now;
+            }
             lastDone = kv.first; lastK = k;
             ++evReplaySteps;
             if (dbgUid && !dbgDone && dbgIt != S.byUid.end()) {
@@ -1569,6 +2353,7 @@ struct TrigLive {
             for (auto it = seenX.upper_bound(lastDone); it != seenX.end() && it->first < lastT; ++it) {
                 double x = it->second.front().second;
                 for (const auto& e : it->second) if (e.first == p.dx) { x = e.second; break; }
+                if (cs && camModelOn) camTouchRange(*cs, x, p.frame, false);
                 if (cs && camModelOn) camModelStep(S, *cs, x); else setCamAt(S, it->first);
                 S.step(it->first, x, 0.0);
                 if (cs && camModelOn) camModelAfter(S, *cs);
@@ -1590,14 +2375,17 @@ struct TrigLive {
                 for (long long t = lastDone + 1; t < lastT; ++t) {
                     const double f = (double)(t - lastDone) / (double)(lastT - lastDone);
                     const double x = xl + (p.x - xl) * f, wx = xl0 + (p.x - xl0) * f;
+                    if (cs && camModelOn) camTouchRange(*cs, x, p.frame, false);
                     if (cs && camModelOn) camModelStep(S, *cs, x); else setCamAt(S, t);
                     if (worldRows) S.step(t, wx, yl); else S.step(t, x, 0.0);
                     if (cs && camModelOn) camModelAfter(S, *cs);
                     ++evReplaySteps; ++gapSteps;
                 }
                 ++gapReplays;
+                lastDone = lastT - 1;
             }
         }
+        if (cs && !camTouchBox.empty() && lastDone + 1 < lastT && lastT > 1) cs->touchLatch = true;   // --camtouchrot: ticks before the layer that nothing walked
         ++evReplays;
         evReplayMs += std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
     }
@@ -1612,33 +2400,89 @@ struct TrigLive {
     // 48849.6602 on the call above, the walk's being the state's float). load() and resetLevel() drop it: a call's inputs are not the next call's.
     // It also holds the level's shadow it was replayed from (of): a call that came without --trigshadowlive does not pass load(), and this object lives across the levels of a session, so a kept replay is
     // only taken while ase is that same object. Holding it keeps the object alive, so another level's shadow cannot stand at its address.
-    struct ReplayMemo { bool have = false; long long t = -1; uint64_t bits = 0, evg = 0; uint16_t fb[kTouchBits] = {}; double x = 0; int frame = 0; bool gap = false; std::shared_ptr<const gdtrig::TrigShadow> sh; std::shared_ptr<gdtrig::TrigShadow> of; dp::gdcam::CamState cam; };   // gap: the replay walked the gap, so it read x
+    struct ReplayMemo { bool have = false; long long t = -1; uint64_t bits = 0, evg = 0; uint32_t btn = 0; uint16_t fb[kTouchBits] = {}; double x = 0; int frame = 0; bool gap = false; std::shared_ptr<const gdtrig::TrigShadow> sh; std::shared_ptr<gdtrig::TrigShadow> of; dp::gdcam::CamState cam; long long ladder = 0; size_t track = 0; int search = 1; };   // gap: the replay walked the gap, so it read x. --replaykeep: the ladder it was kept for (0: this search only), the x track's rows, and search = 0 once a later search began
     ReplayMemo replayMemo;
-    long long replayReused = 0;
+    long long replayReused = 0, replayKept = 0;
     std::shared_ptr<gdtrig::TrigShadow> freshTimeline(const Pending& p, dp::gdcam::CamState& cam) {
         static const bool diag = std::getenv("TSEV_UID") != nullptr || std::getenv("TSEV_DBG") != nullptr;   // read once
         const bool keep = !xcont && !diag && gdtrig::g_randLogFile.empty();
         ReplayMemo& M = replayMemo;
-        if (keep && M.have && M.of == base && M.t == lastT && M.bits == p.bits && M.evg == p.evg && M.frame == p.frame && (!M.gap || std::memcmp(&M.x, &p.x, sizeof(double)) == 0) && std::memcmp(M.fb, p.fb, sizeof M.fb) == 0) {
-            ++replayReused; cam = M.cam;
+        if (keep && M.have && M.of == base && M.t == lastT && M.bits == p.bits && M.btn == p.btn && M.evg == p.evg && M.frame == p.frame && (!M.gap || std::memcmp(&M.x, &p.x, sizeof(double)) == 0) && std::memcmp(M.fb, p.fb, sizeof M.fb) == 0
+            && (M.search != 0 || (dp::g_replayKeep && M.track == g_xTrack.size()))) {
+            if (M.search == 0 && dp::g_replayKeepCheck) {
+                std::shared_ptr<gdtrig::TrigShadow> r = std::make_shared<gdtrig::TrigShadow>(*base);
+                dp::gdcam::CamState rc = cam;
+                replayInto(*r, p, &rc);
+                const gdtrig::Hash2 a = r->contentHash(), b = M.sh->contentHash(), at = r->trackHash(), bt = std::const_pointer_cast<gdtrig::TrigShadow>(M.sh)->trackHash();
+                const bool same = a == b && at == bt && r->dynHash() == M.sh->dynHash() && r->rng_ == M.sh->rng_ && dp::gdcam::camSame(rc, M.cam);
+                std::printf("replaykeepcheck: layer %lld %s\n", (long long)lastT, same ? "same" : "MISMATCH");
+            }
+            ++replayReused; if (M.search == 0) ++replayKept; cam = M.cam;
             return std::make_shared<gdtrig::TrigShadow>(*M.sh);
         }
         std::shared_ptr<gdtrig::TrigShadow> m = std::make_shared<gdtrig::TrigShadow>(*base);
         const long long gap0 = gapReplays;
         replayInto(*m, p, &cam);
-        if (keep && !M.have) {
-            M.have = true; M.gap = gapReplays != gap0; M.t = lastT; M.bits = p.bits; M.evg = p.evg; M.frame = p.frame; M.x = p.x; std::memcpy(M.fb, p.fb, sizeof M.fb);
+        if (keep && (!M.have || M.search == 0)) {
+            M.have = true; M.gap = gapReplays != gap0; M.t = lastT; M.bits = p.bits; M.btn = p.btn; M.evg = p.evg; M.frame = p.frame; M.x = p.x; std::memcpy(M.fb, p.fb, sizeof M.fb);
             M.sh = std::make_shared<const gdtrig::TrigShadow>(*m); M.of = base; M.cam = cam;
+            M.ladder = dp::g_replayKeep ? dp::g_ladderSerial : 0; M.track = g_xTrack.size(); M.search = 1;
         }
         return m;
     }
 
     // --trigsupply-group: this group's timeline, stepped NOW (at group()): a copy of the parent's (or a fresh one, replayed), the touch Events it is owed, its place before the step for the supplied uids, the step, its place
     // after. endLayer then leaves it alone. Always a copy: the claim count that lets a last claimant take the parent over is not known yet, and the supplied-group arm is a measurement.
-    double nowCopyMs = 0, nowFillMs = 0, nowStepMs = 0, nowTailMs = 0;   // stepNow's parts (a report): the timeline copy / take-over + feed, the supply table, the step, the rest
+    double nowCopyMs = 0, nowFillMs = 0, nowStepMs = 0, nowTailMs = 0;
+    double nowFeedMs = 0, nowTakeMs = 0, nowCopyOnlyMs = 0, nowFreshMs = 0, nowCamMs = 0, nowStepProperMs = 0, nowEvScanMs = 0, nowStoreMs = 0;   // T221: stepNow's parts split further (print only)   // stepNow's parts (a report): the timeline copy / take-over + feed, the supply table, the step, the rest
     // SUPHASH_OUT=FILE (env, read once; observation only): one line per supplied group step -- "layer, the number of supplied values, a hash of every value the supply hands the search for this group (the
     // place after and before the step, the on/off, the scale, and the Teleports / Gravity triggers fired)", and on every 64th layer the timeline's own dynHash as well. Two builds that store the timeline
     // differently are held against each other with it: the layer digest only sees the supply through what the states did with it. (The line's form is gd-04's, 2026-11-17.)
+    // (DP_GROUPCENSUS, print only) a hash of what the current group's supply hands its states: every supplied mover's places, scales and on / off, and the step's Teleport and Gravity fires.
+    uint64_t supHashOfCurrent() const {
+        uint64_t h = 1469598103934665603ULL;
+        auto mixb = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+        auto bitsOf = [](double d) { uint64_t u; std::memcpy(&u, &d, sizeof u); return u; };
+        for (size_t i = 0; i < supObj.size(); ++i) {
+            SupVal v; const bool ok = supVal(i, v);
+            mixb((uint64_t)(ok ? 1 : 0));
+            if (!ok) continue;
+            mixb(bitsOf(v.x)); mixb(bitsOf(v.y)); mixb(bitsOf(v.px)); mixb(bitsOf(v.py)); mixb(bitsOf((double)v.sx)); mixb(bitsOf((double)v.sy)); mixb(v.pon ? 1u : 0u);
+        }
+        mixb(0x7470ULL); for (int u : tpCur()) mixb((uint64_t)(uint32_t)u);
+        mixb(0x6772ULL); for (int u : gravCur()) mixb((uint64_t)(uint32_t)u);
+        return h;
+    }
+    // --evorderkey (game_event.hpp): the digest of a chain's events in order (Tap presses left out, as evKey does), with the step of an event whose effect can still depend on it at layer t: one that is
+    // not tick-free (evTicks -1, or not in the table: the shadow was not built, a contact token) or whose window is open. Kept per chain until the next window closes.
+    struct EvOrd { long long from = 0, until = -1; uint64_t h = 0; };
+    std::unordered_map<uint64_t, EvOrd> evOrdMemo;
+    uint64_t evOrderDigest(uint64_t evgate, long long t) {
+        const auto m = evOrdMemo.find(evgate);
+        if (m != evOrdMemo.end() && t >= m->second.from && t <= m->second.until) return m->second.h;
+        std::vector<std::pair<long long, int>> seq;
+        uint64_t root = 0;   // the digest below the oldest node held, 0 where the walk reached the start: older nodes may be gone (a layer resumed after the chains were reset), and then two histories differ only there
+        { std::lock_guard<std::mutex> lk(gdev::g_evChainMu); std::vector<const gdev::EvNode*> ns; for (uint64_t d = evgate; d;) { const auto it = gdev::g_evChain.find(d); if (it == gdev::g_evChain.end()) break; ns.push_back(&it->second); d = it->second.prev; }
+          for (size_t i = ns.size(); i-- > 0;) for (const int e : ns[i]->events) if (!gdev::isTapTok(e)) seq.push_back({ns[i]->step, e});
+          root = ns.empty() ? evgate : ns.back()->prev; }
+        EvOrd o; o.from = t; o.until = std::numeric_limits<long long>::max(); o.h = 0x4b32ULL;
+        if (root) o.h = crossMix(crossMix(o.h, 0x524f4f54ULL), root);
+        if (gdev::g_evOrderBreak == 1) seq.clear();   // (DP_EVORDERBREAK, a test only: the check's positive control, the digest then ignores the events)
+        long long prevStep = std::numeric_limits<long long>::min();
+        for (const auto& pr : seq) {
+            // which events share a step stays in the key: the timeline runs an (event, key) once a step (TrigShadow::raiseEvent), so twice in one step is not twice in two
+            o.h = crossMix(o.h, pr.first != prevStep ? 0x53544550ULL : 0x53414d45ULL);
+            prevStep = pr.first;
+            const auto w = evTicks.find(pr.second);
+            const bool free = w != evTicks.end() && w->second >= 0, open = free && t - pr.first <= w->second + 1;
+            o.h = crossMix(o.h, (uint64_t)(uint32_t)pr.second);
+            if ((!free || open) && gdev::g_evOrderBreak != 3) o.h = crossMix(o.h, (uint64_t)pr.first);
+            if (open) o.until = std::min(o.until, pr.first + w->second + 1);
+        }
+        evOrdMemo[evgate] = o;
+        return o.h;
+    }
+    std::map<int, long long> evTicks;   // (DP_GROUPCENSUS) listened event -> its window in ticks, -1 = its tick is kept
     void supHashLine(const gdtrig::TrigShadow& m) {
         static std::FILE* const f = [] { const char* e = std::getenv("SUPHASH_OUT"); return (e && *e) ? std::fopen(e, "a") : nullptr; }();
         if (!f) return;
@@ -1706,95 +2550,300 @@ struct TrigLive {
     // the first group's by the same argument). Two Lines then hold one timeline, so neither may be stepped in place by a group of the next layer (Line::shared: the take-overs below copy instead).
     // Groups come to share a parent object when a key splits (the new key starts from a copy of an existing Line) and stay together for as long as their inputs agree.
     bool shareSteps = false;
-    struct StepMemo { Line* line = nullptr; const gdtrig::TrigShadow* parentSh = nullptr; uint64_t owed = 0, evg = 0, evtold = 0; double x = 0, wy = 0, wx = 0; int frame = 0; gdtrig::CowPages<gdtrig::ObjState> pre; std::vector<int> tp, grav; bool anyBlind = false; };
+    struct StepMemo { std::shared_ptr<const gdtrig::CowPages<gdtrig::ObjState>> preP; bool camTouch = false; dp::gdcam::CamState pcam; FedEvents fed; Line* line = nullptr; const gdtrig::TrigShadow* parentSh = nullptr; uint64_t owed = 0, evg = 0, evtold = 0; double x = 0, wy = 0, wx = 0; int frame = 0; gdtrig::CowPages<gdtrig::ObjState> pre; std::vector<int> tp, grav; bool anyBlind = false; };
     std::unordered_map<uint64_t, StepMemo> stepMemo;   // this layer's steps by (parent timeline, owed calls, inputs)
-    long long sharedSteps = 0;
-    void stepNow(Pending& p) {
-        const auto tA = Clock::now();
+    long long sharedSteps = 0, memoStores = 0;   // (memoStores: T221, print only)
+    // One group's step in three parts. The serial path runs them one after another (stepNow). --grouppar plans every group of a layer in order, makes the steps on the search's threads and
+    // commits them in the same order (batchRun): what a plan or a commit reads and writes of TrigLive is touched by one thread only; a compute writes its task, its own timeline and atomic counters.
+    struct StepTask {
+        size_t pi = 0;                 // (the group's index in pend)
+        bool mayShare = false, follower = false, sample = false;
+        uint64_t owedNow = 0, mkey = 0; double wx0 = 0.0, wy0 = 0.0; FedEvents fedNow;
+        const gdtrig::TrigShadow* parentSh = nullptr;
+        int how = 0;                   // 1 a timeline taken over, 2 copied, 3 fresh
+        std::shared_ptr<gdtrig::TrigShadow> m, source;   // source: --groupparcheck's copy of a parent that a take-over changes
+        Line L; std::shared_ptr<const Objs> preP; Objs pre; std::vector<int> tp, grav; bool anyBlind = false;
+        bool wantHash = false; gdtrig::Hash2 content, track, preHash;
+        double feedMs = 0, takeMs = 0, copyOnlyMs = 0, freshMs = 0, camMs = 0, stepProperMs = 0, pagesUs = 0, spawnUs = 0; long long census[5] = {};
+        Clock::time_point tA, tB, tC;
+    };
+    void stepKey(Pending& p, StepTask& T) {
+        T.tA = Clock::now();
         double wx0 = p.x, wy0 = 0.0; stepCoords(p.frame, p.x, wx0, wy0);
         if (supplyWorld && p.frame == 0 && std::isfinite(p.wy)) wy0 = p.wy;   // a live group has no world y (many states): the crossing reads 0 as before (T63 had it WAIT: lv22 search stalled); only the walk's one state hands its y
         if (supplyWorld && (p.frame & 1) && std::isfinite(p.wx)) wx0 = p.wx;   // a turned frame (1 / 3): the walk's one state hands its world x; a live group's is not known and reads 0 as before (T89)
-        const bool mayShare = shareSteps && p.parent && p.parent->sh && !singlePath;
-        const uint64_t owedNow = (mayShare && events) ? (p.bits & ~p.parent->told) : 0;
-        uint64_t mkey = 0;
-        if (mayShare) {
-            gdtrig::Hash2 h; h.add((uint64_t)(uintptr_t)p.parent->sh.get()); h.add(owedNow); h.add(p.evg); h.add(p.parent->evtold); h.addD(p.x); h.addD(wy0); h.addD(wx0); h.add((uint64_t)(uint32_t)p.frame);
-            mkey = h.a ^ (h.b * 0x9e3779b97f4a7c15ULL);
-            const auto it = stepMemo.find(mkey);
-            if (it != stepMemo.end() && it->second.parentSh == p.parent->sh.get() && it->second.owed == owedNow && it->second.evg == p.evg && it->second.evtold == p.parent->evtold && it->second.frame == p.frame
-                && std::memcmp(&it->second.x, &p.x, sizeof(double)) == 0 && std::memcmp(&it->second.wy, &wy0, sizeof(double)) == 0 && std::memcmp(&it->second.wx, &wx0, sizeof(double)) == 0) {
-                StepMemo& M = it->second;
-                Line L; L.sh = M.line->sh; L.x = p.x; L.told = p.bits; L.evtold = p.evg; for (int b = 0; b < kTouchBits; ++b) L.fb[b] = p.fb[b];
-                L.cam = M.line->cam; L.shared = true; M.line->shared = true;
-                supCur = L.sh; supPre = M.pre;
-                tpFires_ = M.tp; tpFiresTick_ = lastT; gravFires_ = M.grav; gravFiresTick_ = lastT;
-                if (M.anyBlind) ++supCamBlind;
-                supHashLine(*L.sh);
-                p.sh = L.sh; p.stepped = true;
-                cur[p.key] = std::move(L);
-                ++supGroupsDone; ++sharedSteps;
-                nowCopyMs += std::chrono::duration<double, std::milli>(Clock::now() - tA).count();
-                return;
-            }
+        T.wx0 = wx0; T.wy0 = wy0;
+        T.parentSh = p.parent ? p.parent->sh.get() : nullptr;
+        T.mayShare = shareSteps && (!g_noStepMemo || g_worldMerge) && p.parent && p.parent->sh && !singlePath && !gdev::g_evCanonCheck;
+        T.owedNow = (T.mayShare && events) ? (p.bits & ~p.parent->told) : 0;
+        if (T.mayShare) {
+            if (g_worldMerge && !g_wmNoEvg) T.fedNow = fedEvents(*p.parent->sh, p.evg, p.parent->evtold);
+            gdtrig::Hash2 h; h.add((uint64_t)(uintptr_t)p.parent->sh.get()); h.add(T.owedNow); if (!g_worldMerge) { h.add(p.evg); h.add(p.parent->evtold); } else { h.add((uint64_t)T.fedNow.size()); for (const auto& n : T.fedNow) { h.add((uint64_t)n.first); h.add((uint64_t)n.second.size()); for (int e : n.second) h.add((uint64_t)(uint32_t)e); } } h.addD(p.x); h.addD(wy0); h.addD(wx0); h.add((uint64_t)(uint32_t)p.frame); if (p.camTouch) h.add(0x63746368ULL);
+            T.mkey = h.a ^ (h.b * 0x9e3779b97f4a7c15ULL);
         }
+    }
+    // the memo's entry for this task's key, if it is this group's step
+    StepMemo* memoFor(Pending& p, StepTask& T) {
+        if (!T.mayShare) return nullptr;
+        const auto it = stepMemo.find(T.mkey);
+        const double wy0 = T.wy0, wx0 = T.wx0; const uint64_t owedNow = T.owedNow; const FedEvents& fedNow = T.fedNow;
+        if (it != stepMemo.end() && it->second.parentSh == p.parent->sh.get() && it->second.owed == owedNow && (g_worldMerge ? (g_wmNoEvg || it->second.fed == fedNow) : (it->second.evg == p.evg && it->second.evtold == p.parent->evtold)) && it->second.frame == p.frame && it->second.camTouch == p.camTouch
+            && std::memcmp(&it->second.x, &p.x, sizeof(double)) == 0 && std::memcmp(&it->second.wy, &wy0, sizeof(double)) == 0 && std::memcmp(&it->second.wx, &wx0, sizeof(double)) == 0
+            && (!g_worldMerge || g_wmNoCam || dp::gdcam::camSame(it->second.pcam, p.parent->cam))) return &it->second;   // (--worldmerge: two lines may hold one object with different camera states)
+        return nullptr;
+    }
+    void stepShared(Pending& p, StepTask& T, StepMemo& M) {
+        const auto tA = T.tA; const double wx0 = T.wx0, wy0 = T.wy0;
+        Line L; L.sh = M.line->sh; L.x = p.x; L.told = p.bits; L.evtold = p.evg; for (int b = 0; b < kTouchBits; ++b) L.fb[b] = p.fb[b];
+        L.cam = M.line->cam; L.camTouch = p.camTouch; L.shared = true; M.line->shared = true;
+        supCur = L.sh; { const PpClock c(g_phaseProf ? &g_ppPreCopy[2] : nullptr); supPreP = M.preP; if (!supPreP) supPre = M.pre; }
+        tpFires_ = M.tp; tpFiresTick_ = lastT; gravFires_ = M.grav; gravFiresTick_ = lastT;
+        if (M.anyBlind) ++supCamBlind;
+        supHashLine(*L.sh);
+        p.sh = L.sh; p.stepped = true;
+        { Line& kept = (cur[p.key] = std::move(L)); if (g_worldMergeCheck) wmVerify(p, kept, wx0, wy0, true, tpFires_, gravFires_); }
+        ++supGroupsDone; ++sharedSteps;
+        nowCopyMs += std::chrono::duration<double, std::milli>(Clock::now() - tA).count();
+    }
+    void stepChoose(Pending& p, StepTask& T) {
+        if (!p.parent) { ++fresh; T.how = 3; }
+        else if (layerTake && p.parentNamed && !p.parent->taken && !p.parent->shared) { p.parent->taken = true; ++moves; T.how = 1; }   // --trigsupplytake: this key's parent has no other claimant this layer
+        else if (singlePath && pend.size() == 1 && !p.parent->taken && !p.parent->shared) { p.parent->taken = true; layerMoved = true; ++moves; T.how = 1; }   // --replay: one group a tick on one path, nobody else wants the parent
+        else { ++copies; T.how = 2; T.sample = (copies & 63) == 0; }
+    }
+    void stepCompute(Pending& p, StepTask& T, Objs& preInto) {
         std::shared_ptr<gdtrig::TrigShadow> m;
         dp::gdcam::CamState freshCam;   // --trigshadowopts cammodel: a parentless timeline's camera after its replay
-        const gdtrig::TrigShadow* const parentShPtr = p.parent ? p.parent->sh.get() : nullptr;
-        if (!p.parent) { m = freshTimeline(p, freshCam); ++fresh; anchorRngCheck(*m); }
-        else if (layerTake && p.parentNamed && !p.parent->taken && !p.parent->shared) { m = p.parent->sh; p.parent->taken = true; ++moves; feed(*m, p, p.parent->told); }   // --trigsupplytake: this key's parent has no other claimant this layer
-        else if (singlePath && pend.size() == 1 && !p.parent->taken && !p.parent->shared) { m = p.parent->sh; p.parent->taken = true; layerMoved = true; ++moves; feed(*m, p, p.parent->told); }   // --replay: one group a tick on one path, nobody else wants the parent
-        else { m = std::make_shared<gdtrig::TrigShadow>(*p.parent->sh); ++copies; feed(*m, p, p.parent->told); }
-        const auto tB = Clock::now();
-        supPre.assignNear(m->objs);   // the objects before this group's step (shares the pages; the step clones the ones it writes)
-        supCur = m;
-        const auto tC = Clock::now();
-        Line L; L.sh = m; L.x = p.x; L.told = p.bits; L.evtold = p.evg; for (int b = 0; b < kTouchBits; ++b) L.fb[b] = p.fb[b];   // the order of endLayer's step loop: camera at the tick, camera model, then the step (after feed)
+        const double wx0 = T.wx0, wy0 = T.wy0;
+        const auto tS = Clock::now();
+        const auto fed = [&](gdtrig::TrigShadow& Z) { const auto fA = Clock::now(); feed(Z, p, p.parent->told); T.feedMs += std::chrono::duration<double, std::milli>(Clock::now() - fA).count(); };
+        if (T.how == 3) { m = freshTimeline(p, freshCam); anchorRngCheck(*m); }
+        else if (T.how == 1) { m = p.parent->sh; fed(*m); }
+        else { m = std::make_shared<gdtrig::TrigShadow>(T.source ? *T.source : *p.parent->sh); { if (T.sample) { const auto sA = Clock::now(); { gdtrig::CowPages<gdtrig::ObjState> tmpPages = m->objs; (void)tmpPages; } const auto sB = Clock::now(); { auto f1 = m->spawnFires; auto f2 = m->spawnReach; (void)f1; (void)f2; } const auto sC = Clock::now(); T.pagesUs = std::chrono::duration<double, std::micro>(sB - sA).count(); T.spawnUs = std::chrono::duration<double, std::micro>(sC - sB).count(); m->copyCensus(T.census); } } fed(*m); }
+        T.tB = Clock::now();
+        { const double chainMs = std::chrono::duration<double, std::milli>(T.tB - tS).count() - T.feedMs; (T.how == 1 ? T.takeMs : T.how == 2 ? T.copyOnlyMs : T.freshMs) += chainMs; }
+        { const PpClock c(g_phaseProf && !batchParallel ? &g_ppPreCopy[4] : nullptr); if (g_preShare && shareSteps) T.preP = std::make_shared<const Objs>(m->objs); else { T.preP.reset(); preInto.assignNear(m->objs); } }   // the objects before this group's step (shares the pages; the step clones the ones it writes)
+        T.m = m;
+        T.tC = Clock::now();
+        Line& L = T.L; L = Line{}; L.sh = m; L.x = p.x; L.told = p.bits; L.evtold = p.evg; for (int b = 0; b < kTouchBits; ++b) L.fb[b] = p.fb[b];   // the order of endLayer's step loop: camera at the tick, camera model, then the step (after feed)
         setCamAt(*m, lastT);
-        if (camModelOn) { L.cam = p.parent ? p.parent->cam : freshCam; camModelStep(*m, L.cam, p.x, p.frame, &p.live); }
+        L.camTouch = p.camTouch;
+        if (camModelOn) { L.cam = p.parent ? p.parent->cam : freshCam; camModelStep(*m, L.cam, p.x, p.frame, &p.live, true, p.camTouch); }
+        const auto tK1 = Clock::now(); T.camMs = std::chrono::duration<double, std::milli>(tK1 - T.tC).count();
         { const double wx = wx0, wy = wy0;
           WsRow wr; const bool ws = worldStatOn(); if (ws) worldStatBefore(wr, *m, wx, wy);
           m->step(lastT, wx, wy);
+          T.stepProperMs = std::chrono::duration<double, std::milli>(Clock::now() - tK1).count();
           if (camModelOn) camModelAfter(*m, L.cam);
           if (ws) worldStatAfter(wr, *m); }
-        ++steps;
-        if (p.cross) {   // the x-crossing split's premise: the timeline has passed exactly the running triggers the group's members have crossed
-            ++crossSteps;
-            const size_t cq = std::min(m->chanCursor(0), crossRun.size() - 1);
-            const uint32_t has = crossRun[cq];
-            if (has != p.cross1) {
-                long long& n = has < p.cross1 ? crossShort : crossOver;
-                if (++n <= 6) std::printf("trigsupply: crosscheck layer %lld x %.4f: the group has crossed %u running trigger(s) (%u before the step), its timeline has passed %u (queue cursor %zu, active channel %d, vertical %d, parent %s)\n",
-                                          lastT, p.x, p.cross1, p.cross0, has, m->chanCursor(0), m->activeChan(), (int)m->travelsVertical(), !p.parent ? "none (replayed)" : p.parentNamed ? "named" : "guessed");
-            }
-        }
-        const auto tD = Clock::now();
+    }
+    // what a step leaves besides its timeline (the Teleport / Gravity fires, a supplied blind object), and the hashes the batching reads
+    void stepScan(Pending& p, StepTask& T, const Objs& preObjs) {
+        const std::shared_ptr<gdtrig::TrigShadow>& m = T.m;
         static const char* const tsupAll = std::getenv("TSUP_ALL");   // read once
         if (const char* da = tsupAll) {   // diagnosis: where this uid is in every group's timeline at every layer, supplied or not (first 40000 lines)
             static int shownAll = 0;
             const auto bi = m->byUid.find(std::atoi(da));
             if (bi != m->byUid.end() && shownAll < 40000) { ++shownAll; std::printf("tsall: layer %lld parent %s groupX %.4f uid y %.4f x %.4f\n", lastT, p.parent ? "yes" : "NONE", p.x, m->objs[bi->second].y, m->objs[bi->second].x); }
         }
-        bool anyBlind = false;
+        T.anyBlind = false;
         if (m->anyBlind())   // (only a timeline that has a blind object at all is walked for a supplied one)
-            for (size_t i = 0; i < supObj.size() && !anyBlind; ++i) if (supObj[i] >= 0 && m->objs[(size_t)supObj[i]].blind) anyBlind = true;
-        tpFires_.clear(); tpFiresTick_ = lastT;
-        for (auto ei = m->events.rbegin(); ei != m->events.rend() && ei->step == lastT; ++ei) tpFires_.push_back(ei->uid);   // newest first -> reverse to the firing order
-        std::reverse(tpFires_.begin(), tpFires_.end());
-        gravFires_.clear(); gravFiresTick_ = lastT;
-        for (auto gi = m->gravChanges.rbegin(); gi != m->gravChanges.rend() && gi->step == lastT; ++gi) gravFires_.push_back(gi->uid);
-        std::reverse(gravFires_.begin(), gravFires_.end());
-        if (anyBlind) ++supCamBlind;   // (a timeline with a blind object: the objects it stepped with an uncertain camera are not supplied, the rest are)
-        supHashLine(*m);
-        Line& stored = (cur[p.key] = std::move(L));
-        if (mayShare) {   // (this layer's later groups with the same parent object, owed calls and inputs take `stored`'s timeline)
-            StepMemo& M = stepMemo[mkey];
-            M.line = &stored; M.parentSh = parentShPtr; M.owed = owedNow; M.evg = p.evg; M.evtold = p.parent ? p.parent->evtold : 0; M.x = p.x; M.wy = wy0; M.wx = wx0; M.frame = p.frame; M.pre = supPre; M.tp = tpFires_; M.grav = gravFires_; M.anyBlind = anyBlind;
+            for (size_t i = 0; i < supObj.size() && !T.anyBlind; ++i) if (supObj[i] >= 0 && m->objs[(size_t)supObj[i]].blind) T.anyBlind = true;
+        stepFiresOf(*m, lastT, T.tp, T.grav);
+        if (T.wantHash) { T.content = m->contentHash(); T.track = m->trackHash(); T.preHash = gdtrig::TrigShadow::objsHash(T.preP ? *T.preP : preObjs); }
+    }
+    void stepCommit(Pending& p, StepTask& T) {
+        const std::shared_ptr<gdtrig::TrigShadow>& m = T.m;
+        const double wx0 = T.wx0, wy0 = T.wy0;
+        (T.how == 1 ? nowTakeMs : T.how == 2 ? nowCopyOnlyMs : nowFreshMs) += T.how == 1 ? T.takeMs : T.how == 2 ? T.copyOnlyMs : T.freshMs;
+        nowFeedMs += T.feedMs; nowCamMs += T.camMs; nowStepProperMs += T.stepProperMs;
+        if (T.sample) { copyPagesUs += T.pagesUs; copySpawnUs += T.spawnUs; ++copySampleN; ++copyCensusN; for (int q = 0; q < 5; ++q) { copyCensusSum[q] += T.census[q]; if (T.census[q] > copyCensusMax[q]) copyCensusMax[q] = T.census[q]; } }
+        ++steps;
+        if (p.cross) {   // the x-crossing split's premise: the timeline has passed exactly the running triggers the group's members have crossed
+            ++crossSteps;
+            const size_t cq = std::min(m->chanCursor(0), crossRun.size() - 1);
+            const uint32_t has = crossRun[cq];
+            if (has != p.cross1) {
+                std::atomic<long long>& n = has < p.cross1 ? crossShort : crossOver;
+                const long long now = ++n;
+                if (now <= 6) std::printf("trigsupply: crosscheck layer %lld x %.4f: the group has crossed %u running trigger(s) (%u before the step), its timeline has passed %u (queue cursor %zu, active channel %d, vertical %d, parent %s)\n",
+                                          lastT, p.x, p.cross1, p.cross0, has, m->chanCursor(0), m->activeChan(), (int)m->travelsVertical(), !p.parent ? "none (replayed)" : p.parentNamed ? "named" : "guessed");
+            }
         }
+        supCur = m;
+        supPreP = T.preP;
+        tpFires_ = T.tp; tpFiresTick_ = lastT;
+        gravFires_ = T.grav; gravFiresTick_ = lastT;
+        if (T.anyBlind) ++supCamBlind;   // (a timeline with a blind object: the objects it stepped with an uncertain camera are not supplied, the rest are)
+        const auto tF0 = Clock::now();
+        supHashLine(*m);
+        const auto tF1 = Clock::now(); nowEvScanMs += std::chrono::duration<double, std::milli>(tF1 - tF0).count();
+        Line& stored = (cur[p.key] = std::move(T.L));
+        if (g_worldMergeCheck) wmVerify(p, stored, wx0, wy0, false, tpFires_, gravFires_);
+        if (gdev::g_evCanonCheck && !p.alts.empty()) evCanonVerify(p, *m, stored.cam, wx0, wy0);
+        const auto tM0 = Clock::now();
+        if (T.mayShare) ++memoStores;
+        if (T.mayShare) {   // (this layer's later groups with the same parent object, owed calls and inputs take `stored`'s timeline)
+            StepMemo& M = stepMemo[T.mkey];
+            if (g_worldMerge) { M.pcam = p.parent->cam; M.fed = std::move(T.fedNow); }
+            M.camTouch = p.camTouch; M.line = &stored; M.parentSh = T.parentSh; M.owed = T.owedNow; M.evg = p.evg; M.evtold = p.parent ? p.parent->evtold : 0; M.x = p.x; M.wy = wy0; M.wx = wx0; M.frame = p.frame; { const PpClock c(g_phaseProf ? &g_ppPreCopy[3] : nullptr); if (supPreP) M.preP = supPreP; else M.pre = supPre; } M.tp = tpFires_; M.grav = gravFires_; M.anyBlind = T.anyBlind;
+        }
+        nowMemoStoreMs += std::chrono::duration<double, std::milli>(Clock::now() - tM0).count();
         p.sh = m; p.stepped = true;
         ++supGroupsDone;
         const auto tE = Clock::now();
-        nowCopyMs += std::chrono::duration<double, std::milli>(tB - tA).count(); nowFillMs += std::chrono::duration<double, std::milli>(tC - tB).count();
-        nowStepMs += std::chrono::duration<double, std::milli>(tD - tC).count(); nowTailMs += std::chrono::duration<double, std::milli>(tE - tD).count();
+        nowStoreMs += std::chrono::duration<double, std::milli>(tE - tF1).count();
+        nowCopyMs += std::chrono::duration<double, std::milli>(T.tB - T.tA).count(); nowFillMs += std::chrono::duration<double, std::milli>(T.tC - T.tB).count();
+        nowStepMs += std::chrono::duration<double, std::milli>(tF0 - T.tC).count(); nowTailMs += std::chrono::duration<double, std::milli>(tE - tF0).count();
+    }
+    void stepNow(Pending& p) {
+        StepTask T;
+        stepKey(p, T);
+        if (StepMemo* M = memoFor(p, T)) { stepShared(p, T, *M); return; }
+        stepChoose(p, T);
+        stepCompute(p, T, supPre);
+        stepScan(p, T, supPre);
+        stepCommit(p, T);
+    }
+
+    // ---- --grouppar: the search hands every group of a layer to group() between batchBegin() and batchRun(); the steps are made then ----
+    bool batching = false, batchParallel = false;
+    std::vector<size_t> batchPend;
+    std::vector<View> batchViews;   // what each call of the batch left as the current group (view()), in the calls' order
+    std::unordered_map<const gdtrig::TrigShadow*, std::pair<gdtrig::Hash2, gdtrig::Hash2>> batchHash;   // timeline -> content, track
+    std::unordered_map<const Objs*, gdtrig::Hash2> batchPreHash;
+    long long gpBatches = 0, gpSteps = 0, gpFollow = 0, gpSerial = 0, gpChecked = 0, gpDiffer = 0;
+    bool batchAllowed() const {   // (a diagnostic that prints or counts inside a step, and the modes whose order the batch does not keep, stay serial)
+        static const bool diag = std::getenv("TSUP_ALL") || std::getenv("TSEV_DBG") || std::getenv("TSCAM_WHY") || std::getenv("SUPHASH_OUT") || std::getenv("TSLOCK");
+        return on && !diag && !singlePath && !gdev::g_evCanonCheck && !worldStatOn() && !gdtrig::g_randLogReplay && gdev::g_orbDbgUid < 0;
+    }
+    void batchBegin() { batching = true; batchPend.clear(); batchViews.clear(); batchHash.clear(); batchPreHash.clear(); }
+    void batchRun(dp::ThreadPool* pool) {
+        batching = false;
+        const size_t n = batchPend.size();
+        if (!n) return;
+        ++gpBatches;
+        std::vector<StepTask> Ts(n);
+        std::unordered_map<uint64_t, size_t> planned;
+        std::unordered_set<const Line*> taken, copied;
+        std::vector<size_t> work;
+        for (size_t k = 0; k < n; ++k) {
+            StepTask& T = Ts[k]; T.pi = batchPend[k]; Pending& p = pend[T.pi];
+            stepKey(p, T); T.wantHash = true;
+            if (T.mayShare) {   // a later group with an earlier one's key and inputs takes its step (memoFor, asked again at its commit)
+                const auto it = planned.find(T.mkey);
+                if (it != planned.end()) {
+                    const StepTask& A = Ts[it->second]; const Pending& a = pend[A.pi];
+                    if (A.parentSh == T.parentSh && A.owedNow == T.owedNow && (g_worldMerge ? (g_wmNoEvg || A.fedNow == T.fedNow) : (a.evg == p.evg && a.parent->evtold == p.parent->evtold)) && a.frame == p.frame && a.camTouch == p.camTouch
+                        && std::memcmp(&a.x, &p.x, sizeof(double)) == 0 && std::memcmp(&A.wy0, &T.wy0, sizeof(double)) == 0 && std::memcmp(&A.wx0, &T.wx0, sizeof(double)) == 0
+                        && (!g_worldMerge || g_wmNoCam || dp::gdcam::camSame(a.parent->cam, p.parent->cam))) { T.follower = true; continue; }
+                }
+                planned[T.mkey] = k;
+            }
+            stepChoose(p, T);
+            if (T.how == 1) taken.insert(p.parent); else if (T.how == 2) copied.insert(p.parent);
+        }
+        bool conflict = false;   // a timeline one group takes over and another copies: the serial order says which the copy sees
+        for (const Line* l : taken) conflict = conflict || copied.count(l) != 0;
+        for (size_t k = 0; k < n; ++k) if (!Ts[k].follower && Ts[k].how != 3) work.push_back(k);
+        const bool par = pool && !conflict && work.size() >= 2;
+        if (par) {
+            for (size_t k = 0; k < n; ++k) if (!Ts[k].follower && Ts[k].how == 3) { StepTask& T = Ts[k]; Pending& p = pend[T.pi]; stepCompute(p, T, T.pre); stepScan(p, T, T.pre); }   // (a replay of a parentless timeline writes shared things: one at a time, first)
+            if (g_groupParCheck) for (size_t k : work) { StepTask& T = Ts[k]; if (T.how == 1) T.source = std::make_shared<gdtrig::TrigShadow>(*pend[T.pi].parent->sh); }
+            batchParallel = true;
+            pool->parallelTasks(work.size(), [&](size_t w) {
+                StepTask& T = Ts[work[w]]; Pending& p = pend[T.pi];
+                std::shared_ptr<gdtrig::TrigShadow> keep; keep.swap(T.source);
+                stepCompute(p, T, T.pre);
+                if (g_groupParBreak && (w & 1)) T.m->cam.l += 0.001;
+                stepScan(p, T, T.pre);
+                T.source.swap(keep);
+            });
+            batchParallel = false;
+            if (g_groupParCheck) for (size_t k : work) {
+                StepTask& T = Ts[k]; Pending& p = pend[T.pi];
+                StepTask S; S.pi = T.pi; S.mayShare = T.mayShare; S.owedNow = T.owedNow; S.wx0 = T.wx0; S.wy0 = T.wy0; S.parentSh = T.parentSh; S.how = 2; S.source = T.source; S.wantHash = true;
+                stepCompute(p, S, S.pre); stepScan(p, S, S.pre);
+                ++gpChecked;
+                const char* why = S.m->worldDiff(*T.m);
+                if (!why && camModelOn && !dp::gdcam::camSame(S.L.cam, T.L.cam)) why = "the line's camera";
+                if (!why && (S.tp != T.tp || S.grav != T.grav || S.anyBlind != T.anyBlind)) why = "the step's fires";
+                if (!why && (!(S.content.a == T.content.a && S.content.b == T.content.b) || !(S.track.a == T.track.a && S.track.b == T.track.b) || !(S.preHash.a == T.preHash.a && S.preHash.b == T.preHash.b))) why = "a hash";
+                if (why && ++gpDiffer <= 20) std::printf("grouppar check: layer %lld group %zu: the parallel step differs from the serial one in %s\n", lastT, T.pi, why);
+            }
+        } else if (work.size() >= 2) ++gpSerial;
+        for (size_t k = 0; k < n; ++k) {
+            StepTask& T = Ts[k]; Pending& p = pend[T.pi];
+            if (T.follower) {
+                if (StepMemo* M = memoFor(p, T)) { T.tA = Clock::now(); stepShared(p, T, *M); ++gpFollow; }
+                else { stepChoose(p, T); stepCompute(p, T, T.pre); stepScan(p, T, T.pre); if (!T.preP) supPre = T.pre; batchNote(T); stepCommit(p, T); ++gpSteps; }
+            } else {
+                if (!par) { stepCompute(p, T, T.pre); stepScan(p, T, T.pre); }
+                if (!T.preP) supPre = std::move(T.pre);
+                batchNote(T); stepCommit(p, T); ++gpSteps;
+            }
+            View v = view(); v.pendIdx = (long long)T.pi;
+            if (g_worldMerge && v.cur) {   // (the search calls this right after the group's own call: before the next group's step is committed)
+                auto h = batchHash.find(v.cur.get());
+                if (h == batchHash.end()) h = batchHash.emplace(v.cur.get(), std::make_pair(v.cur->contentHash(), v.cur->trackHash())).first;
+                mergeWorld(v.pendIdx, h->second.first, h->second.second);
+            }
+            batchViews.push_back(std::move(v));
+        }
+    }
+    void batchNote(const StepTask& T) {
+        if (!T.wantHash) return;
+        batchHash.emplace(T.m.get(), std::make_pair(T.content, T.track));
+        if (T.preP) batchPreHash.emplace(T.preP.get(), T.preHash);
+    }
+
+    // --worldmerge (constants.hpp): the lines of this layer by their timeline's (content hash, track hash, last step tick). The search calls mergeWorld for each group it has hashed, right after its group():
+    // a line whose timeline is equal to an earlier line's takes that object, and both are marked shared (the next layer copies them instead of stepping them in place). This tick's own reads of the group
+    // (view(): the object, the Teleport / Gravity fires) stay on the object its own step made.
+    struct WmKey { uint64_t a, b, c, d; long long step; size_t watched; bool camTouch;   // (watched: the length of the list a line's camera model reads on from CamState::fedRead -- two timelines of one content may differ in it)
+                   bool operator==(const WmKey& o) const { return a == o.a && b == o.b && c == o.c && d == o.d && step == o.step && watched == o.watched && camTouch == o.camTouch; } };
+    struct WmKeyHash { size_t operator()(const WmKey& k) const { return (size_t)(k.a ^ (k.c * 0x9e3779b97f4a7c15ULL)); } };
+    std::unordered_map<WmKey, uint64_t, WmKeyHash> wmLayer;   // -> the key (in cur) of the first line that had it
+    long long wmMerged = 0, wmChecked = 0, wmViolations = 0, wmCollisions = 0;
+    void mergeWorld(long long pendIdx, const gdtrig::Hash2& content, const gdtrig::Hash2& track) {
+        if (pendIdx < 0 || (size_t)pendIdx >= pend.size() || !pend[(size_t)pendIdx].stepped) return;
+        const uint64_t key = pend[(size_t)pendIdx].key;
+        const auto li = cur.find(key);
+        if (li == cur.end() || !li->second.sh) return;
+        Line& L = li->second;
+        const auto in = wmLayer.emplace(WmKey{content.a, content.b, track.a, track.b, L.sh->lastStep(), L.sh->watchReach.size(), L.camTouch}, key);
+        if (in.second) return;
+        const auto fi = cur.find(in.first->second);
+        if (fi == cur.end() || !fi->second.sh || fi->second.sh == L.sh) return;
+        Line& F = fi->second;
+        if (g_worldMergeCheck) {
+            if (const char* why = L.sh->worldDiff(*F.sh)) { if (++wmCollisions <= 20) std::printf("worldmergecheck: layer %lld: two timelines with one key differ in %s\n", lastT, why); return; }
+            if (!L.orig) L.orig = L.sh;
+        }
+        L.sh = F.sh; L.shared = true; F.shared = true; ++wmMerged;
+    }
+    // --worldmergecheck: the step of this line's own timeline (the one it holds where nothing was ever shared with it), made again beside the production one and compared. `hit`: the production child is
+    // another group's (the memo).
+    void wmVerify(Pending& p, Line& child, double wx, double wy, bool hit, const std::vector<int>& tp, const std::vector<int>& grav) {
+        if (!p.parent) return;
+        const std::shared_ptr<gdtrig::TrigShadow> src = p.parent->orig ? p.parent->orig : (hit ? p.parent->sh : std::shared_ptr<gdtrig::TrigShadow>());
+        if (!src) return;
+        auto m = std::make_shared<gdtrig::TrigShadow>(*src);
+        feed(*m, p, p.parent->told);
+        setCamAt(*m, lastT);
+        dp::gdcam::CamState cs = p.parent->cam;
+        if (camModelOn) camModelStep(*m, cs, p.x, p.frame, &p.live, true, p.camTouch);
+        m->step(lastT, wx, wy);
+        if (camModelOn) camModelAfter(*m, cs);
+        ++wmChecked;
+        const char* why = child.sh->worldDiff(*m);
+        if (!why && camModelOn && !dp::gdcam::camSame(child.cam, cs)) why = "the line's camera";
+        std::vector<int> tp2, grav2;
+        stepFiresOf(*m, lastT, tp2, grav2);
+        if (!why && tp2 != tp) why = "the step's Teleport fires";
+        if (!why && grav2 != grav) why = "the step's Gravity fires";
+        if (why && ++wmViolations <= 20) std::printf("worldmergecheck: layer %lld (%s): the line's own step differs in %s\n", lastT, hit ? "shared step" : "stepped from a merged parent", why);
+        child.orig = std::move(m);
     }
 
     // the layer's groups are stepped together once all of them are known: a parent timeline that two groups want is copied BEFORE either of them steps it
@@ -1842,10 +2891,11 @@ struct TrigLive {
             if (pend[i].stepped) continue;
             setCamAt(*mine[i], lastT);
             Line L; L.sh = mine[i]; L.x = pend[i].x; L.told = pend[i].bits; L.evtold = pend[i].evg; for (int b = 0; b < kTouchBits; ++b) L.fb[b] = pend[i].fb[b];
+            L.camTouch = pend[i].camTouch;
             if (camModelOn) {
                 if (pend[i].parent) L.cam = pend[i].parent->cam;
                 else L.cam = freshCam[i];
-                camModelStep(*mine[i], L.cam, pend[i].x, pend[i].frame, &pend[i].live);
+                camModelStep(*mine[i], L.cam, pend[i].x, pend[i].frame, &pend[i].live, true, pend[i].camTouch);
             }
             { double wx = pend[i].x, wy = 0.0; stepCoords(pend[i].frame, pend[i].x, wx, wy); const bool wyOk = supplyWorld && pend[i].frame == 0 && std::isfinite(pend[i].wy); if (wyOk) wy = pend[i].wy; const bool wxOk = supplyWorld && (pend[i].frame & 1) && std::isfinite(pend[i].wx); if (wxOk) wx = pend[i].wx; mine[i]->step(lastT, wx, wy); if (camModelOn) camModelAfter(*mine[i], L.cam); }
             cur[pend[i].key] = std::move(L);
@@ -1906,6 +2956,8 @@ struct TrigLive {
     }
 
     // one group of layer t: x = its K.x
+    double grpEnsureMs = 0, grpLayerMs = 0, grpTakeCheckMs = 0, grpMemoClearMs = 0;
+    double nowMemoStoreMs = 0, copyPagesUs = 0, copySpawnUs = 0; long long copySampleN = 0; long long copyCensusN = 0, copyCensusSum[5] = {0, 0, 0, 0, 0}, copyCensusMax[5] = {0, 0, 0, 0, 0};   // T221: group()'s part before the key split further (print only)
     double grpTotalMs = 0, grpEndLayerMs = 0, grpClearMs = 0, grpPre = 0, grpFind = 0, grpPush = 0, grpStepNow = 0;   // group()'s parts (a report)
     // --camy S2.1: the camera Y's inputs at tick t for the group just pushed: the model's CamYTick of a COPY of the parent timeline's camera state stepped at the group's x (what endLayer will do to the group's own Line.cam), stamped
     // with (t, key). A group with no parent timeline (the first layer of a search: endLayer replays it from the x track) or a run without --trigshadowopts cammodel has none: valid stays false and the search counts it.
@@ -1925,9 +2977,12 @@ struct TrigLive {
     CamYGroup camYOfLast() const { return (on && !pend.empty()) ? pendCur().camY : CamYGroup{}; }   // (pendCur: the group just given, or under dupbatch the one activate() made current)
     void group(long long t, float dx, uint64_t trigWord, int frame, int rev, uint64_t fsig, int xc, double x, const uint16_t* fireB = nullptr, double wy = std::nan(""), double wxw = std::nan("")) {
         if (!on) return;
+        keptSerial = dp::g_ladderSerial; keptGen = dp::g_groupLayersGen;
         const auto gA = Clock::now();
         ensure();
         refreshBoxes();
+        camTouchBind();   // --camtouchrot (before the call's first timeline is made: its replay reads the boxes)
+        grpEnsureMs += std::chrono::duration<double, std::milli>(Clock::now() - gA).count();
         if (!anchorSeen) {   // the first group of the call: its x is the anchor's (plus one step). A supplied group a touch mover behind that x acts on is dropped (gd-04, a custom level:46200 g625)
             anchorSeen = true;
             if (!supplyGroups.empty() && base) {
@@ -1952,11 +3007,13 @@ struct TrigLive {
                 if (supplyAll) { std::printf("trigsupply: --trigsupply-all groups after the anchor check:"); for (int g : supplyGroups) std::printf(" %d", g); std::printf("\n"); }
             }
         }
+        const auto gL0 = Clock::now();
         if (t != lastT) {
             const auto eA = Clock::now();
             endLayer();
             grpEndLayerMs += std::chrono::duration<double, std::milli>(Clock::now() - eA).count();
             const auto cA = Clock::now();
+            evOwnPrev.swap(evOwnCur); evOwnCur.clear(); if (lastT >= 0 && t != lastT + 1) evOwnPrev.clear();
             prev.swap(cur);
             cur.clear();
             grpClearMs += std::chrono::duration<double, std::milli>(Clock::now() - cA).count();
@@ -1965,23 +3022,28 @@ struct TrigLive {
                 prev.clear();
             }
             lastT = t;
+            const auto mc0 = Clock::now();
             stepMemo.clear();   // (its Lines were `cur`'s, which is `prev` now)
+            wmLayer.clear();
+            grpMemoClearMs += std::chrono::duration<double, std::milli>(Clock::now() - mc0).count();
             layerMoved = false;
             layerTake = false;
-            if (take && supplyOn() && annT == t && !annKeys.empty()) {   // every announced group has a parent it names (its look key, or else its world), and no parent is named twice
+            if (take && !gdev::g_evCanonCheck && supplyOn() && annT == t && !annKeys.empty()) {   // (--evcanoncheck reads the parent lines after the groups' steps)
+                const auto tk0 = Clock::now();   // every announced group has a parent it names (its look key, or else its world), and no parent is named twice
                 std::vector<uint64_t> ks; ks.reserve(annKeys.size());
                 bool ok = true;
                 for (size_t i = 0; i < annKeys.size() && ok; ++i) {
                     const GroupIn in = i < annIn.size() ? annIn[i] : GroupIn{};
                     const uint64_t lk = lookKeyOf(annKeys[i], in);
-                    if (prev.find(lk) != prev.end()) ks.push_back(lk);
-                    else if (in.hasWorld && prev.find(in.world) != prev.end()) ks.push_back(in.world);
+                    const auto ai = namedParent(lk, in);
+                    if (ai != prev.end()) ks.push_back(ai->first);
                     else ok = false;
                 }
                 std::sort(ks.begin(), ks.end());
                 if (ok) ok = std::adjacent_find(ks.begin(), ks.end()) == ks.end();
                 layerTake = ok;
                 if (ok) ++takeLayers; else ++takeCopyLayers;
+                grpTakeCheckMs += std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
             }
         }
         else if (singlePath && layerMoved) {   // a second group in a layer whose first took the parent over: the parent is stepped already. The supply is switched off (the model's placement stays) and the log says so
@@ -1990,14 +3052,15 @@ struct TrigLive {
             supplyGroups.clear();
         }
         const auto g1 = Clock::now();
+        grpLayerMs += std::chrono::duration<double, std::milli>(g1 - gL0).count();
         ++groupsSeen;
         const GroupIn in = gin; gin = GroupIn{};
         const uint64_t k0 = keyOf(dx, trigWord, frame, rev, fsig, xc);
         if (g_b2WorldOn) { const uint64_t e = gdtrig::wkMix(k0, (uint64_t)t + 0x9e3779b97f4a7c15ull); g_b2WorldSum.fetch_add(e); g_b2WorldSeq.store(gdtrig::wkMix(g_b2WorldSeq.load(), e)); g_b2WorldGroups.fetch_add(1); }
         const uint64_t k = storeKeyOf(k0, in), lk = lookKeyOf(k0, in);
         Line* par = nullptr;
-        auto pi = prev.find(lk);
-        if (pi == prev.end() && in.hasWorld) { pi = prev.find(in.world); if (pi != prev.end()) ++parentByWorld; }   // the timeline the group's first member was stepped in
+        const auto pi = namedParent(lk, in);
+        if (pi != prev.end() && pi->first != lk) ++parentByWorld;   // the timeline the group's first member was stepped in
         if (pi != prev.end()) par = &pi->second;
         else {
             // A new key whose timeline the search could not name (no GroupIn::world) starts from a copy of a previous layer's timeline. The nearest in x is NOT enough: the states of a layer share the group's x, so the pick was the first in the map's order, and a timeline
@@ -2033,7 +3096,10 @@ struct TrigLive {
         pend.back().wx = wxw;
         if (xcont) { auto& v = seenX[t]; bool has = false; for (const auto& e : v) if (e.first == dx) { has = true; break; } if (!has && v.size() < 8) v.push_back({dx, x}); }
         pend.back().bits = trigWord;
+        pend.back().btn = in.btn;
         pend.back().evg = in.evg;
+        pend.back().camTouch = in.camTouch;
+        pend.back().alts = in.alts;
         pend.back().cross = in.cross; pend.back().cross0 = in.cross0; pend.back().cross1 = in.cross1;
         if (fireB) { for (int b = 0; b < kTouchBits; ++b) pend.back().fb[b] = fireB[b]; }
         if (par) { pend.back().hasParentKey = true; pend.back().parentNamed = pi != prev.end(); pend.back().parentKey = (pi != prev.end()) ? pi->first : [&] { for (auto& kv : prev) if (&kv.second == par) return kv.first; return (uint64_t)0; }(); }
@@ -2041,7 +3107,7 @@ struct TrigLive {
           pend.back().wk = mix(mix(mix(0x7ULL, trigWord), fsig), (uint64_t)(uint32_t)xc); pend.back().fs = fsig; }
         const auto g3 = Clock::now();
         if (g_camy) camYTickFor(pend.back(), t);   // --camy S2.1: the camera Y's timeline input of this group (a pure function of a copy of the parent's camera state)
-        if (supplyOn()) stepNow(pend.back());   // --trigsupply-group: the timeline is needed before model.prepare places this group's movers
+        if (supplyOn()) { if (batching) batchPend.push_back(pend.size() - 1); else stepNow(pend.back()); }   // --trigsupply-group: the timeline is needed before model.prepare places this group's movers
         const auto g4 = Clock::now();
         grpTotalMs += std::chrono::duration<double, std::milli>(g4 - gA).count();
         grpPre += std::chrono::duration<double, std::milli>(g1 - gA).count(); grpFind += std::chrono::duration<double, std::milli>(g2 - g1).count();
@@ -2050,13 +3116,50 @@ struct TrigLive {
 
     void print(bool full = true) const {   // full: with the long tables (see reportFull)
         if (!on || !layers) return;
+        if (gpBatches) std::printf("grouppar: %lld layers batched, %lld steps, %lld taken from an earlier group, %lld layers left serial; check: %lld compared, %lld differ\n", gpBatches, gpSteps, gpFollow, gpSerial, gpChecked, gpDiffer);
+        if (g_worldMerge) std::printf("worldmerge: %lld lines took an equal timeline, %lld steps shared by the memo; check: %lld steps compared, %lld differ, %lld merged pairs differ\n", wmMerged, sharedSteps, wmChecked, wmViolations, wmCollisions);
         std::printf("trigshadowlive: layers %lld groups %lld (timelines a layer: mean %.2f max %lld) steps %lld, took over %lld, copied %lld (splits and new keys), fresh %lld; "
                     "step %.4f ms each, copy %.3f ms each; snapshot of a timeline (sampled %lld): mean %.1f KB max %.1f KB\n",
                     layers, groupsSeen, (double)sumLines / (double)layers, maxLines, steps, moves, copies, fresh,
                     steps ? stepMs / (double)steps : 0.0, copies + fresh ? copyMs / (double)(copies + fresh) : 0.0,
                     snapSamples, snapSamples ? snapSumKB / (double)snapSamples : 0.0, snapMaxKB);
-        if (evFedNodes || evNotAncestor) std::printf("trigshadowlive: game events handed to the timelines: %lld, listener calls %lld; groups whose parent's digest was not on their chain: %lld\n", evFedNodes, evListenerCalls, evNotAncestor);
+        if (gdev::g_evCanonCheck) {
+            std::printf("trigshadowlive: --evcanoncheck: groups %lld, member lineages stepped %lld (a Tap count at its cap: %lld), no line %lld; different from the group's timeline %lld (at the cap: %lld), objects elsewhere in %lld (worst %.4f px), camera differs in %lld;", evcGroups, evcLines, evcSat, evcNoLine, evcDiff, evcDiffSat, evcPlaceDiff, evcWorst, evcCamDiff);
+            for (const auto& kv : evcWhy) std::printf(" first-differing %s %lld", kv.first.c_str(), kv.second);
+            static const char* const how[5] = {"same chain", "Tap press counts differ", "Tap steps differ inside the window", "Tap steps differ older than the window", "same Tap tokens, other events differ"};
+            for (int a = 0; a < 2; ++a) for (int b = 0; b < 5; ++b) if (evcCause[a][b][0] + evcCause[a][b][1] + evcCause[a][b][2]) std::printf("; parents %s, %s: camera alone %lld, places %lld, other %lld", a ? "already differ" : "equal", how[b], evcCause[a][b][0], evcCause[a][b][1], evcCause[a][b][2]);
+            for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) if (evcCnt[a][b][c]) std::printf("; press counts differ with %s edge counts, tapN %s, %s: %lld", a ? "equal" : "different", b ? "different" : "equal", c ? "at the cap" : "below the cap", evcCnt[a][b][c]);
+            for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) if (evcLast[a][b]) std::printf("; equal edge counts, newest Tap token %s, held button %s: %lld", a ? "of another kind" : "of one kind", b ? "differs" : "equal", evcLast[a][b]);
+            if (evcEdgeOff) std::printf("; of those, member chains whose edges are not their tapN %lld", evcEdgeOff);
+            std::printf("; carried across layers (up to %d): %lld lineage steps from a lineage's own earlier line, %lld of them different", kEvcDepth, evcCarried, evcCarriedDiff);
+            if (!gdtrig::g_countForms.empty()) std::printf("; Count form: differing lines compared %lld, with a body-meetable object more than 0.01 px elsewhere after the form %lld (worst %.4f px), not compared (no truth line) %lld", evcFormLines, evcFormPlaces, evcFormWorst, evcFormNoTruth);
+            if (!gdtrig::g_countForms.empty()) { std::printf("; form objects off:"); int n = 0; for (const auto& kv : evcFormUid) { if (++n > 12) break; std::printf(" uid %d x%lld %.3f px", kv.first, kv.second.first, kv.second.second); } std::printf(" (%zu)", evcFormUid.size()); }
+            std::printf("; own line and chain %lld different %lld; same chain, another line %lld different %lld; another chain %lld different %lld", evcKind[0], evcKindDiff[0], evcKind[1], evcKindDiff[1], evcKind[2], evcKindDiff[2]);
+            std::printf("\n");
+            std::printf("evchit: %zu objects a body can meet; differing lineages with such an object elsewhere %lld (by %.4f px at most; camera differs too in %lld), else differing in angle / switch / scale %lld (camera %lld), none of them differing %lld (camera %lld)\n", evcSolid.size(), evcHit[0], evcHitWorst, evcHitCam[0], evcHit[1], evcHitCam[1], evcHit[2], evcHitCam[2]);
+            { static const char* const how[5] = {"same chain", "Tap press counts differ", "Tap steps differ inside the window", "Tap steps differ older than the window", "same Tap tokens, other events differ"};
+              for (int a = 0; a < 2; ++a) for (int b = 0; b < 5; ++b) if (evcHitCause[a][b][0] + evcHitCause[a][b][1]) std::printf("evchit: parents %s, %s: places %lld, other state %lld\n", a ? "already differ" : "equal", how[b], evcHitCause[a][b][0], evcHitCause[a][b][1]); }
+            { std::vector<std::pair<long long, int>> v; for (const auto& kv : evcHitUid) v.push_back({kv.second.first, kv.first}); std::sort(v.rbegin(), v.rend()); std::printf("evchituid: %zu object(s);", evcHitUid.size()); for (size_t i = 0; i < v.size() && i < 12; ++i) std::printf(" uid %d x%lld %.3f px%s", v[i].second, v[i].first, evcHitUid.at(v[i].second).second, evcLockUids.count(v[i].second) ? " (lock)" : ""); std::printf("\n"); }
+            for (const auto& kv : evcHitSplit) std::printf("evchitsplit: %lld: %s\n", kv.second, kv.first.c_str());
+            std::printf("evcpend: groups %lld, with the pending crossing split off %lld (+%.2f%%)\n", evcPendBase, evcPendGroups, evcPendBase ? 100.0 * (double)(evcPendGroups - evcPendBase) / (double)evcPendBase : 0.0);
+            std::printf("evcmissing: members with no line of the layer before %lld, lineages whose line was gone %lld, layers %lld\n", evcNoWorld, evcNoLine, layers);
+            for (const auto& kv : evcSplit) std::printf("evc309: %lld places differ: %s\n", kv.second, kv.first.c_str());
+            std::printf("evclock: %zu Move(s) locked to the player, %zu target object(s); places-differ cases with the differing objects all lock objects %lld, some %lld, none %lld; differing objects lock %lld, other %lld\n", evcLockTrig.size(), evcLockUids.size(), evcLockCase[0], evcLockCase[1], evcLockCase[2], evcLockObj[0], evcLockObj[1]);
+            std::printf("evclock: layer groups past the first such trigger %lld, members %lld, groups with more than one x %lld, distinct x a group mean %.3f max %lld, x spread mean %.3f max %.3f px\n", evcLkGroups, evcLkMembers, evcLkApart, evcLkGroups ? (double)evcLkDistinct / (double)evcLkGroups : 0.0, evcLkMaxDistinct, evcLkGroups ? evcLkSpread / (double)evcLkGroups : 0.0, evcLkMaxSpread);
+            std::printf("evclock: groups %lld over %lld layers; split by the lock crossings' x they would be %lld (+%.2f%%), most digests in one group %lld\n", evcOffGroups, evcBLayers, evcBGroups, evcOffGroups ? 100.0 * (double)(evcBGroups - evcOffGroups) / (double)evcOffGroups : 0.0, evcBMax);
+            for (const auto& kv : evcCross) { double cx = 0; for (const auto& t : evcLockTrig) if (t.first == kv.first) cx = t.second; std::printf("evclock: trigger %d (x %.2f) crossed by %lld states at %zu distinct x (%.4f .. %.4f)\n", kv.first, cx, kv.second.first, kv.second.second.size(), (double)*kv.second.second.begin(), (double)*kv.second.second.rbegin()); }
+        }
+        if (evFedNodes || evNotAncestor.load()) std::printf("trigshadowlive: game events handed to the timelines: %lld, listener calls %lld; groups whose parent's digest was not on their chain: %lld\n", evFedNodes.load(), evListenerCalls.load(), evNotAncestor.load());
         if (grpTotalMs > 0) std::printf("trigshadowlive: group() %.0f ms in all (endLayer %.0f ms, dropping the older layer %.0f ms); before the key %.0f, find parent %.0f, push %.0f, stepNow %.0f\n", grpTotalMs, grpEndLayerMs, grpClearMs, grpPre, grpFind, grpPush, grpStepNow);
+        if (grpTotalMs > 0) std::printf("trigshadowlive: group() before the key: ensure+refreshBoxes %.0f ms, layer change %.0f ms (endLayer %.0f, dropping the older layer %.0f, take check %.0f), anything else %.0f ms\n", grpEnsureMs, grpLayerMs, grpEndLayerMs, grpClearMs, grpTakeCheckMs, grpPre - grpEnsureMs - grpLayerMs);
+        if (grpTotalMs > 0) std::printf("trigshadowlive: the layer change's remainder: stepMemo.clear() %.0f ms, anything else %.0f ms; the memo's store (inside stepNow's store) %.0f ms; memo stores %lld, memo hits (steps taken from it) %lld of %lld group steps\n", grpMemoClearMs, grpLayerMs - grpEndLayerMs - grpClearMs - grpTakeCheckMs - grpMemoClearMs, nowMemoStoreMs, memoStores, sharedSteps, groupsSeen);
+        {   // T221 (test only): env DP_MEMOLOG=<file> gets this process's step-memo totals, for a corpus run that discards the stdout
+            static const char* const ml = std::getenv("DP_MEMOLOG");
+            if (ml && groupsSeen > 0) if (FILE* f = std::fopen(ml, "a")) { std::fprintf(f, "groups %lld stores %lld hits %lld\n", (long long)groupsSeen, (long long)memoStores, (long long)sharedSteps); std::fclose(f); }
+        }
+        if (copySampleN > 0) std::printf("trigshadowlive: of a copy (sampled %lld, one in 64): the object pages' table copied and dropped %.1f us, the two spawn lists copied and dropped %.1f us\n", copySampleN, copyPagesUs / copySampleN, copySpawnUs / copySampleN);
+        if (copyCensusN > 0) std::printf("trigshadowlive: a copied timeline holds (mean / max elements over %lld copies): histories %.0f / %lld, spawn lists %.0f / %lld, step-keyed maps %.0f / %lld, pending+cmds+listeners %.0f / %lld, keyed tables %.0f / %lld\n", copyCensusN, (double)copyCensusSum[0] / copyCensusN, copyCensusMax[0], (double)copyCensusSum[1] / copyCensusN, copyCensusMax[1], (double)copyCensusSum[2] / copyCensusN, copyCensusMax[2], (double)copyCensusSum[3] / copyCensusN, copyCensusMax[3], (double)copyCensusSum[4] / copyCensusN, copyCensusMax[4]);
+        if (nowCopyMs + nowStepMs > 0) std::printf("trigshadowlive: stepNow parts (ms): take-over %.0f (%lld timelines), copy %.0f (%lld), fresh %.0f (%lld), feed %.0f; before the step proper (Line, camera at the tick, camera model) %.0f, the step proper %.0f, after it %.0f; the events scan %.0f, the store %.0f\n", nowTakeMs, moves, nowCopyOnlyMs, copies, nowFreshMs, fresh, nowFeedMs, nowCamMs, nowStepProperMs, nowStepMs - nowCamMs - nowStepProperMs, nowEvScanMs, nowStoreMs);
         if (nowCopyMs + nowStepMs > 0) std::printf("trigshadowlive: stepNow %lld calls: copy+feed %.0f ms, supply table %.0f ms, step %.0f ms, rest %.0f ms; shared-table clones %lld\n", supGroupsDone, nowCopyMs, nowFillMs, nowStepMs, nowTailMs, (long long)gdtrig::g_sharedConstClones.load());
         { static const bool cowStat = std::getenv("COWPAGES_STAT") != nullptr;   // read once (a report only under the env: the lines above are compared between builds as they are)
           if (cowStat) std::printf("trigshadowlive: object pages: %zu a timeline; %lld page-table copies, %lld pages cloned by a write\n", base ? base->objs.pageCount() : (size_t)0, (long long)gdtrig::g_cowPageCopies.load(), (long long)gdtrig::g_cowPageClones.load());
@@ -2064,12 +3167,19 @@ struct TrigLive {
           if (cowStat && worldStatOn()) std::printf("trigshadowlive: world hash: %lld steps hashed (before and after), %.0f ms; purity pairs %lld, violations %lld\n", wsSteps, wsHashMs, wsPairs, wsViol); }
         if (events || replay)
             std::printf("trigshadowlive: events %s (step shift %d), replay %s: %lld touch Events given, %lld parentless timelines replayed (%lld steps, %.2f ms), %lld without an x track\n",
-                        events ? "on" : "off", evShift, (replay || events) ? "on" : "off", evGiven, evReplays, evReplaySteps, evReplayMs, evNoTrack);
+                        events ? "on" : "off", evShift, (replay || events) ? "on" : "off", evGiven.load(), evReplays, evReplaySteps, evReplayMs, evNoTrack);
+            if (orbTokFed || gdev::g_orbTokMade.load()) std::printf("trigshadowlive: Toggle Orb fires outside the touch-box window: %lld put on a chain by the states, %lld handed to a timeline\n", gdev::g_orbTokMade.load(), orbTokFed.load());
+            if (pickTokFed.load() || gdev::g_pickTokMade.load()) std::printf("trigshadowlive: pickuptok: %lld contact(s) put on a chain by the states, %lld handed to a timeline\n", gdev::g_pickTokMade.load(), pickTokFed.load());
+        if (g_evRaisedGiven) std::printf("trigshadowlive: evraised: %zu event(s) before the anchor, %lld filed into replays\n", g_evRaised.size(), evRaisedFiled);
+        if (!g_evPre.empty()) std::printf("trigshadowlive: evpre: %zu firing(s) before the anchor, %lld listened events filed into replays, %lld firing(s) of an unknown uid\n", g_evPre.size(), evPreGiven, evPreUnknown);
+        if (replayKept) std::printf("replaykeep: %lld parentless timeline(s) started from an earlier search's replay\n", replayKept);
         if (replayReused) std::printf("trigshadowlive: %lld parentless timeline(s) started from the call's first replay instead of replaying again\n", replayReused);
         if (gapReplays) std::printf("trigshadowlive: x-track gap: %lld parentless timeline(s) had ticks between the end of the x track and their layer, walked in a straight line, %lld steps\n", gapReplays, gapSteps);
         if (xcont) std::printf("trigshadowlive: xcont:%lld parentless timeline(s) went on past the x track along the call's own layers, %lld steps\n", xcontReplays, xcontSteps);
-        if (camModelOn) std::printf("trigshadowlive: cammodel: %lld timeline-layers with the model camera X certain (the follow formula), %lld uncertain (a Static Camera that moves X or a left / right Camera Edge active: screen Areas not run)\n", camCertain, camUncertain);
-        if (camModelOn && camLiveSteps) std::printf("trigshadowlive: cammodel: %lld timeline-steps under a follow Static Camera with a moving target: the camera X placed from the live target on %lld, the camera Y on %lld\n", camLiveSteps, camLivePlaced, camLiveYPlaced);
+        if (camModelOn) std::printf("trigshadowlive: cammodel: %lld timeline-layers with the model camera X certain (the follow formula), %lld uncertain (a Static Camera that moves X or a left / right Camera Edge active: screen Areas not run)\n", camCertain.load(), camUncertain.load());
+        if (camModelOn && !camTouchBox.empty()) std::printf("trigshadowlive: camtouchrot: %lld timeline-step(s) uncertain by a touch; %lld timeline(s) by the x of a box without a known place\n", camTouchSteps.load(), camTouchRanged.load());
+        if (camModelOn && dp::gdcam::g_camTpVoid) std::printf("trigshadowlive: camtpvoid: %lld step(s) took back the camera of the step before (a jump of x); objects under a screen Area in force then %lld, under a running camera lock %lld; of them placed by the supply %lld\n", camTpVoids.load(), camTpArea.load(), camTpLock.load(), camTpSupplied.load());
+        if (camModelOn && camLiveSteps.load()) std::printf("trigshadowlive: cammodel: %lld timeline-steps under a follow Static Camera with a moving target: the camera X placed from the live target on %lld, the camera Y on %lld\n", camLiveSteps.load(), camLivePlaced.load(), camLiveYPlaced.load());
         if (gdGrpPath)
             std::printf("trigshadowgd: groups on the game's path (x): %lld; with the game's touch latch and entry ticks %lld (%.2f%%); a box the game had not touched (extra) only %lld, a box the game had overlapped that the latch lacks (missing) only %lld, both %lld; the same boxes entered on other ticks %lld\n",
                         gdGrpPath, gdGrpSame, 100.0 * (double)gdGrpSame / (double)gdGrpPath, gdGrpExtraOnly, gdGrpMissingOnly, gdGrpBoth, gdGrpTick);
@@ -2166,11 +3276,19 @@ struct TrigLive {
     ~TrigLive() { if (on) { endLayer(); print(); } }
 };
 inline TrigLive g_trigLive;
+// (the contacts are looked at in the current group's timeline after its step, the one its states are being stepped against; kCollUnknown in the answer = no timeline to look in)
+inline uint8_t TrigLive::collLook(double x, double y, double half, uint8_t prev) {
+    return g_trigLive.curSh() ? collBitsIn(*g_trigLive.curSh(), x, y, half, prev) : (uint8_t)(prev | gdev::kCollUnknown);
+}
+// --noplaceformula: dynamics.hpp's g_supplyCoversHook.
+inline bool supplyCoversFn(int uid) { return g_trigLive.supplyOn() && g_trigLive.covers(uid); }
 // --trigsupply-all (T29): dynamics.hpp's g_supplyOnHook. True (and `on` set) only for an object of a supplied group in the current group's table.
 inline bool supplyOnHookFn(int uid, int& on) {
     bool b = true;
+    if (!g_trigLive.narrowGate.empty() && g_trigLive.narrowGate.count(uid)) return false;   // --tapnarrowgate: the model's own gate says
     if (!g_trigLive.supplyOn() || !g_trigLive.onAt(uid, b)) return false;
     on = b ? 1 : 0;
+    if (uid == gdev::g_orbDbgUid) gdev::orbDbgOnce(b ? "supply-on" : "supply-off", uid, (long long)g_trigLive.lastT, on);
     return true;
 }
 

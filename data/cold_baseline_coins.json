@@ -61,17 +61,17 @@
  },
  "20": {
   "coins": "3/3",
-  "fp": "it=5 plan=1250/ad053829 att=12 t=11415 x=16154.844 band1=90.0,390.0 fix=4/494/c16a650d horizon=3000 backoff=24 live=10654996/41b3ced2 deep=-",
-  "iters": 5
+  "fp": "it=3 plan=1194/88f156d5 att=9 t=8156 x=11668.804 band1=90.0,390.0 fix=2/253/6cf9bd9b horizon=3000 backoff=240 live=10654518/e2d03b5d deep=-",
+  "iters": 3
  },
  "21": {
   "coins": "3/3",
-  "fp": "it=3 plan=1158/882f6660 att=9 t=16696 x=21848.998 band1=90.0,390.0 fix=1/124/9e929dae horizon=29445 backoff=6 live=12569667/1e1284da deep=-",
+  "fp": "it=3 plan=1160/b4b086ad att=9 t=16696 x=21848.998 band1=90.0,390.0 fix=1/124/9e929dae horizon=29445 backoff=6 live=12569667/1e1284da deep=-",
   "iters": 3
  },
  "22": {
   "coins": "3/3",
-  "fp": "it=10 plan=632/8c2c9db6 att=27 t=15188 x=16525.559 band1=90.0,90.0 fix=9/1107/02787dfd horizon=26085 backoff=96 live=9260313/eb69cab7 deep=-",
+  "fp": "it=10 plan=640/06f1cadd att=27 t=15188 x=16525.559 band1=90.0,90.0 fix=9/1107/02787dfd horizon=26085 backoff=96 live=9260313/eb69cab7 deep=-",
   "iters": 10
  },
  "3": {
@@ -112,7 +112,7 @@
  "_meta": {
   "arrangement": "one-session",
   "cfg": "coinroute=1 coins=1",
-  "head": "e00d91f8a1f7d1047ac8e6b39878a7af1aad4b8d",
+  "head": "9a4629181b8e1475d355432fae58f90dc79daa6f",
   "levels": [
    1,
    2,
@@ -137,7 +137,7 @@
    21,
    22
   ],
-  "mod_sha256": "e9e9997b31772eabe01f54f415996f39fe5384647b6d7b40e4765274870a76d8",
+  "mod_sha256": "4e0b102b3c75d1bb64bfc40670e9732441703442cbeb3c0b6b3afb6ee6022862",
   "record": "none on every level",
   "resolution": 25,
   "window": [

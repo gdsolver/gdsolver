@@ -5,12 +5,12 @@
    "note": "upstream geode-sdk/bindings main as the SDK's CPM fetched it at build time; no fork"
   },
   "clean": true,
-  "commit": "e00d91f8a1f7d1047ac8e6b39878a7af1aad4b8d",
+  "commit": "9ebc2558c8ea505e4bdc6023de606594c048e0c1",
   "compiler": "MSVC 19.44",
   "game": "Geometry Dash 2.2091 (Windows), GEODE_COMP_GD_VERSION 22091",
   "package": {
-   "bytes": 3692699,
-   "sha256": "e9e9997b31772eabe01f54f415996f39fe5384647b6d7b40e4765274870a76d8"
+   "bytes": 4062108,
+   "sha256": "4e0b102b3c75d1bb64bfc40670e9732441703442cbeb3c0b6b3afb6ee6022862"
   },
   "sdk": {
    "commit": "fcbf84c15a18924df29c01636d46450f935c220c",
@@ -22,16 +22,19 @@
    },
    "version": "6.0.0"
   },
-  "tree": "54e5397207a5934e1bf78dcc49f784150f9c52db"
+  "tree": "97e004c41a0d74186b007b472225c81c44232b69"
  },
  "checks_before_adoption": {
   "adopt": "py/cold_regress.py --adopt on each saved run: complete, 22 of 22 cleared, record none, every coin on the coin run, resolution 25",
-  "fp": "the no-coin run's [fp] lines agree on all 22 levels with an earlier no-coin run of the Geode 6 port (rc4), which differs from this build only in the cap ladder's over-cap stop and documentation"
+  "fp": "the no-coin run's [fp] lines agree on all 22 levels with an earlier no-coin one-session run of the same package"
  },
  "driver": {
   "clean": true,
-  "commit": "e00d91f8a1f7d1047ac8e6b39878a7af1aad4b8d",
-  "note": "each run's driver was the build's own checkout, clean, at the build's commit"
+  "commits": [
+   "96034dcb65252e1a197f93b75bad05c73ab9298d",
+   "9a4629181b8e1475d355432fae58f90dc79daa6f"
+  ],
+  "note": "each run's driver was the release branch's checkout, clean, a descendant of the build commit; the files it changed since the build are listed per run (documentation, baselines and comments; no code the package or the driver runs)"
  },
  "runs": {
   "coin": {
@@ -42,6 +45,14 @@
     "coins=1"
    ],
    "coins": "on",
+   "driver_changes_since_build": [
+    "README.md",
+    "changelog.md",
+    "docs/ANDROID.md",
+    "docs/CUSTOM_LEVELS.md",
+    "docs/LEVEL_SLICE.md",
+    "docs/RESULTS.md"
+   ],
    "fresh_verify": false,
    "geode": {
     "dll_sha256": "03957f271967146333df0567d3694506a9232289a3ab3a509b53c93606b7ffc5",
@@ -74,13 +85,13 @@
    ],
    "manifest_dirty": false,
    "manifest_driver_dirty": false,
-   "manifest_driver_head": "e00d91f8a1f7d1047ac8e6b39878a7af1aad4b8d",
-   "manifest_head": "e00d91f8a1f7d1047ac8e6b39878a7af1aad4b8d",
+   "manifest_driver_head": "9a4629181b8e1475d355432fae58f90dc79daa6f",
+   "manifest_head": "9a4629181b8e1475d355432fae58f90dc79daa6f",
    "resolution": 25,
    "retained_log_sha256": {
-    "cold_manifest.json": "f5397ecbbe59d2d388b884c5f1bae850e6c7a2ca1f136dc02e7cba7b77ec576f",
-    "coldlog_suite.meta.json": "423418b0ab93006bae8fa7235aa21454d8c75b2a1007b7f3875dd68646e05097",
-    "coldlog_suite.txt": "5318e0557cd193723167777b5026d581cd3bfbd91f3f129f5f79c6bda34a229c"
+    "cold_manifest.json": "a6ade9133b9f74a067c22894f43a3634bc29d232761eaf62908d81500eca4376",
+    "coldlog_suite.meta.json": "d5bfd81a85ef3f6a041f2a9149c3178193a362cc94089b13dc47b5c8943e5460",
+    "coldlog_suite.txt": "abc46a36887c63035d413aafb0f9bba6acbb3874db1011dae4790803873a1f5c"
    },
    "window": [
     1706,
@@ -92,6 +103,14 @@
    "baseline_file": "cold_baseline.json",
    "cfg": [],
    "coins": "off",
+   "driver_changes_since_build": [
+    "README.md",
+    "changelog.md",
+    "docs/ANDROID.md",
+    "docs/CUSTOM_LEVELS.md",
+    "docs/LEVEL_SLICE.md",
+    "docs/RESULTS.md"
+   ],
    "fresh_verify": false,
    "geode": {
     "dll_sha256": "03957f271967146333df0567d3694506a9232289a3ab3a509b53c93606b7ffc5",
@@ -124,13 +143,13 @@
    ],
    "manifest_dirty": false,
    "manifest_driver_dirty": false,
-   "manifest_driver_head": "e00d91f8a1f7d1047ac8e6b39878a7af1aad4b8d",
-   "manifest_head": "e00d91f8a1f7d1047ac8e6b39878a7af1aad4b8d",
+   "manifest_driver_head": "96034dcb65252e1a197f93b75bad05c73ab9298d",
+   "manifest_head": "96034dcb65252e1a197f93b75bad05c73ab9298d",
    "resolution": 25,
    "retained_log_sha256": {
-    "cold_manifest.json": "2a8802d303eb985d8665ae191247dab289bf32a254a3a2731116a9ca4675e0d4",
-    "coldlog_suite.meta.json": "f68ebb552825a5964b4780d197061c34ecae04c64704fd9724bdf70ab859c382",
-    "coldlog_suite.txt": "6dfbde8ea399559d4ec16bb812250a7e755b247b6554c539ab3e3b4d13b38a93"
+    "cold_manifest.json": "b515baf51bc8ae9c25f165d5fa944be6a98729df379fb687862af5778c7ffc62",
+    "coldlog_suite.meta.json": "5bfe1bf2caa9bccfb362ff9715265a6d02df26175bd74374f88f92bc3b45ac7f",
+    "coldlog_suite.txt": "8aae62c4cb5dcb7c5ed0c2a39da2c153edebeb65eba7b40af5ec871c78070e29"
    },
    "window": [
     1706,

@@ -6,6 +6,7 @@
 //   - the next step's head    (btraw pre of tick+1) : ... and the clock, the rotation, the position the next step reads
 // Closed form (default): the shadow carries its own image from tick to tick; the first tick is seeded from the head image btraw has. --open: every tick starts again from the game's head image.
 //   cl /std:c++17 /O2 /EHsc /I dp/src tools/self_test.cpp
+#include "dp/constants.hpp"   // the dp headers read these globals; constants.hpp comes first, as in dpcore
 #include "dp/selfshadow.hpp"
 #include "dp/selfshadow_dual.hpp"
 #include "dp/shadow_layer.hpp"
@@ -42,8 +43,8 @@ static bool ignored(size_t o) {
     static const bool showAll = std::getenv("ST_ALL") != nullptr;   // ST_ALL=1: compare every word, to see what the ignore list hides
     if (showAll) return false;
     if (o >= 0x820 && o < 0x828) return true;           // the colours startDashing sets white (the glow / second colour, 0x4f3b20 lines 88-93): sprite state, no physics reads them
-    if (o >= 0xc50) return true;                         // past sizeof(PlayerObject) = 3152 = 0xc50: the capture copies 0xc80 bytes, and what follows the object is the next heap block, which the game writes to as it likes (w_132170790_4390: +0xc78 held 0x35322c3052e02511 in one capture and 0x3f8000003cfcf98a in another)
-    if (o >= 0x700 && o < 0x728) return true;           // the rest of the unordered_map whose size is at +0x6f8 (checked separately, below): its list head / bucket vector pointers (+0x700..+0x710) and mask / bucket count (+0x718 = 63, +0x720 = 64 once it has grown from 7 / 8) are the container's own bookkeeping (w_140490938_10030 t=10200)
+    if (o >= 0xc50) return true;                         // past sizeof(PlayerObject) = 3152 = 0xc50: the capture copies 0xc80 bytes, and what follows the object is the next heap block, which the game writes to as it likes (w_<custom>_4390: +0xc78 held 0x35322c3052e02511 in one capture and 0x3f8000003cfcf98a in another)
+    if (o >= 0x700 && o < 0x728) return true;           // the rest of the unordered_map whose size is at +0x6f8 (checked separately, below): its list head / bucket vector pointers (+0x700..+0x710) and mask / bucket count (+0x718 = 63, +0x720 = 64 once it has grown from 7 / 8) are the container's own bookkeeping (w_<custom>_10030 t=10200)
     if (o >= 0x998 && o < 0x9a4) return true;
     if (o >= 0x800 && o < 0x808) return true;
     if (o >= 0x8c && o < 0xa4) return true;
@@ -388,7 +389,7 @@ int main(int argc, char** argv) {
                 o.bw = (known ? b.bw : b.w0 * b.scaleX) * (r.w / b.rw);
                 o.bh = (known ? b.bh : b.h0 * b.scaleY) * (r.h / b.rh);
             }
-            {   // the group toggle: read one row behind the positions (a toggle the layer runs after the pass of its step is on for the NEXT pass: w_116791791_1822, the force block 3645 at t=2029 / 2030)
+            {   // the group toggle: read one row behind the positions (a toggle the layer runs after the pass of its step is on for the NEXT pass: w_<custom>_1822, the force block 3645 at t=2029 / 2030)
                 const WRow* ro = &r;
                 if (ST_ONLAG) { size_t qq = p; while (qq > 0 && rows[qq].t > T - 1) --qq; ro = &rows[qq]; if (ro->t > T - 1) ro = &rows.front(); }
                 if (ro->on == 0) o.inactive = true; else if (ro->on == 1) o.inactive = false;
@@ -594,8 +595,8 @@ int main(int argc, char** argv) {
             }
             sh.rt.arr.clear();
             for (const auto& r : head.arr) sh.rt.arr.push_back(r.uid);
-            sh.rt.now = head.touched;
-            sh.usedRings = head.used;
+            sh.rt.now = dp::FlatSet<int>(head.touched.begin(), head.touched.end());
+            sh.usedRings = dp::FlatSet<int>(head.used.begin(), head.used.end());
             for (int k = 1; k <= 3; ++k) sh.holding[k] = head.hold.size() >= 3 && head.hold[(size_t)k - 1] == '1';
             sh.layerTime = sh.img.f64(po::Time) - sh.stepSeconds;
             if (!seeded) { if (!wt.empty()) applyMovers(t + wtShift - 1); sh.seedMemory(); if (const char* wu = std::getenv("ST_WATCH")) std::fprintf(stderr, "seed t=%lld ever has %s: %d gate: %d\n", t, wu, (int)sh.ever.count(std::atoi(wu)), (int)sh.gate.count(std::atoi(wu))); }   // the seed looks at the objects where they are now, not where the level put them
@@ -608,7 +609,7 @@ int main(int argc, char** argv) {
                     swapPlayer(sh, ds.two);
                     if (h2.hasSlots) for (size_t off : {(size_t)0x5e8, (size_t)0x5f0, (size_t)0x600, (size_t)0x608, (size_t)0x610, (size_t)0x618, (size_t)0x680, (size_t)0x890}) { auto sit = h2.slots.find(off); sh.img.put<int64_t>(off, sit == h2.slots.end() ? 0 : (int64_t)sit->second + 1); }
                     sh.rt.arr.clear(); for (const auto& r : h2.arr) sh.rt.arr.push_back(r.uid);
-                    sh.rt.now = h2.touched; sh.usedRings = h2.used;
+                    sh.rt.now = dp::FlatSet<int>(h2.touched.begin(), h2.touched.end()); sh.usedRings = dp::FlatSet<int>(h2.used.begin(), h2.used.end());
                     for (int k = 1; k <= 3; ++k) sh.holding[k] = h2.hold.size() >= 3 && h2.hold[(size_t)k - 1] == '1';
                     sh.seedMemory();
                     swapPlayer(sh, ds.two);
@@ -686,7 +687,7 @@ int main(int argc, char** argv) {
             a.img.b = hd.img;
             if (hd.hasSlots) for (size_t off : {(size_t)0x5e8, (size_t)0x5f0, (size_t)0x600, (size_t)0x608, (size_t)0x610, (size_t)0x618, (size_t)0x680, (size_t)0x890}) { auto sit = hd.slots.find(off); a.img.put<int64_t>(off, sit == hd.slots.end() ? 0 : (int64_t)sit->second + 1); }
             a.rt.arr.clear(); for (const auto& r : hd.arr) a.rt.arr.push_back(r.uid);
-            a.rt.now = hd.touched; a.usedRings = hd.used;
+            a.rt.now = dp::FlatSet<int>(hd.touched.begin(), hd.touched.end()); a.usedRings = dp::FlatSet<int>(hd.used.begin(), hd.used.end());
             for (int k = 1; k <= 3; ++k) a.holding[k] = hd.hold.size() >= 3 && hd.hold[(size_t)k - 1] == '1';
             a.seedMemory();
             if (litTmpl.empty()) litTmpl = a.img.b;

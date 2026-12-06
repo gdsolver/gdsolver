@@ -2,6 +2,7 @@
 // The live part of what step.hpp held: the definitions the replay walker, the shadow step and the model still use after the old tick (stepOne, stepBoth) is gone.
 // Moved out of step.hpp unchanged (t63_move.py): the nodes no old-only code owns, in their original order, with the macros they use.
 #include "dp/slopes.hpp"
+#include "dp/guard_hit.hpp"
 #include "dp/bornseat.hpp"
 #include "dp/cam_y_obs.hpp"   // --camy (observation only)
 
@@ -373,8 +374,8 @@ inline bool spiderTargetGd(const StepCtx& K, double x, double fromY, bool flip,
             if (!haz || (o->cy - haz->cy) * gs < 0.0) haz = o;   // nearest first
             continue;
         }
-        if (!(hi < s0 || lo > s1) && nStrip < kN) strip[nStrip++] = o;
-        if (!(hi < w0 || lo > w1) && nWide < kN) wide[nWide++] = o;
+        if (!(hi < s0 || lo > s1)) { if (nStrip < kN) strip[nStrip++] = o; else guardHit("spider target: the strip candidates", kN, "a candidate surface was left out of the spider's teleport search"); }
+        if (!(hi < w0 || lo > w1)) { if (nWide < kN) wide[nWide++] = o; else guardHit("spider target: the wide candidates", kN, "a candidate surface was left out of the spider's teleport search"); }
     }
     // --spiderslopeline (constants.hpp): ...and the ramps, which the model keeps apart from `near`;
     // GD's staticObjectsInRect returns them with the blocks
@@ -382,8 +383,8 @@ inline bool spiderTargetGd(const StepCtx& K, double x, double fromY, bool flip,
         for (const Obj* o : *slopesL) {
             if (!inReach(o)) continue;
             const double lo = o->cx - o->hw, hi = o->cx + o->hw;
-            if (!(hi < s0 || lo > s1) && nStrip < kN) strip[nStrip++] = o;
-            if (!(hi < w0 || lo > w1) && nWide < kN) wide[nWide++] = o;
+            if (!(hi < s0 || lo > s1)) { if (nStrip < kN) strip[nStrip++] = o; else guardHit("spider target: the strip candidates", kN, "a candidate surface was left out of the spider's teleport search"); }
+            if (!(hi < w0 || lo > w1)) { if (nWide < kN) wide[nWide++] = o; else guardHit("spider target: the wide candidates", kN, "a candidate surface was left out of the spider's teleport search"); }
         }
     // step 2 over one list, then the fallback faces
     bool pickedSolid = false;   // the last pick's answer came from an object's face
@@ -705,6 +706,61 @@ inline int revTouchApply(State& c, double yFree) {
     return n;
 }
 
+// rotTouchHit with --rotrecbox's place for the trigger: the row of its recording in force on tick t (a row that says off is not met); the half sizes stay the
+// level's. Without rows, or before the first one, the placed box.
+inline bool rotTouchHitAt(const RotTrig& r, double wx, double wy, double pad, long long t) {
+    if (!g_rotRecBox || !r.rec || r.rec->empty() || (*r.rec)[0].t > t) return rotTouchHit(r, wx, wy, pad);
+    const std::vector<DynSample>& sm = *r.rec;
+    size_t lo = 0, hi = sm.size();
+    while (lo + 1 < hi) {
+        const size_t md = (lo + hi) / 2;
+        if (sm[md].t <= t) lo = md; else hi = md;
+    }
+    if (!sm[lo].on) return false;
+    RotTrig at = r;
+    at.cx = (double)sm[lo].cx; at.cy = (double)sm[lo].cy;
+    return rotTouchHit(at, wx, wy, pad);
+}
+
+// frames.hpp g_rotSpawnOnly: the queue slots whose Toggle Orb box a state already holds. The game consumed them when the orb was pressed, so a state seeded from a flight after that press (--startrotq,
+// whose uid list names only what the walk or a touch consumed) must hold them spent, or its first tick would fire them again and switch the channel back.
+inline uint64_t rotOrbSpent(const State& s) {
+    uint64_t m = 0;
+    for (size_t k = 0; k < g_rotQ.size() && k < 64; ++k)
+        for (const int b : g_rotQ[k].orbBoxes)
+            if (s.trig.test(b)) { m |= (uint64_t)1 << k; break; }
+    return m;
+}
+
+// frames.hpp g_rotSpawnOnly: of the spawn-triggered 2899 / 2900 (`spawnType`: the trigger dump holds no row of theirs), those whose groups no Spawn (1268) targets, nor any Spawn's remap turns a target
+// into. For each, the boxes (index into `boxes`) of the Toggle Orbs (1594) that spawn one of its groups when pressed: Activate Group on, or spawn only.
+// Other activators (a Count, a collision, an event, a Timer ...) are not followed: such a one does not fire here.
+template <class Members>
+inline std::unordered_map<int, std::vector<int>> rotSpawnOnly(const std::unordered_set<int>& spawnType, const std::unordered_map<int, TrigRow>& rows, const Members& members,
+                                                             const std::vector<TouchTrig>& boxes) {
+    std::unordered_set<int> spawned;
+    for (const auto& kv : rows) {
+        if (kv.second.id != 1268) continue;
+        if (kv.second.target > 0) spawned.insert(kv.second.target);
+        for (const auto& m : kv.second.remap) spawned.insert(m.second);
+    }
+    std::unordered_map<int, std::vector<int>> out;
+    for (const int uid : spawnType) {
+        std::unordered_set<int> own;
+        for (const auto& g : members)
+            if (std::find(g.second.begin(), g.second.end(), uid) != g.second.end()) own.insert((int)g.first);
+        bool targeted = false;
+        for (const int g : own) targeted = targeted || spawned.count(g) != 0;
+        if (targeted) continue;
+        std::vector<int>& orbs = out[uid];
+        for (size_t b = 0; b < boxes.size() && b < (size_t)kTouchBits; ++b) {
+            const auto o = rows.find(boxes[b].uid);
+            if (o != rows.end() && o->second.id == 1594 && (o->second.actgrp == 1 || o->second.sponly == 1) && own.count(o->second.target)) orbs.push_back((int)b);
+        }
+    }
+    return out;
+}
+
 inline int applyRotation(State& c, double uPrev, double dxUsed, long long t,
                          int input = 0, bool wasGrounded = false,
                          double sPrevY = 0.0, bool havePrevY = false, bool freshPress = true) {
@@ -753,7 +809,9 @@ inline int applyRotation(State& c, double uPrev, double dxUsed, long long t,
             if (e.id != 2900 || e.rotIdx < 0 || ((c.rotSpent >> k) & 1ull)) continue;
             const RotTrig& r = g_rotTrig[(size_t)e.rotIdx];
             // --shadowrotbook: on a tick the shadow stepped, the slots its pass turned the body with are the touches (a channel-only slot, which the pass leaves to the queue, keeps the old test)
-            const bool hitK = (g_shadowRotBook && t_rotBookOn && !e.chanOnly) ? (((t_rotBookBits >> k) & 1ull) != 0) : rotTouchHit(r, twx, twy, playerHalf(c.mode, c.mini != 0));
+            bool orbSet = false;   // g_rotSpawnOnly: a Toggle Orb that spawns it has fired in this state
+            for (const int b : e.orbBoxes) orbSet = orbSet || c.trig.test(b);
+            const bool hitK = !e.orbBoxes.empty() ? orbSet : (g_shadowRotBook && t_rotBookOn && !e.chanOnly) ? (((t_rotBookBits >> k) & 1ull) != 0) : rotTouchHitAt(r, twx, twy, playerHalf(c.mode, c.mini != 0), t);
             if (!hitK) continue;
             c.rotSpent |= (uint64_t)1 << k;
             if (e.swarm && e.swch >= 0 && e.swch <= 15) {
@@ -796,7 +854,7 @@ inline int applyRotation(State& c, double uPrev, double dxUsed, long long t,
             // kept reversing. The cursor is the channel's first element not yet spent.
             {
                 idx = beg;
-                while (idx < end && idx < 64 && ((c.rotSpent >> idx) & 1ull)) ++idx;
+                while (idx < end && idx < 64 && (((c.rotSpent >> idx) & 1ull) || g_rotQ[(size_t)idx].skip)) ++idx;   // (skip: --rotqgdarray, frames.hpp -- passed over, its bit left clear)
             }
             if (idx >= end) break;                       // (A) consumed to the end
             const RotQEntry& e = g_rotQ[(size_t)idx];
@@ -928,7 +986,7 @@ inline int applyRotation(State& c, double uPrev, double dxUsed, long long t,
         if (g_rotTouch && r.touch) {
             double twx, twy;
             fromFrame(f0, cCrossX, (double)c.y, twx, twy);
-            touchHitR = rotTouchHit(r, twx, twy, playerHalf(c.mode, c.mini != 0));
+            touchHitR = rotTouchHitAt(r, twx, twy, playerHalf(c.mode, c.mini != 0), t);
         }
         const bool crossed = touchHitR || (c.rev
             ? (uPrev > ru && cCrossX <= ru)
@@ -1313,6 +1371,7 @@ inline int applyRotation(State& c, double uPrev, double dxUsed, long long t,
         c.bandFloor = 0.f;
         c.bandCeil = 1e9f;
         c.bandRefY = 0.f;
+        c.bandBranch &= (uint8_t)~kBandHeldPortal;   // (--bandholdportal: the y it recorded is gone with the reference)
     }
     // ---- the tick's BUTTON, run again in the NEW frame -----------------------
     //
@@ -1558,7 +1617,21 @@ inline double tpExitShift(int uid, long long t, bool yAxis) {
     return d;
 }
 
-inline const bool kTpExitHookSet = (gdcol::g_tpExitShiftHook = &tpExitShift, true);   // the shadow's teleportPortal (collide.hpp) reads the same shift
+inline double tpExitTurn(int uid, long long t) {
+    if (!g_tpExitRot) return 0.0;
+    const auto it = g_tpExitRots.find(uid);
+    if (it == g_tpExitRots.end()) return 0.0;
+    double turn = 0.0;
+    for (const TpExitRot& r : it->second) {
+        const long long F = g_autoTrig[(size_t)r.a].fireT;
+        if (F < 0 || t <= F) continue;
+        const double u = r.durT > 0.0 ? std::min(1.0, (double)(t - F) / r.durT) : 1.0;
+        turn += r.total * gdEase(r.ease, r.erate, u);
+    }
+    return turn;
+}
+
+inline const bool kTpExitHookSet = (gdcol::g_tpExitShiftHook = &tpExitShift, gdcol::g_tpExitTurnHook = &tpExitTurn, true);
 
 // The dash line's slope for ring `ob` (dy per px of x). --dashclamp (speed.hpp): startDashing's
 // angle, in its float arithmetic; otherwise, and on a turned frame, tan(-rot).
@@ -1720,7 +1793,7 @@ inline bool applyFlySpiderRing(State& c, const Obj* ob, const StepCtx& K) {
 
 
 // --shadowsupply, Follow Player Y: the objects the follow pass of this tick put somewhere else for this state (placed by a running command, or sent away because their cell is far), as the shadow's world takes them. The shadow's tick sets it from followPassPlan (shadow_step.hpp).
-struct FollowPlaced { int uid; double cx, cy, dcy; bool far, slope; bool placed = false; };   // placed: a running Follow Player Y command moved it (else the windows' own place)
+struct FollowPlaced { int uid; double cx, cy, dcy; bool far, slope; bool placed = false, enabled = true; double windowY = 0.0; };   // cy/dcy describe the placement; windowY is the pre-overlay position
 
 inline thread_local std::vector<FollowPlaced> t_followPlaced;
 
@@ -1760,6 +1833,33 @@ inline thread_local bool t_ctrlBoxApplied = false;
 // that ended the PARENT's tick, and for the rest the one that ends this step's own.
 inline bool pressLatTwo(uint8_t mode) { return mode == 1 || mode == 3; }
 
+// --touchfollowrigid (triggers.hpp): the box moved by what its recorded companion has moved at tick t (nothing before the companion's first row).
+inline void followRecShift(const TouchTrig& T, long long t, double& bx, double& by) {
+    if (!T.followRec || T.followRec->empty()) return;
+    const std::vector<DynSample>& sm = *T.followRec;
+    size_t lo = 0, hi = sm.size();
+    while (lo + 1 < hi) {
+        const size_t md = (lo + hi) / 2;
+        if (sm[md].t <= t) lo = md; else hi = md;
+    }
+    if (sm[lo].t > t) return;
+    bx += (double)sm[lo].cx - (double)sm.front().cx;
+    by += (double)sm[lo].cy - (double)sm.front().cy;
+}
+// --followtouchbox (triggers.hpp): the follow values the tick's pass has just left (followPassPlan), for the touch test of the same tick: the game moves the group before its collision pass. Set by the
+// shadow's tick.
+inline thread_local float t_followFNew[kFollowYSlots] = {0.f, 0.f};
+inline thread_local uint8_t t_followOkNew = 0;
+// ...and the box's height for a state whose slot holds the box's trigger: F + (y0 - y0ref) * (1 - k)^n, n the moves made by tick t (the command moves on the ticks 1 .. dur + 1 after its
+// crossing). false = not placed (another trigger owns the slot, the value or the crossing tick is unknown): the caller keeps the place it had.
+inline bool followYBoxPlace(const TouchTrig& T, const float F[kFollowYSlots], uint8_t ok, double x, long long t, double& by) {
+    if (T.followYCmd < 0 || (size_t)T.followYCmd >= g_followYs.size()) return false;
+    const FollowY& f = g_followYs[(size_t)T.followYCmd];
+    if (f.slot < 0 || f.slot >= kFollowYSlots || followOwner(f.slot, x) != T.followYCmd || !(ok & (1u << f.slot)) || f.tAct < 0 || t < f.tAct) return false;
+    const double n = std::min((double)(t - f.tAct), std::floor(f.durTicks + 1.0));
+    by = (double)F[f.slot] + (T.followYy0 - f.y0ref) * std::pow(1.0 - f.k, n);
+    return true;
+}
 // --pressfresh (triggers.hpp): does a press that begins on this step fire toggle block T in the
 // button pass that ends the parent's tick? Only in a latency-2 mode (pressLatTwo, the parent's
 // mode), against the parent's box -- the boxes the parent's collision pass touched -- and not while
@@ -1776,6 +1876,7 @@ inline bool pressFreshFires(const TouchTrig& T, const State& par, long long t) {
         bx += (double)fo.cx - T.followX0;
         by += (double)fo.cy - T.followY0;
     }
+    if (!followYBoxPlace(T, par.followF, par.followOk, (double)par.xAbs, t - 1, by)) followRecShift(T, t, bx, by);
     const double h0 = playerHalf(par.mode, par.mini != 0);
     if (!(std::fabs((double)par.xAbs - bx) < T.hw + h0 && std::fabs((double)par.y - by) < T.hh + h0))
         return false;
@@ -1813,8 +1914,11 @@ inline void followPassPlan(const State& s, const StepCtx& K, bool half2, float f
         }
         placeCmd[sl] = own;
         if (n >= 0) {
-            fac[sl] = std::pow(1.0 - f.k, (double)std::min<long long>(n, 1000000));
-            facPrev[sl] = std::pow(1.0 - f.k, (double)std::min<long long>(n - 1, 1000000));
+            // The command moves on the ticks 1 .. dur + 1 after its crossing and then leaves every object where it is: the others stop closing on the reference when it stops closing on the player.
+            // (calib_followyend: two markers 240 px apart under speed 0.05 / 0.5 s, 0.2 / 0.1 s, 1 / 0.05 s make 121, 25 and 13 moves and stay 52.4, 66.6 and 5.7 px apart for the rest of the flight.)
+            const long long nEnd = (long long)std::floor(f.durTicks + 1.0);
+            fac[sl] = std::pow(1.0 - f.k, (double)std::min<long long>(n, nEnd));
+            facPrev[sl] = std::pow(1.0 - f.k, (double)std::min<long long>(n - 1, nEnd));
         }
     }
     if (!K.fol) return;
@@ -1828,16 +1932,23 @@ inline void followPassPlan(const State& s, const StepCtx& K, bool half2, float f
         const int sl = (r.cmd == kFollowSecCmd || big) ? -1 : g_followYs[r.cmd].slot;
         const bool placed = sl >= 0 && placeCmd[sl] == (int)r.cmd;
         const Obj* orig = (*src[r.win])[r.idx];
-        const double yFiled = bigDyn ? orig->cy : r.y0;
+        const bool enabled = orig->recOn != 0 && orig->onNew == 0;
+        // --bigsecframe: in a turned frame the player (secX, s.y) and the object (cx, cy) are the model's turned coordinates and FollowRef::y0 is the level's own; the cells are the game's, so all are taken back to it.
+        double plX = secX, plY = (double)s.y, obX = orig->cx, obY = orig->cy;
+        if (g_bigSecFrame && (s.frame & 3) != 0) {
+            fromFrame((int)(s.frame & 3), secX, (double)s.y, plX, plY);
+            fromFrame((int)(s.frame & 3), (double)orig->cx, (double)orig->cy, obX, obY);
+        }
+        const double yFiled = bigDyn ? obY : r.y0;
         const bool farCell = big
-            ? (std::abs(gdSectionCell(orig->cx) - gdSectionCell(secX)) > 1
+            ? (std::abs(gdSectionCell(obX) - gdSectionCell(plX)) > 1
                || (g_dynamicLevelHeight
-                   && std::abs(gdSectionCell(yFiled) - gdSectionCell((double)s.y)) > 1))
+                   && std::abs(gdSectionCell(yFiled) - gdSectionCell(plY)) > 1))
             : secAll
-            && (std::abs(gdSectionCell(orig->cx) - gdSectionCell(secX)) > 1
-                || std::abs(gdSectionCell(r.y0) - gdSectionCell((double)s.y)) > 1);
+            && (std::abs(gdSectionCell(obX) - gdSectionCell(plX)) > 1
+                || std::abs(gdSectionCell(r.y0) - gdSectionCell(plY)) > 1);
         if (!placed && !farCell) {
-            out.push_back({orig->uid, orig->cx, orig->cy, orig->dcy, false, orig->slope != 0});
+            out.push_back({orig->uid, orig->cx, orig->cy, orig->dcy, false, orig->slope != 0, false, enabled, orig->cy});
             continue;
         }
         double cy = orig->cy, dcy = orig->dcy;
@@ -1848,7 +1959,7 @@ inline void followPassPlan(const State& s, const StepCtx& K, bool half2, float f
             cy = y;
             dcy = y - yPrev;
         }
-        out.push_back({orig->uid, orig->cx, farCell ? orig->cy : cy, farCell ? 0.0 : dcy, farCell, orig->slope != 0, placed});
+        out.push_back({orig->uid, orig->cx, cy, dcy, farCell, orig->slope != 0, placed, enabled, orig->cy});
     }
 }
 
@@ -2066,6 +2177,19 @@ inline bool touchOwnOn(const TouchTrig& T, long long t, const State* st) {
 // measured on a cube in the air; a flying mode spends its press every tick.
 // --boxarm: an axis-aligned square (half h) against a box of half sides hw, hh turned rotDeg degrees clockwise --
 // GD's sense, so the box's axes are at -rotDeg -- by separating axes. Touching counts.
+inline bool turnedSquareMeetsTurnedBox(double px, double py, double h, double pRotDeg, double cx, double cy, double hw, double hh, double rotDeg) {   // --touchplayerobb: both turned (cocos degrees), separating axes
+    const double ta = -pRotDeg * 3.14159265358979 / 180.0, tb = -rotDeg * 3.14159265358979 / 180.0;
+    const double ca = std::cos(ta), sa = std::sin(ta), cb = std::cos(tb), sb = std::sin(tb);
+    const double dx = px - cx, dy = py - cy;
+    const double axes[4][2] = {{ca, sa}, {-sa, ca}, {cb, sb}, {-sb, cb}};
+    for (const auto& ax : axes) {
+        const double d = std::fabs(dx * ax[0] + dy * ax[1]);
+        const double rp = h * (std::fabs(ca * ax[0] + sa * ax[1]) + std::fabs(-sa * ax[0] + ca * ax[1]));
+        const double rq = hw * std::fabs(cb * ax[0] + sb * ax[1]) + hh * std::fabs(-sb * ax[0] + cb * ax[1]);
+        if (d > rp + rq) return false;
+    }
+    return true;
+}
 inline bool squareMeetsTurnedBox(double px, double py, double h, double cx, double cy, double hw, double hh,
                                  double rotDeg) {
     const double th = -rotDeg * 3.14159265358979 / 180.0;
@@ -2087,6 +2211,7 @@ inline bool squareMeetsTurnedBox(double px, double py, double h, double cx, doub
 // the block fires up to y 1928.643 / 1928.627 on row 2830 and not from 1928.743 / 1928.727 - one threshold, the half sum 20.7 + 9 from the block's centre, on the row of the press tick; the rows
 // before and after give two different ones. The box test below reads the row after it in a latency-2 mode (the parent of the step that takes the press) and missed that press by 0.11 px.
 inline thread_local const std::vector<int>* t_bodyRingFired = nullptr;
+inline thread_local const std::vector<int>* t_bodyRingTail = nullptr;   // ...the ones of them the collision pass fired (a contact), the rest being a head's (pushButton): State::trigBtn
 inline thread_local bool (*t_bodyRingKnown)(int uid) = nullptr;
 // ...and the rings the body fired in the step this thread made last, for the world's tog update that follows the step (model.hpp togWorldStep takes them once; not valid = no shadow step was made)
 struct BodyFiredOut { bool valid = false; std::vector<int> uids; };
@@ -2205,6 +2330,7 @@ inline void markTouched(State& c, const StepCtx& K, double preY, bool btnHeld,
             bx += (double)fo.cx - T->followX0;
             by += (double)fo.cy - T->followY0;
         }
+        if (!followYBoxPlace(*T, t_followFNew, t_followOkNew, K.x, (long long)K.t, by)) followRecShift(*T, (long long)K.t, bx, by);
         // --boxarm (constants.hpp): in a dual, the second body enters a toggle block (a press box that switches
         // its group on) at its own x and y, the test --p2touch prints. A custom level's dual-wave corridor has a
         // block for each body, the second one's at the second body's height, and four of its seven switched-off
@@ -2254,13 +2380,21 @@ inline void markTouched(State& c, const StepCtx& K, double preY, bool btnHeld,
         // has a rect around the turn (149 x 149), so there the oriented box decides alone; SubZero 4001's toggle uid13410
         // has an unturned 63 x 63 rect under a 62.7 square turned -26, whose corners stick out of it -- the model fired the
         // box from those corners, and the iteration-2 search walled at x=24,775 where the rect alone lets it through.
-        const bool rectGate = !T->obb || rb
+        // --touchplayerobb: a wave meets a turned box by its outer oriented box (constants.hpp)
+        const bool waveObb = g_touchPlayerObb && c.mode == 4 && T->obb && !rb;
+        const double hOuter = c.mini != 0 ? 3.0 : 5.0;   // measured: the wave's box is 10 x scale (see the flag's comment in constants.hpp)
+        // ...turned by the PREVIOUS tick's rotation (the parent's), as the game's test sees it: on the rig 122 of 130 first-fire ticks agree with the parent's rotation, 118 with this tick's
+        const double playerRotForBox = par ? (double)par->rot : (double)c.rot;
+        const bool rectGate = !T->obb || rb || waveObb   // a wave against a turned box: no rect gate (the oriented test below decides; measured on a rig, see constants.hpp)
             || (std::fabs((double)c.xAbs - bx) < T->hw + half
                 && (std::fabs(yNow - by) < T->hh + half || std::fabs(preY - by) < T->hh + half));
         const bool p1In = rectGate
             && (rb
             ? (squareMeetsTurnedBox((double)c.xAbs, yNow, half, rb->cx, rb->cy, T->hw, T->hh, rb->rot)
                || squareMeetsTurnedBox((double)c.xAbs, preY, half, rb->cx, rb->cy, T->hw, T->hh, rb->rot))
+            : waveObb
+            ? (turnedSquareMeetsTurnedBox((double)c.xAbs, yNow, hOuter, playerRotForBox, bx, by, T->obbHw, T->obbHh, T->obbRot)
+               || turnedSquareMeetsTurnedBox((double)c.xAbs, preY, hOuter, playerRotForBox, bx, by, T->obbHw, T->obbHh, T->obbRot))
             : T->obb
             ? (squareMeetsTurnedBox((double)c.xAbs, yNow, half, bx, by, T->obbHw, T->obbHh, T->obbRot)
                || squareMeetsTurnedBox((double)c.xAbs, preY, half, bx, by, T->obbHw, T->obbHh, T->obbRot))
@@ -2291,6 +2425,12 @@ inline void markTouched(State& c, const StepCtx& K, double preY, bool btnHeld,
                 // level-wide and first-entry-only, so it cannot tell two
                 // worldlines apart; this can.
                 c.fireB[b] = (uint16_t)fireAt;
+                {   // State::trigBtn: was the call the button phase's? A press box only: a spawn ring takes the press itself; the body's own fire is a head's unless the pass made it (a contact);
+                    // without the body, a press that begins on this step (the fresh fire, the off switch's, the parent's box) is the button pass, a held button entering the box the collision pass
+                    const bool tailFire = bodyFire && t_bodyRingTail && std::find(t_bodyRingTail->begin(), t_bodyRingTail->end(), T->uid) != t_bodyRingTail->end();
+                    const bool btnPhase = T->press && b < 32 && (T->spawnRing || (byBody ? (bodyFire && !tailFire) : btnFresh));
+                    if (b < 32) { if (btnPhase) c.trigBtn |= (1u << b); else c.trigBtn &= ~(1u << b); }
+                }
                 // --touchcensus: which test admitted this entry. "y" = the
                 // player's y this tick overlaps; "preY" = only the y passed in
                 // as preY does (the callers pass the parent state's y).

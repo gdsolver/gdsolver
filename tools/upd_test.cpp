@@ -3,6 +3,7 @@
 // Per row the entry image is given to upd::playerUpdate(dt) and the result is compared with the exit image byte by byte, leaving out the fields that are not physics
 // (rand(), the wall clock, the colours / sprite words). A row passes when no compared byte differs. The summary lists the offsets that differ and on how many rows.
 //   cl /std:c++17 /O2 /EHsc /I dp/src tools/upd_test.cpp
+#include "dp/constants.hpp"   // the dp headers read these globals; constants.hpp comes first, as in dpcore
 #include "dp/upd.hpp"
 
 #include <algorithm>

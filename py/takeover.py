@@ -351,8 +351,68 @@ def custom_start_args(level_dir: Path, plan: Path, out_base: Path,
     return args
 
 
+# The options of a solver call that belong to the call, not to the level: its output, its length and width,
+# and the files the loop wrote for that one call. A replay brings its own.
+COLD_DROP_VALUE = {"--out", "--horizon", "--cap", "--capladder", "--threads", "--groups", "--groupsauto",
+                   "--bandtrack", "--xtrack", "--camtrack", "--fixups"}
+
+
+def cold_solver_args(coldlog: Path, cold_data: Path, call: int = 1) -> tuple[list[str], str]:
+    """The level's own solver arguments, taken from call `call` (1 = the head call) of a cold run's
+    result.txt and pointed at `cold_data`, a copy of that run's data directory: what the loop hands
+    leveldp beyond the object dumps -- the trigger shadow and its tables, the crossing rules, the
+    rotation queue. The check's hand-built argv carried none of them, so its model was not the cold
+    loop's model: a Move locked to the camera was placed by the old rule, and a reversed run read its
+    Gravity triggers by another branch (a custom level, two partings that the cold's own argv does not
+    have). Returns the arguments and one line that says where they came from."""
+    from cold_manifest import PER_CALL
+    lines = [l for l in coldlog.read_text(encoding="utf-8", errors="replace").splitlines()
+             if "solver args: --out " in l]
+    if not lines or call < 1 or call > len(lines):
+        raise SystemExit(f"{coldlog}: no solver call #{call} ({len(lines)} calls with --out)")
+    args = lines[call - 1].split("solver args: ", 1)[1].split()
+    src = None
+    for x in args:
+        y = x.replace("\\", "/")
+        if "/session/data/" in y:
+            src = y.split("/session/data/")[0] + "/session/data"
+            break
+    drop = COLD_DROP_VALUE | set(PER_CALL)
+    res: list[str] = []
+    missing: list[str] = []
+    i = 0
+    while i < len(args):
+        x = args[i]
+        if x in drop:
+            i += 2
+            continue
+        if src:
+            y = x.replace("\\", "/")
+            if src in y:
+                y = y.replace(src, cold_data.as_posix())
+                for part in y.replace("=", ",").split(","):
+                    if part.startswith(cold_data.as_posix() + "/") and not Path(part).exists():
+                        missing.append(Path(part).name)
+                x = y
+        res.append(x)
+        i += 1
+    # A level whose loop ran with the rotation queue gets it from the head too, as cfg dprotseedhead
+    # gives it: the head call itself is made before the queue's order is known.
+    queued = any("--rotqueue" in l for l in lines)
+    added = False
+    if queued and "--rotqueue" not in res:
+        res += ["--rotqueue", "--startrotq", "0,0"]
+        added = True
+    note = (f"model argv: the solver args of call #{call} of {len(lines)} in {coldlog} "
+            f"({len(res)} arguments, data {cold_data}; rotation queue "
+            f"{'in the call' if queued and not added else 'added from the head (--startrotq 0,0)' if added else 'not used by that run'}"
+            f"{'; MISSING in the data: ' + ' '.join(sorted(set(missing))) if missing else ''})")
+    return res, note
+
+
 def model_argv(level_dir: Path, plan: Path, out_base: Path, leveldp: Path,
-               level: int, replay_rows: dict[int, dict] | None = None) -> list[str] | None:
+               level: int, replay_rows: dict[int, dict] | None = None,
+               cold_args: list[str] | None = None, cold_data: Path | None = None) -> list[str] | None:
     """leveldp's replay of `plan`, built the way fidelity_diff.model_replay builds it, from the
     lab's dumps for an official level or from the dumps the check's own replay wrote (a custom
     level also gets custom_start_args)."""
@@ -367,6 +427,30 @@ def model_argv(level_dir: Path, plan: Path, out_base: Path, leveldp: Path,
         objrects = level_dir / "objrects.txt"
         trig, grp, obb = (level_dir / "triggers.txt", level_dir / "objgroups.txt",
                           level_dir / "obb.txt")
+    if cold_args is not None and cold_data is not None:
+        # the cold loop's own arguments (cold_solver_args): the level files are that run's
+        objrects = cold_data / "objrects.txt"
+        if not objrects.exists():
+            return None
+        args = [str(objrects), "--replay", str(plan), "--out", str(out_base)] + list(cold_args)
+        args += groups_args(plan)
+        if "--shadowstep=all" not in args:
+            args.append("--shadowstep=all")
+        if replay_rows:
+            from quick_regress import start_fields
+            t0 = min(replay_rows)
+            args += ["--start", start_fields(t0, replay_rows[t0], plan)]
+            try:
+                args += ["--startband", f"{float(replay_rows[t0]['pmin']):g},{float(replay_rows[t0]['pmax']):g}"]
+            except (KeyError, ValueError):
+                pass
+            xt = Path(str(out_base) + ".xtrack.txt")
+            with xt.open("w", newline="", encoding="utf-8") as f:
+                f.write("tick,x\n")
+                for t in sorted(replay_rows):
+                    f.write(f"{t},{float(replay_rows[t]['x']):.4f}\n")
+            args += ["--xtrack", str(xt)]
+        return [str(leveldp)] + args
     if not objrects.exists():
         return None
     args = [str(objrects), "--replay", str(plan), "--out", str(out_base)]
@@ -401,6 +485,19 @@ def cmd_check(a) -> int:
     data_root = _WorkerBase(a.worker_id, Path(a.workers_root)).data
     level_dir = run / "level"
     official = (LEVEL_DATA / f"objrects_lv{level}.txt").exists()
+    cold_args = cold_data = None
+    if getattr(a, "solver_args_from", ""):
+        if not getattr(a, "cold_data", ""):
+            print("--solver-args-from needs --cold-data (a copy of that cold run's data directory)")
+            return 1
+        cold_data = Path(a.cold_data)
+        cold_args, note = cold_solver_args(Path(a.solver_args_from), cold_data, getattr(a, "solver_call", 1))
+        print(note)
+        print("model argv: " + " ".join(cold_args))
+    elif not a.no_model:
+        print("model argv: built by hand (the object dumps, --groups, --shadowstep=all and the start): NOT the cold "
+              "loop's solver arguments -- no trigger shadow, no rotation queue. A parting it shows is this "
+              "argv's; pass --solver-args-from <a cold run's result.txt> --cold-data <its data> for the loop's model")
     results = []
     for att in attempts:
         name = att.get("file", "")
@@ -447,7 +544,7 @@ def cmd_check(a) -> int:
         # 2. the model against the headless replay
         if not a.no_model:
             base = tk / f"{stem}.model"
-            argv = model_argv(level_dir, plan, base, Path(a.leveldp), level, replay_rows)
+            argv = model_argv(level_dir, plan, base, Path(a.leveldp), level, replay_rows, cold_args, cold_data)
             objrects = Path(argv[1]) if argv else None
             if argv is None:
                 out["model"] = {"status": "no level dumps"}
@@ -508,6 +605,55 @@ def cmd_check(a) -> int:
     return 0
 
 
+def cmd_model(a) -> int:
+    """The model leg of check without the game: one plan, a dump of its flight, a cold run's solver
+    arguments. The control for those arguments: a plan the cold loop itself flew, against that run's own
+    dump, has to part where the loop's log says it did."""
+    plan, out_base = Path(a.plan), Path(a.out)
+    cold_data = Path(a.cold_data)
+    cold_args, note = cold_solver_args(Path(a.solver_args_from), cold_data, a.solver_call)
+    print(note)
+    print("model argv: " + " ".join(cold_args))
+    dumps = read_dump(Path(a.dump))
+    rows = dumps.get(a.attempt) if a.attempt else max(dumps.values(), key=len, default={})
+    if not rows:
+        print(f"no rows for attempt {a.attempt or '(longest)'} in {a.dump}")
+        return 1
+    out_base.parent.mkdir(parents=True, exist_ok=True)
+    argv = model_argv(cold_data, plan, out_base, Path(a.leveldp), 0, rows, cold_args, cold_data)
+    if argv is None:
+        print(f"no objrects.txt in {cold_data}")
+        return 1
+    if a.groups:
+        if "--groups" in argv:
+            i = argv.index("--groups")
+            del argv[i:i + 2]
+        argv += ["--groups", a.groups]
+    r = subprocess.run(argv, stdout=subprocess.PIPE, text=True, errors="replace")
+    Path(str(out_base) + ".stdout.txt").write_text(r.stdout, encoding="utf-8")
+    verdict = [l for l in r.stdout.splitlines() if l.startswith("REPLAY: ") and ("DIED" in l or "SURVIVED" in l)]
+    print(f"leveldp exit {r.returncode}: {verdict[-1] if verdict else 'no REPLAY verdict'}")
+    trace = Path(str(out_base) + ".trace.csv")
+    if not trace.exists():
+        return 1
+    first = None
+    n = 0
+    with trace.open(newline="", encoding="utf-8") as f:
+        for m in csv.DictReader(f):
+            g = rows.get(int(m["tick"]))
+            if g is None:
+                continue
+            n += 1
+            if abs(float(m["x"]) - float(g["x"])) > a.tol or abs(float(m["y"]) - float(g["y"])) > a.tol:
+                first = (int(m["tick"]), float(m["x"]), float(m["y"]), float(g["x"]), float(g["y"]))
+                break
+    if first:
+        print(f"first parting over {a.tol}: t={first[0]} model ({first[1]:.3f}, {first[2]:.3f}) game ({first[3]:.3f}, {first[4]:.3f}); {n} rows compared up to it")
+    else:
+        print(f"no parting over {a.tol} in {n} rows (game rows {len(rows)})")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -545,9 +691,32 @@ def main(argv=None) -> int:
     c = sub.add_parser("check", help="replay and model-compare every attempt of a run")
     c.add_argument("run", help="the run directory play wrote")
     c.add_argument("--no-model", action="store_true")
+    c.add_argument("--solver-args-from", default="",
+                   help="a cold run's result.txt of this level: the model replays with that run's solver "
+                        "arguments (the trigger shadow, the rotation queue, ...) instead of a hand-built argv")
+    c.add_argument("--cold-data", default="",
+                   help="with --solver-args-from: a copy of that cold run's data directory (the level dumps "
+                        "and the trigger shadow's tables)")
+    c.add_argument("--solver-call", type=int, default=1,
+                   help="with --solver-args-from: which solver call's arguments (1 = the head call)")
     common(c)
 
+    m = sub.add_parser("model", help="the model leg alone: replay one plan with a cold run's solver "
+                                     "arguments and compare with a dump (no game)")
+    m.add_argument("--plan", required=True)
+    m.add_argument("--dump", required=True, help="the game's dump.csv of that plan's flight")
+    m.add_argument("--attempt", default="", help="the dump's attempt (default: its longest)")
+    m.add_argument("--solver-args-from", required=True)
+    m.add_argument("--cold-data", required=True)
+    m.add_argument("--solver-call", type=int, default=1)
+    m.add_argument("--groups", default="", help="the flight's own recording (default: <plan>.groups.live.txt if there)")
+    m.add_argument("--out", required=True, help="output base (…trace.csv is written beside it)")
+    m.add_argument("--leveldp", default=str(LEVELDP_EXE))
+    m.add_argument("--tol", type=float, default=0.3)
+
     a = ap.parse_args(argv)
+    if a.cmd == "model":
+        return cmd_model(a)
     return cmd_play(a) if a.cmd == "play" else cmd_check(a)
 
 
