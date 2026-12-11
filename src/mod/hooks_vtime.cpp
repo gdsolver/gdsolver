@@ -39,6 +39,8 @@ class $modify(VTimeScheduler, cocos2d::CCScheduler) {
 };
 
 // cfg `rotdbg=<t0>,<t1>` (print only): every setRotation on player 1 in the tick range, with its return address.
+// Not on Android: android64's PlayerObject::setRotation is a 4-byte function (libcocos2dcpp.so 2.2091, 0x74dc70), so a hook's 16-byte jump would overwrite the start of setFlipX behind it.
+#ifdef GEODE_IS_WINDOWS
 class $modify(RotDbgPlayer, PlayerObject) {
     GDSOLVER_HOOK_GUARD()
     void setRotation(float r) {
@@ -70,6 +72,8 @@ class $modify(RotDbgPlayer, PlayerObject) {
 // made from the camera, so the band a flier is held to jittered by about 0.5 from one run to the next and with
 // fastloops. With camrand the generator is seeded from the tick before each camera update, so a draw depends on the
 // tick alone.
+#endif
+
 class $modify(CamRandLayer, GJBaseGameLayer) {
     GDSOLVER_HOOK_GUARD()
     void updateCamera(float dt) {

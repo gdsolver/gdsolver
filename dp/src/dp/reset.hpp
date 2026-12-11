@@ -1,5 +1,6 @@
 #pragma once
 #include "dp/fixup.hpp"
+#include "dp/reach.hpp"
 #include "dp/cam_y_obs.hpp"
 #include "dp/clearance.hpp"
 #include "dp/game_event.hpp"
@@ -109,6 +110,7 @@ inline void resetInvocationState() {
     dp::gdcam::g_camFloorGd = false;  // --camfloorgd (cam_model.hpp)
     dp::gdcam::g_camFloorFresh = false;   // --camfloorfresh (cam_model.hpp)
     dp::gdcam::g_camTpVoid = false;   // --camtpvoid (cam_model.hpp)
+    dp::gdcam::g_camExitAxis = false;   // --camexitaxis (cam_model.hpp)
     gdtrig::g_areaCentreCover = false;   // --areacentrecover (trigshadow.hpp)
     gdtrig::g_touchOwnOff = false;   // --touchownoff (trigshadow.hpp)
     gdtrig::g_touchCallLog = false;   // --touchcalllog (trigshadow.hpp)
@@ -124,6 +126,7 @@ inline void resetInvocationState() {
     dp::gdev::g_crossPendKey = false;   // --crosspendkey (game_event.hpp)
     dp::gdev::g_lockXKeyParts = 3;   // --lockxkeyparts (game_event.hpp)
     gdtrig::g_noopEditCover = false;   // --noopeditcover (trigshadow.hpp)
+    gdtrig::g_kfOn = false; gdtrig::g_kfTable.clear();   // --keyframes (trigshadow.hpp)
     dp::gdcam::g_camNoGroupSpawn = false;   // --camnogroupspawn (cam_model.hpp)
     dp::gdcam::g_camTouchRot = false;   // --camtouchrot (cam_model.hpp)
     dp::gdcam::g_camStaticNoTarget = false;   // --camstaticnotarget (cam_model.hpp)
@@ -134,13 +137,16 @@ inline void resetInvocationState() {
     g_portalObb = true;
     g_portalObbMode = true;
     g_portalObbInv = false;
-    g_obbScale = true;
     g_capHoldClass = false;
+    g_capBoxClass = false;
+    g_ringChainHop = false;
+    g_tpRotKeepX = false;
+    gdtrig::g_tpLate = false;
+    g_touchOffMask = TouchMask{};
     g_capHoldPair = false;
     g_shadowSupply = true;
     g_supSizePastRec = false;
     g_supSizePastRecPlaced.store(0);
-    g_dashRingRot = true;
     g_bigSecFrame = false;
     g_tapMoverOn = true;
     g_tapRandomUids.clear();
@@ -166,17 +172,31 @@ inline void resetInvocationState() {
     g_chanSwitch.clear();
     g_areaAdd = true;
     g_touchOwnOff = true;
-    g_tapDisarm = true;
     g_touchVisited = false;
     g_noStepMemo = true;
     g_preShare = true;
     g_worldMerge = true;
     g_worldMergeCheck = false;
     g_prevOwn = false;
-    g_lockXTick = false;
     g_replayKeep = true; g_replayKeepCheck = false;
     g_supView = false;
     g_groupPar = true;
+    g_fed3640 = false;
+    g_padRotSup = false;
+    g_portalRotSup = false;
+    g_rotSpawnTouch = false;
+    g_supplyRings = false;
+    g_orbRotSup = false;
+    g_touchRotGp = true;
+    g_recCollChain = false;
+    g_orbChainOnRec = false;
+    g_behindOrb = false;
+    g_scaledObb = false;
+    g_atDiag = false;
+    g_memGuardShadow = false;
+    g_pageDedup = true;
+    g_spawnLogShare = true;
+    g_unreadDiag = false;
     g_groupParCheck = false;
     g_groupParBreak = false;
     g_nanSlopeDropped = 0;
@@ -203,7 +223,6 @@ inline void resetInvocationState() {
     g_tpExitRots.clear();
     g_tpExitMove = true;
     g_tpExitMoves.clear();
-    g_moverExtendVel = false;
     g_shadowRotProbe = false;
     g_canonOrder = 0;
     g_canonShuffle = 0;
@@ -226,11 +245,11 @@ inline void resetInvocationState() {
     g_noColOneWay = true;
     g_noColStatic = true;
     g_recTouchGiven = false;
-    g_touchRetimeCause = true;
     g_touchRetimeMixed = false;
     g_mixedEvals = 0;
     { std::lock_guard<std::mutex> lk(g_mixedMu); g_mixedStat.clear(); }
     g_statHoldRecBoxHits = 0;
+    g_reachOn = false; reachReset();
     g_recTouch.clear();
     g_recTouchBit.fill(-1);
     g_inRecon = false;
@@ -276,11 +295,8 @@ inline void resetInvocationState() {
     // dynamics.hpp
     g_recPhase = TouchMask{};
     g_autoTrig.clear();
-    g_autoStop = true;
     g_autoStopBy.clear();
     g_autoDisarm.clear();
-    g_dynObbRot = true;
-    g_autoTrigFrame = true;
     g_rotated.clear();
     g_rotSpec.clear();
     g_rotTailParts.clear();
@@ -290,7 +306,6 @@ inline void resetInvocationState() {
     g_xTrackW.clear();
     g_xTrackCh.clear();
     g_xTrackChan = false;
-    g_xTrackWorld = false;
     g_camRows.clear();
     g_camXtrackRaw.clear();
     g_camFromFile = false;
@@ -307,6 +322,7 @@ inline void resetInvocationState() {
     g_evPreAnchor = std::numeric_limits<long long>::max();
     g_dynDbg = -1;
     g_dynPosDumpT.clear();
+    g_obbDumpLo = 0.0; g_obbDumpHi = -1.0;
     if (g_geoDumpF) std::fclose(g_geoDumpF);   // --geodump (dynamics.hpp): print only, per call
     g_geoDumpF = nullptr;
     g_geoT0 = 0;
@@ -323,8 +339,6 @@ inline void resetInvocationState() {
     g_formulaRecMiss.store(0);
     // The rotation router's counts (`rotplace:` prints them). The loader only adds to them, so
     // in-process every call printed the sum over all the calls before it.
-    g_rotSeen = 0;
-    g_rotRouted = 0;
     // ...and three flags the audit had been carrying as known defects. Two are
     // diagnostics, but g_rotSplit was not (removed: rotation splitting is
     // physics, not instrumentation, and is always on now).
@@ -385,6 +399,9 @@ inline void resetInvocationState() {
     g_qfoldLo = -1;
     g_qfoldHi = -1;
     g_rotQToggle = false;
+    g_rotTouchOff = false;
+    g_ctrlCrossDual = false;
+    g_ctrlTrigs2.clear();
     g_rotQOff.clear();
     g_rotQAutoTog.clear();
     g_rotQUidSet.clear();
@@ -395,6 +412,8 @@ inline void resetInvocationState() {
     g_touchCensus = false;
     g_touchStops.clear();
     g_anchorRide = true;
+    g_pcSpawn = true;
+    g_ctrlWinRelease = true;
     g_gpHandoff.clear();
     g_vetoPhys = false;
     g_resimLadderPartial = false;
@@ -439,8 +458,6 @@ inline void resetInvocationState() {
     g_ctrlWin.clear();
     g_ctrlWinLag = true;
     g_ctrlWin2.clear();
-    g_recInterpSize = true;
-    g_recInterpSlow = true;
     g_ballStakeSeed = false;
     g_rotQ64 = true;
     g_partialByX = false;
@@ -458,23 +475,31 @@ inline void resetInvocationState() {
     g_seedHistT0 = -1;
     g_shadowAreaXy0 = false;
     g_noPlaceFormula = true;
-    g_noPlaceTurned = true;
+    g_xlockCover = true;   // --xlockcover (constants.hpp; on, --no-xlockcover is the off arm)
+    g_camBoundCover = false;   // --camboundcover (constants.hpp)
     g_p2GravBoth = true;
     g_dualGravTouch = false;
     g_ringLiveSize = true;
     g_shadowRingObb = false;
-    g_incUEvents = true;
     g_shadowFollowTrig = true;
     g_shadowRandom = false;
+    g_shadowParticleNoDraw = false;
     g_shadowRingRefire = true;
     g_supplyOnRec = true;
     g_touchPlayerObb = true;
-    g_togQuiet = true;
+    g_tpTouchObb = false;
     g_tapNarrowGate = false;
     g_touchQuiet = false;
     g_touchQuietAreas.clear();
     g_rotSpawnPre.clear();
     g_supplyCentre = false;
+    g_sameTickEdge = false;
+    g_gravRevTurn = false;
+    gdtrig::g_shadowRgOrd = false;
+    gdcol::g_shadowRevKeepEver = false;
+    g_slopeOffLag = false;
+    g_tapTrialShRing = false;
+    t_gravRevTurnX = std::nan("");
     g_shadowTimeCover = false;
     g_shadowCamFire = false;
     g_shadowDashAge = false; g_seedDashAgeKnown = false; g_seedDashAge = -1; g_seedDashAgeT = -1; g_seedUnderUid = -1; g_seedUnderT = -1; g_seedUnderUid2 = -1; g_seedUnderT2 = -1;
@@ -486,7 +511,6 @@ inline void resetInvocationState() {
     gdev::evChainReset();   // the level's event record (State::evgate's chain) and the events its Event triggers listen for
     gdev::g_supplyEventUids.clear();   // ...and the objects only an Event trigger's chain switches (dynamics.hpp applyTriggersImpl): a one-session run's next level must not meet the last one's uids
     g_sameTick = true;
-    g_offAfter = true;
     g_unlinkTrigs.clear();
     g_ctrlTrigs.clear();
     g_pcTrigs.clear();
@@ -641,12 +665,14 @@ inline void resetInvocationState() {
     g_ladderOverCapStop = true;
     g_ladderFirstHit = true;
     g_capEnvelope = false;
+    g_rotPreTapLazy = false;
     g_lossyStat = false;
     g_lossy = LossyStat{};
     g_yBound = 700.0;
 
     // triggers.hpp
     g_touch.clear();
+    g_rotTouchBoxes.clear();
     g_touchFollowObjs = nullptr;   // pointed into the last call's Level
     g_touchFollowRigid = false;
     g_followTouchBox = false;
@@ -743,6 +769,7 @@ inline void resetInvocationState() {
     g_needTrig = TouchMask{};
     g_needTrigUids.clear();
     g_needUnseen = false;
+    g_needDropPassed = false;
     g_airPress = kDefAirPress;
     g_refAdopt = false;
     g_refAdoptSl = false;

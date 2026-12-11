@@ -243,7 +243,14 @@ inline thread_local uint8_t g_deadKind = kDeathPhysics;
 // window gate's (ctrlTrigInputOff). [M] 222 of the 256 ctrlOff 1 -> 0 ticks of the 63 custom flights' dumps are a tick that crossed a non-gated enabling 2899; the rest are touch / spawn-fired or not x-crossed.
 // Called by the old tick and by the shadow's tick (shadow_step.hpp): one place.
 inline void ctrlCrossedApply(State& c, const State& s, bool dead) {
-    if (dead || g_ctrlTrigs.empty() || c.frame != 0 || c.dual || s.dual) return;
+    if (dead || (g_ctrlTrigs.empty() && g_ctrlTrigs2.empty()) || c.frame != 0) return;
+    if (g_ctrlCrossDual) {   // --ctrlcrossdual: the second body's flag from optp2, and player 1's in a dual section too
+        const int cr2 = ctrlChanCrossed2((double)s.xAbs, (double)c.xAbs, (int)s.rotChan, s.rev != 0);
+        if (cr2 >= 0) c.ctrlT2 = (uint8_t)cr2;
+    } else if (c.dual || s.dual) {
+        return;
+    }
+    if (g_ctrlTrigs.empty()) return;
     const int cr = ctrlChanCrossed((double)s.xAbs, (double)c.xAbs, (int)s.rotChan, s.rev != 0);
     if (cr < 0) return;
     if (!g_rotTrig.empty()) c.ctrlT = (uint8_t)cr;
@@ -652,11 +659,21 @@ inline bool spiderTargetY(const StepCtx& K, double x, double fromY, bool flip,
 // the touch doors (applyTriggers) are the current frame's and stay there.
 // SERIAL CALLERS ONLY: seek() writes the rects in place and the search reads
 // them from the worker threads.
-inline void seekOtherFrames(const Level* cur, int t) {
+// --rotpretaplazy (default off): a frame the group is not in is brought to tick t only when this group's advance can reach a rotation trigger (rotNearGroup); the frames left behind catch up
+// through t-1 first, so the seek that matters is a one-tick advance as in the every-tick chain. A level with the rotation queue keeps the every-tick walk.
+// Measured on a custom level (a 380 s call): 39,001 of its 39,036 full seeks were this walk; with the flag 1,678 are, and the plan and trace.csv are byte-identical.
+inline bool rotNearGroup(int gframe, double x, double xPrev, double wLo, double wHi) {
+    const double lo = std::min(std::min(wLo, wHi), std::min(x, xPrev)) - 100.0, hi = std::max(std::max(wLo, wHi), std::max(x, xPrev)) + 100.0;
+    for (const RotTrig& r : g_rotTrig) { const double ru = frameU(gframe, r.cx, r.cy); if (ru >= lo && ru <= hi) return true; }
+    return false;
+}
+inline void seekOtherFrames(const Level* cur, int t, bool lazy = false) {
     if (g_rotTrig.empty()) return;
     for (int f = 0; f < 4; ++f) {
         Level* lv = levelOfFrame(f);
-        if (lv && lv != cur) lv->dyn.seek(t);
+        if (!lv || lv == cur) continue;
+        if (lazy && lv->dyn.lastT != t && lv->dyn.lastT != t - 1 && lv->dyn.lastT < t) lv->dyn.seek(t - 1);
+        lv->dyn.seek(t);
     }
 }
 
@@ -741,6 +758,7 @@ inline std::unordered_map<int, std::vector<int>> rotSpawnOnly(const std::unorder
     std::unordered_set<int> spawned;
     for (const auto& kv : rows) {
         if (kv.second.id != 1268) continue;
+        if (g_rotSpawnTouch && kv.second.touch == 1) continue;   // --rotspawntouch: a touch Spawn fires on the touch, not at the crossing: its group's Rotate is not a crossing one (its box is among the boxes below)
         if (kv.second.target > 0) spawned.insert(kv.second.target);
         for (const auto& m : kv.second.remap) spawned.insert(m.second);
     }
@@ -755,7 +773,7 @@ inline std::unordered_map<int, std::vector<int>> rotSpawnOnly(const std::unorder
         std::vector<int>& orbs = out[uid];
         for (size_t b = 0; b < boxes.size() && b < (size_t)kTouchBits; ++b) {
             const auto o = rows.find(boxes[b].uid);
-            if (o != rows.end() && o->second.id == 1594 && (o->second.actgrp == 1 || o->second.sponly == 1) && own.count(o->second.target)) orbs.push_back((int)b);
+            if (o != rows.end() && ((o->second.id == 1594 && (o->second.actgrp == 1 || o->second.sponly == 1)) || (g_rotSpawnTouch && o->second.id == 1268 && o->second.touch == 1)) && own.count(o->second.target)) orbs.push_back((int)b);
         }
     }
     return out;
@@ -808,16 +826,25 @@ inline int applyRotation(State& c, double uPrev, double dxUsed, long long t,
             const RotQEntry& e = g_rotQ[k];
             if (e.id != 2900 || e.rotIdx < 0 || ((c.rotSpent >> k) & 1ull)) continue;
             const RotTrig& r = g_rotTrig[(size_t)e.rotIdx];
+            if (g_rotTouchOff && g_rotQToggle && (size_t)k < g_rotQOff.size()) {   // --rottouchoff: an entry whose group this state has switched off is not hit (the queue walk's offNet)
+                int offNetT = popCount32((uint32_t)c.trig.word(0) & g_rotQOff[k]) - popCount32((uint32_t)c.trig.word(0) & g_rotQOn[k]);
+                if (k < g_rotQAutoTog.size())
+                    for (const RotQAutoTog& g : g_rotQAutoTog[k]) {
+                        const long long F = g_autoTrig[(size_t)g.autoIdx].fireT;
+                        if (F >= 0 && t >= F + (long long)std::llround(g.delay)) offNetT += g.on ? -1 : 1;
+                    }
+                if (offNetT > 0) continue;
+            }
             // --shadowrotbook: on a tick the shadow stepped, the slots its pass turned the body with are the touches (a channel-only slot, which the pass leaves to the queue, keeps the old test)
             bool orbSet = false;   // g_rotSpawnOnly: a Toggle Orb that spawns it has fired in this state
             for (const int b : e.orbBoxes) orbSet = orbSet || c.trig.test(b);
             const bool hitK = !e.orbBoxes.empty() ? orbSet : (g_shadowRotBook && t_rotBookOn && !e.chanOnly) ? (((t_rotBookBits >> k) & 1ull) != 0) : rotTouchHitAt(r, twx, twy, playerHalf(c.mode, c.mini != 0), t);
             if (!hitK) continue;
             c.rotSpent |= (uint64_t)1 << k;
-            if (e.swarm && e.swch >= 0 && e.swch <= 15) {
+            if (e.swarm && rotSlotOf(e.swch) >= 0) {
                 c.rotChan = (uint8_t)e.swch;
-                if ((unsigned)(r.gndDir - 2) < 2u) c.rotRev |= (uint16_t)(1u << e.swch);
-                else c.rotRev &= (uint16_t)~(1u << e.swch);
+                if ((unsigned)(r.gndDir - 2) < 2u) c.rotRev |= (uint16_t)(1u << rotSlotOf(e.swch));
+                else c.rotRev &= (uint16_t)~(1u << rotSlotOf(e.swch));
             }
             if (!e.chanOnly) {
                 if (r.setRev >= 0) c.rev = (uint8_t)r.setRev;
@@ -836,7 +863,8 @@ inline int applyRotation(State& c, double uPrev, double dxUsed, long long t,
         // A guard rather than `while (true)`: GD's loop is bounded by the
         // bucket, and a bug here would otherwise hang the search.
         for (int guard = 0; guard < 64; ++guard) {
-            const int ch = (int)c.rotChan & 15;
+            const int ch = g_rotChanWide ? rotSlotOf((int)c.rotChan) : ((int)c.rotChan & 15);   // --rotchanwide: the channel's slot
+            if (ch < 0) break;
             const int beg = g_rotQBeg[(size_t)ch], end = g_rotQEnd[(size_t)ch];
             if (end <= beg) break;                       // no such channel
             const int done = popCount64(c.rotSpent & g_rotQChanMask[(size_t)ch]);
@@ -905,12 +933,12 @@ inline int applyRotation(State& c, double uPrev, double dxUsed, long long t,
             // five with swarm=255 -- neither of which was a field. The id check
             // was load-bearing for a reason slightly different from the one
             // written here, and stays.
-            if (e.id == 2900 && e.swarm && e.swch >= 0 && e.swch <= 15) {
+            if (e.id == 2900 && e.swarm && rotSlotOf(e.swch) >= 0) {
                 c.rotChan = (uint8_t)e.swch;
                 const int gd = (e.rotIdx >= 0)
                     ? g_rotTrig[(size_t)e.rotIdx].gndDir : 0;
-                if ((unsigned)(gd - 2) < 2u) c.rotRev |= (uint16_t)(1u << e.swch);
-                else c.rotRev &= (uint16_t)~(1u << e.swch);
+                if ((unsigned)(gd - 2) < 2u) c.rotRev |= (uint16_t)(1u << rotSlotOf(e.swch));
+                else c.rotRev &= (uint16_t)~(1u << rotSlotOf(e.swch));
             }
             // ...and the rotation half, which a channel-only trigger skips.
             if (!e.chanOnly && e.rotIdx >= 0) {
@@ -2219,11 +2247,29 @@ inline thread_local BodyFiredOut t_bodyFiredOut;
 
 inline void markTouched(State& c, const StepCtx& K, double preY, bool btnHeld,
                         bool btnFresh = true, const State* par = nullptr, bool btnNow = false) {
+    if (!g_rotTouchBoxes.empty() && c.frame == 0) {   // --touchrotgp (T286): the touch Rotate Gameplay boxes, a latch of their own (State::trig bit kTouchBits + r), the plain rect test of the boxes above
+        const double rh = playerHalf(c.mode, c.mini != 0);
+        for (size_t r = 0; r < g_rotTouchBoxes.size(); ++r) {
+            const int bit = kTouchBits + (int)r;
+            if (c.trig.test(bit)) continue;
+            const RotTouchBox& R = g_rotTouchBoxes[r];
+            if (std::fabs((double)c.xAbs - R.cx) < R.hw + rh && (std::fabs((double)c.y - R.cy) < R.hh + rh || std::fabs(preY - R.cy) < R.hh + rh)) c.trig |= touchBit(bit);
+        }
+    }
     if (!K.trigs || K.trigs->empty()) return;
     const double half = playerHalf(c.mode, c.mini != 0);
+    // --rottouchoff: the uids a box this state has fired switched OFF (a Toggle Orb / touch Toggle, TouchTrig::offSwitch). A box whose own trigger sits in such a group is not hit: GD's object is disabled
+    // (grouptrace: on=0), so its touch never calls triggerObject and its Spawn chain never starts. A custom level's touch Spawn box shares a group with a touch Rotate Gameplay; a Toggle Orb switches the group off at
+    // t=1,736, GD never fires the box, and the model fired it at t=1,996 and teleported 2,842 ticks later through its delayed chain.
+    std::vector<int> offUids;
+    if (g_rotTouchOff)
+        for (size_t b2 = 0; b2 < g_touch.size() && b2 < (size_t)kTouchBits; ++b2)   // (all the level's boxes, not the window K.trigs holds: the Toggle's box may be behind it)
+            if (g_touch[b2].offSwitch && (c.trig & touchBit((int)b2)))
+                offUids.insert(offUids.end(), g_touch[b2].offUids.begin(), g_touch[b2].offUids.end());
     for (const auto& tb : *K.trigs) {
         if (c.trig & tb.second) continue;
         const TouchTrig* T = tb.first;
+        if (!offUids.empty() && std::find(offUids.begin(), offUids.end(), T->uid) != offUids.end()) continue;
         // A COUNT trigger has no box to enter: the item counter fires it, from
         // wherever the player happens to be (cli.hpp's item test). Nor does a
         // TAP trigger: the press fires that one, once its x is behind.

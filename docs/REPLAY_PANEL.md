@@ -47,17 +47,19 @@ game's -- the level behind a solve is the loop's own verification replay and has
 | `F2` | stop / start the replay |
 | `F3` / `F4` | step it one tick / ten (a step stops it; held down they repeat) |
 | `←` `→` | seek back / forward: a tap is five seconds, holding accelerates |
-| `↑` `↓` | its pace, one notch (0.25x ... 16x; the game's spectating notches) |
+| `PageUp` / `PageDown` | its pace, one notch (0.1x ... 16x; the game's spectating notches) |
 
 **The mouse.** Click or drag on the panel's bar and the playhead goes to the pointer: the picture is the tick that far along
 the stretch being played (the left end of the bar is the start of the stretch, the right end its end). The clock stops under
 the pointer while it is held and goes on from where it was put when it is let go -- or stays stopped, if `F2` had stopped it.
-The bar is thin, so the strip that takes a press is the bottom quarter of the panel, its whole width; a drag may leave the panel
+The bar is thin, so the strip that takes a press is the bottom 8% of the panel (12 units at least), its whole width; a drag may leave the panel
 sideways and keeps its end. Only that strip: a press is claimed while the panel is on screen with a path to play, and every
 other click goes to whatever would have had it. It moves the panel's clock and nothing else -- the level behind a solve is
 the loop's own replay -- and writes nothing the solver reads.
 
-With the screen on these keys are the game's again (F2 pauses it, the arrows change its speed), as before. The keys
+The wheel zooms the picture and a drag outside the bar moves it; the view keeps following the player when zoomed (only a drag detaches it, and `F` puts it back). With the setting *Veto boxes* on (Windows, off by default), holding `V` and dragging puts down a box for the search to keep out of, and `V` and a click takes one away; a solution found with boxes in force says so in its header.
+
+With the screen on these keys are the game's again (F2 pauses it, PageUp / PageDown change its speed, the arrows seek), as before. The keys
 legend on the overlay names whose they are at the moment. The panel keeps its left edge clear of the overlay's own
 text (the elapsed time at the end of the first line, the render state at the end of the keys line), moving right when a
 line is long, and is held where it is -- marked "[held: the game is busy]" -- while the game takes more than twice the frame budget (80 ms

@@ -19,6 +19,7 @@
 #include <vector>
 
 namespace dp {
+inline bool g_spawnLogShare = true;   // on by default (--no-spawnlogshare turns it off; --spawnlogshare is accepted); see SharedLog
 namespace gdtrig {
 
 inline std::atomic<long long> g_sharedConstClones{0};   // mut() calls that had to clone a shared table
@@ -147,6 +148,38 @@ struct Hash2 {
     bool operator!=(const Hash2& o) const { return !(*this == o); }
 };
 
+// --spawnlogshare (default off): the history a timeline only appends to (TrigShadow::spawnFires / spawnReach: the (step, trigger) of every fire, a report), which a copy of the timeline need not duplicate. Full segments of kSeg
+// elements are immutable and shared by the copies (a copy copies the pointers to them and the unfinished tail); with the flag off every element stays in the tail, which is a std::vector's copy as before.
+// Reads: size(), operator[], range-for, back(); writes: push_back only (nothing writes in the middle of a history or removes from it).
+template <class T, size_t kSeg = 256>
+class SharedLog {
+public:
+    size_t size() const { return segs_.size() * kSeg + tail_.size(); }
+    bool empty() const { return segs_.empty() && tail_.empty(); }
+    const T& operator[](size_t i) const { const size_t s = i / kSeg; return s < segs_.size() ? (*segs_[s])[i % kSeg] : tail_[i - segs_.size() * kSeg]; }
+    const T& back() const { return (*this)[size() - 1]; }
+    void push_back(const T& x) {
+        tail_.push_back(x);
+        if (g_spawnLogShare && tail_.size() >= kSeg) { segs_.push_back(std::make_shared<const std::vector<T>>(std::move(tail_))); tail_ = std::vector<T>(); tail_.reserve(0); }
+    }
+    class const_iterator {
+    public:
+        const_iterator(const SharedLog* l, size_t i) : l_(l), i_(i) {}
+        const T& operator*() const { return (*l_)[i_]; }
+        const T* operator->() const { return &(*l_)[i_]; }
+        const_iterator& operator++() { ++i_; return *this; }
+        bool operator!=(const const_iterator& o) const { return i_ != o.i_; }
+        bool operator==(const const_iterator& o) const { return i_ == o.i_; }
+    private:
+        const SharedLog* l_; size_t i_;
+    };
+    const_iterator begin() const { return const_iterator(this, 0); }
+    const_iterator end() const { return const_iterator(this, size()); }
+private:
+    std::vector<std::shared_ptr<const std::vector<T>>> segs_;   // full segments, shared by the copies
+    std::vector<T> tail_;                                       // the elements after them (and all of them with the flag off)
+};
+
 template <class T, unsigned Shift = 5>
 class CowPages {
     static constexpr size_t kN = (size_t)1 << Shift, kMask = kN - 1;
@@ -157,15 +190,15 @@ class CowPages {
         Page& operator=(const Page& o) { for (size_t i = 0; i < kN; ++i) v[i] = o.v[i]; ha.store(o.ha.load(std::memory_order_relaxed), std::memory_order_relaxed); hb.store(o.hb.load(std::memory_order_relaxed), std::memory_order_relaxed); hok.store(o.hok.load(std::memory_order_acquire), std::memory_order_relaxed); return *this; } };
 public:
     CowPages() = default;
-    CowPages(const CowPages& o) : pages_(o.pages_), n_(o.n_) { copied(); }
-    CowPages& operator=(const CowPages& o) { if (this != &o) { pages_ = o.pages_; n_ = o.n_; copied(); } return *this; }
+    CowPages(const CowPages& o) : chunks_(o.chunks_), n_(o.n_), np_(o.np_) { copied(); }
+    CowPages& operator=(const CowPages& o) { if (this != &o) { chunks_ = o.chunks_; n_ = o.n_; np_ = o.np_; copied(); } return *this; }
     // operator= for a copy that holds most of o's pages already (the copy of a timeline's objects taken before each of its steps: the pages the last step wrote are the ones that differ). The pages that are
     // o's already are left as they are, so their counts are not touched: operator= counts every page of o up and every page of this down (two atomic operations a page, 0.04 ms a copy at 26,000 objects).
     void assignNear(const CowPages& o) {
         if (this == &o) return;
-        if (pages_.size() != o.pages_.size() || cowPagesEager()) { *this = o; return; }
-        for (size_t i = 0; i < pages_.size(); ++i) if (pages_[i] != o.pages_[i]) pages_[i] = o.pages_[i];
-        n_ = o.n_;
+        if (chunks_.size() != o.chunks_.size() || cowPagesEager()) { *this = o; return; }
+        for (size_t i = 0; i < chunks_.size(); ++i) if (chunks_[i] != o.chunks_[i]) chunks_[i] = o.chunks_[i];
+        n_ = o.n_; np_ = o.np_;
         g_cowPageCopies.fetch_add(1, std::memory_order_relaxed);
     }
     CowPages(CowPages&&) noexcept = default;
@@ -173,25 +206,95 @@ public:
 
     size_t size() const { return n_; }
     bool empty() const { return n_ == 0; }
-    const T& operator[](size_t i) const { return pages_[i >> Shift]->v[i & kMask]; }
+    // --memguardshadow (a size estimate, read only): the pages this table holds, each counted as 1 / (the copies that share it), and a page's bytes. Racy by the pages' atomic counts: an estimate.
+    double pageShare() const { double s = 0.0; for (size_t pi = 0; pi < np_; ++pi) { const long uc = pageAt(pi).use_count(); s += 1.0 / (double)(uc > 0 ? uc : 1); } return s; }
+    static constexpr size_t pageBytes() { return sizeof(Page); }
+    // DP_MEMSTAGE (observation only): the pages of this table that are not the very pages of `o` (what a write has cloned since the copy), and the number of pages of the table
+    size_t pagesNotShared(const CowPages& o) const { size_t n = 0; for (size_t pi = 0; pi < np_ && pi < o.np_; ++pi) if (pageAt(pi) != o.pageAt(pi)) ++n; return n; }
+    // the page at index pi (a read only view of its elements and the count that are in use): for a diagnostic that compares the objects of two tables page by page
+    const T* pageData(size_t pi) const { return pageAt(pi)->v; }
+    static constexpr size_t pageElems() { return kN; }
+    // DP_MEMSTAGE (observation only): the distinct pages and chunks this table holds are put in the two sets; the bytes of its own tables (the vector of chunk pointers) are returned
+    template <class SP, class SC> size_t collectPtrs(SP& pages, SC& chunks) const {
+        for (size_t ci = 0; ci < chunks_.size(); ++ci) { chunks.insert((const void*)chunks_[ci].get()); for (size_t k = 0; k < kChunkN && (ci << kChunkShift) + k < np_; ++k) pages.insert((const void*)chunks_[ci]->p[k].get()); }
+        return chunks_.capacity() * sizeof(std::shared_ptr<Chunk>);
+    }
+    static constexpr size_t chunkBytes() { return sizeof(Chunk); }
+    // --pagededup: pages with the same bytes held by different copies are made one page. A table of the pages seen in one pass (by a hash of the bytes); internPrivate() looks at the pages of this table that no other
+    // copy shares (a write cloned them), and points each at the page of the table with the same bytes, if there is one (else puts it in). The content of no element changes, only which page holds it. Single threaded:
+    // between layers. The table keeps the pages it has seen: clear it when the pass is over.
+    class Interner {
+    public:
+        void clear() { m_.clear(); }
+        size_t seen = 0, replaced = 0;
+    private:
+        friend class CowPages;
+        std::unordered_map<uint64_t, std::vector<std::shared_ptr<Page>>> m_;
+    };
+    // The same for a step's own timeline, as it is made (the peak is the timelines of one layer, so the layer's end is late): `rep` is a place's page of the last timeline this thread looked at, per page index; a page of this
+    // table that no other copy holds and that has the bytes of rep's page at its index becomes rep's page, else it becomes rep's. One memcmp a page (no hash).
+    struct Rep { std::vector<std::shared_ptr<Page>> v; uint64_t epoch = 0; size_t seen = 0, replaced = 0; };
+    void internRep(Rep& r) {
+        if (r.v.size() < np_) r.v.resize(np_);
+        for (size_t ci = 0; ci < chunks_.size(); ++ci) {
+            std::shared_ptr<Chunk>& ch = chunks_[ci];
+            if (ch.use_count() > 1) continue;
+            for (size_t k = 0; k < kChunkN && (ci << kChunkShift) + k < np_; ++k) {
+                std::shared_ptr<Page>& sp = ch->p[k];
+                if (sp.use_count() > 1) continue;
+                ++r.seen;
+                std::shared_ptr<Page>& rp = r.v[(ci << kChunkShift) + k];
+                if (rp && std::memcmp(rp->v, sp->v, sizeof(sp->v)) == 0) { sp = rp; ++r.replaced; } else rp = sp;
+            }
+        }
+    }
+    void internPrivate(Interner& in) {
+        for (size_t ci = 0; ci < chunks_.size(); ++ci) {
+            std::shared_ptr<Chunk>& ch = chunks_[ci];
+            if (ch.use_count() > 1) continue;   // a chunk another copy shares: none of its pages was written by this one
+            for (size_t k = 0; k < kChunkN && (ci << kChunkShift) + k < np_; ++k) {
+                std::shared_ptr<Page>& sp = ch->p[k];
+                if (sp.use_count() > 1) continue;
+                ++in.seen;
+                const uint64_t* w = reinterpret_cast<const uint64_t*>(sp->v);
+                uint64_t h = 1469598103934665603ULL;
+                for (size_t q = 0; q < sizeof(sp->v) / 8; ++q) { h ^= w[q]; h *= 1099511628211ULL; h ^= h >> 29; }
+                std::vector<std::shared_ptr<Page>>& vec = in.m_[h];
+                bool found = false;
+                for (const std::shared_ptr<Page>& q : vec) if (std::memcmp(q->v, sp->v, sizeof(sp->v)) == 0) { sp = q; ++in.replaced; found = true; break; }
+                if (!found) vec.push_back(sp);
+            }
+        }
+    }
+    const T& operator[](size_t i) const { return pageAt(i >> Shift)->v[i & kMask]; }
     const T& front() const { return (*this)[0]; }
     const T& back() const { return (*this)[n_ - 1]; }
     // the element for writing: its page is cloned first when another copy shares it
     T& mut(size_t i) { return own(i >> Shift).v[i & kMask]; }
     void push_back(const T& x) {
-        if ((n_ & kMask) == 0) pages_.push_back(std::make_shared<Page>());
+        if ((n_ & kMask) == 0) {
+            if ((np_ & kChunkMask) == 0) chunks_.push_back(std::make_shared<Chunk>());
+            else if (chunks_.back().use_count() > 1) chunks_.back() = std::make_shared<Chunk>(*chunks_.back());
+            chunks_.back()->p[np_ & kChunkMask] = std::make_shared<Page>();
+            ++np_;
+        }
         own(n_ >> Shift).v[n_ & kMask] = x;
         ++n_;
     }
     void assign(size_t n, const T& x) {
-        pages_.clear(); n_ = 0;
+        chunks_.clear(); n_ = 0; np_ = 0;
         if (n == 0) return;
         auto full = std::make_shared<Page>();
         for (size_t k = 0; k < kN; ++k) full->v[k] = x;
-        pages_.assign((n + kMask) >> Shift, full);   // every page starts as the one filled page: the first write to each clones it
+        np_ = (n + kMask) >> Shift;   // every page starts as the one filled page: the first write to each clones it
+        for (size_t c = 0; c < ((np_ + kChunkMask) >> kChunkShift); ++c) {
+            auto ch = std::make_shared<Chunk>();
+            for (size_t k = 0; k < kChunkN && (c << kChunkShift) + k < np_; ++k) ch->p[k] = full;
+            chunks_.push_back(std::move(ch));
+        }
         n_ = n;
     }
-    void clear() { pages_.clear(); n_ = 0; }
+    void clear() { chunks_.clear(); n_ = 0; np_ = 0; }
 
     class const_iterator {
     public:
@@ -212,8 +315,8 @@ public:
     template <class F>
     Hash2 pagesHash(F&& f) const {
         Hash2 r;
-        for (size_t pi = 0; pi < pages_.size(); ++pi) {
-            const Page& p = *pages_[pi];
+        for (size_t pi = 0; pi < np_; ++pi) {
+            const Page& p = *pageAt(pi);
             if (!p.hok.load(std::memory_order_acquire)) { Hash2 h; f(p.v, std::min(kN, n_ - (pi << Shift)), h); p.ha.store(h.a, std::memory_order_relaxed); p.hb.store(h.b, std::memory_order_relaxed); p.hok.store(true, std::memory_order_release); ++hashedPages_; }
             r.a += Hash2::mixA(p.ha.load(std::memory_order_relaxed), (uint64_t)pi); r.b += Hash2::mixB(p.hb.load(std::memory_order_relaxed), (uint64_t)pi);
         }
@@ -222,7 +325,7 @@ public:
     }
     long long hashedPages() const { return hashedPages_; }   // pages hashed anew by pagesHash since this object was made or copied (a report)
 
-    size_t pageCount() const { return pages_.size(); }
+    size_t pageCount() const { return np_; }
     static constexpr size_t pageOf(size_t i) { return i >> Shift; }   // the page that holds element i
 
     // A watcher of some pages of the copies it is shown (`which`: page indices, the same list at every call; clear() before another list). differing() counts the listed pages that are not the ones
@@ -236,14 +339,14 @@ public:
         size_t differing(const CowPages& c, const Idx& which) const {
             if (seen_.size() != which.size()) return which.size();
             size_t d = 0;
-            for (size_t k = 0; k < which.size(); ++k) d += seen_[k] != c.pages_[(size_t)which[k]] ? 1 : 0;
+            for (size_t k = 0; k < which.size(); ++k) d += seen_[k] != c.pageAt((size_t)which[k]) ? 1 : 0;
             return d;
         }
         template <class Idx, class F>
         void sync(const CowPages& c, const Idx& which, F&& f) {
             if (seen_.size() != which.size()) seen_.assign(which.size(), nullptr);
             for (size_t k = 0; k < which.size(); ++k) {
-                const std::shared_ptr<Page>& p = c.pages_[(size_t)which[k]];
+                const std::shared_ptr<Page>& p = c.pageAt((size_t)which[k]);
                 if (seen_[k] != p) { seen_[k] = p; f(k); }
             }
         }
@@ -251,21 +354,28 @@ public:
         std::vector<std::shared_ptr<Page>> seen_;
     };
     // pages this copy shares with no other (a report: what a step has written since the copy was made, while the copy's parent is alive)
-    size_t ownedPages() const { size_t k = 0; for (const auto& p : pages_) if (p.use_count() == 1) ++k; return k; }
+    size_t ownedPages() const { size_t k = 0; for (size_t pi = 0; pi < np_; ++pi) if (pageAt(pi).use_count() == 1 && chunks_[pi >> kChunkShift].use_count() == 1) ++k; return k; }
 
 private:
     Page& own(size_t pi) {
-        std::shared_ptr<Page>& p = pages_[pi];
+        std::shared_ptr<Chunk>& ch = chunks_[pi >> kChunkShift];
+        if (ch.use_count() > 1) ch = std::make_shared<Chunk>(*ch);   // (the chunk first: its pages are then shared by the old chunk and this one, so the page below is cloned when it is written)
+        std::shared_ptr<Page>& p = ch->p[pi & kChunkMask];
         if (p.use_count() > 1) { p = std::make_shared<Page>(*p); g_cowPageClones.fetch_add(1, std::memory_order_relaxed); }
         p->hok.store(false, std::memory_order_relaxed);   // about to be written
         return *p;
     }
     void copied() {
         g_cowPageCopies.fetch_add(1, std::memory_order_relaxed);
-        if (cowPagesEager()) for (auto& p : pages_) p = std::make_shared<Page>(*p);
+        if (cowPagesEager()) for (size_t pi = 0; pi < np_; ++pi) { std::shared_ptr<Chunk>& ch = chunks_[pi >> kChunkShift]; if (ch.use_count() > 1) ch = std::make_shared<Chunk>(*ch); std::shared_ptr<Page>& p = ch->p[pi & kChunkMask]; p = std::make_shared<Page>(*p); }
     }
-    std::vector<std::shared_ptr<Page>> pages_;
-    size_t n_ = 0;
+    // The page table is two levels: a chunk is kChunkN page pointers. A copy of the table copies one shared_ptr a chunk (not one a page: 4,900 of them at 156,000 objects, 60 us and as much again when the copy is dropped, for
+    // a step that writes 8 pages), and a write clones the chunk it falls in (kChunkN counts) before the page. A chunk is shared as the pages were: by its count, which is atomic.
+    static constexpr size_t kChunkShift = 6, kChunkN = (size_t)1 << kChunkShift, kChunkMask = kChunkN - 1;
+    struct Chunk { std::shared_ptr<Page> p[kChunkN]; };
+    const std::shared_ptr<Page>& pageAt(size_t pi) const { return chunks_[pi >> kChunkShift]->p[pi & kChunkMask]; }
+    std::vector<std::shared_ptr<Chunk>> chunks_;
+    size_t n_ = 0, np_ = 0;
     mutable long long hashedPages_ = 0;
 };
 

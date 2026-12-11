@@ -1,5 +1,6 @@
 #pragma once
 #include "dp/tickrate.hpp"
+#include "dp/reach.hpp"
 #include <cstdarg>
 #include <limits>
 #include <map>
@@ -484,6 +485,7 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
     g_staticCams.clear();
     g_unlinkTrigs.clear();
     g_ctrlTrigs.clear();
+    g_ctrlTrigs2.clear();
     std::string line;
     // header: id,type,cx,cy,w,h,groups,uid,radius,rot[,sy0,sy1,shz]
     nextRow(line);
@@ -618,6 +620,7 @@ inline Level loadLevelFrom(std::istream& inRaw, const GroupTimeline* gt = nullpt
     // its gameplay (2900) or goes dual (type 23) -- said at the end of the load (see there).
     std::vector<int> tpActUids;
     bool tpLevelTurns = false, tpLevelDual = false;
+    std::vector<double> rotCrossX;   // --tprotkeepx: the x of every Rotate Gameplay (2900), touch-started or not (the rotation queue holds them all)
     if (g_tpPush && !tpForceCols)
         loadPrintf("objrects: --tppush asked, but the dump predates the tpfm columns -- no "
                    "teleport's force is read (re-dump to read them)\n");
@@ -1174,6 +1177,11 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
                 }
             }
         }
+        // --reccollchain: ...and an object a Collision trigger's chain also moves is read from its recording (the chain is in the rows; the closed form of the crossing controller does not have it)
+        if (g_recCollChain && !recLeads && tit != trigOf.end() && !controlled && tit->second.aAnchor >= 0 && gt && o.uid >= 0 && g_collChainUids.count(o.uid)) {
+            const auto ri = gt->find(o.uid);
+            if (ri != gt->end() && ri->second.size() > 1) recLeads = true;
+        }
         const bool autoCtl = (tit != trigOf.end()) && !controlled
                              && tit->second.aAnchor >= 0 && !recLeads;
         // FORMULA-DRIVEN: both kinds of controller reach this object AND both
@@ -1245,21 +1253,9 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
         // the orbit cannot be evaluated, and an object routed here that then
         // gets no timeline would be worse off than static (dynObj=1 changes the
         // fixup gating and the collision path). Those wait for stage 2.
-        bool rotComputable = false;
-        if (g_rotCompute && o.uid >= 0) {
-            const auto rs = g_rotSpec.find(o.uid);
-            if (rs != g_rotSpec.end()) {
-                ++g_rotSeen;
-                if (gt) {
-                    const auto ct = gt->find(rs->second.centreUid);
-                    rotComputable = (ct != gt->end() && !ct->second.empty());
-                }
-                if (rotComputable) ++g_rotRouted;
-            }
-        }
         // --trigsupply-all: an object only a Spawn's chain moves (a recording-free level: no row of its own, no walk of the loader reaches it) is a mover all the same; the shadow's supply places it
         const bool supplyMover = !g_supplyMoverUids.empty() && o.uid >= 0 && bucket != Dynamics::COIN && g_supplyMoverUids.count(o.uid) > 0;
-        if (!controlled && !autoCtl && !timed && !rotComputable && !supplyMover) {
+        if (!controlled && !autoCtl && !timed && !supplyMover) {
             switch (bucket) {
                 case Dynamics::NEAR:  L.objs.push_back(o); break;
                 case Dynamics::PORT:  L.portals.push_back(o); break;
@@ -1467,7 +1463,7 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
         // of its boxes (--rectouch; a box it never entered counts as later).
         {
             uint8_t lead = 0;
-            int ownMove = -1;   // --touchretimecause (Dynamics::recOwnMove)
+            int ownMove = -1;   // (Dynamics::recOwnMove)
             if (g_recTouchGiven && controlled && !formulaDriven && !autoMoves
                 && tit->second.aAnchor < 0 && tit->second.tlock <= 0.0 && recFire >= 0) {
                 bool still = true;
@@ -1480,7 +1476,7 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
                         firstMove = sm[k].t;
                         break;
                     }
-                if (g_touchRetimeCause) ownMove = firstMove;
+                ownMove = firstMove;
                 if (still && firstMove >= 0) {
                     int entry = -1;
                     for (int b = 0; b < kTouchBits && (size_t)b < g_touch.size(); ++b) {
@@ -2081,6 +2077,7 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
                        (o.tpEx == 0.0 && o.tpEy == 0.0) ? " - NO target in the dump" : "");
         }
         if (o.id == 2900) tpLevelTurns = true;
+        if (o.id == 2900) rotCrossX.push_back(o.cx);
         // --rotqgdarray (frames.hpp g_rotNotInArray): the queue objects GD's crossing array does not hold. Column 6 is the number of groups the object is in.
         if ((o.id == 2899 || o.id == 2900) && g_trigGateCol && (f[colTouch] == "1" || (f[colSpawn] == "1" && f[6] == "0"))) g_rotNotInArray.insert(o.uid);
         if ((o.id == 2899 || o.id == 2900) && g_trigGateCol && f[colSpawn] == "1" && f[colTouch] != "1") g_rotSpawnType.insert(o.uid);
@@ -2106,6 +2103,13 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
                 g_ctrlTrigs.push_back({o.cx, (int8_t)(p1 == 1 ? 1 : -1),
                                        (uint8_t)(g_trigGateCol && (f[colTouch] == "1" || f[colSpawn] == "1"))});
                 if (colChan >= 0 && !f[colChan].empty()) g_ctrlTrigs.back().chan = std::atoi(f[colChan].c_str());   // --ctrlwinx (removed)
+            }
+        }
+        if (o.id == 2899 && !f[29].empty()) {   // --ctrlcrossdual: the optp2 column
+            const int p2 = std::atoi(f[29].c_str());
+            if (p2 != 0) {
+                g_ctrlTrigs2.push_back({o.cx, (int8_t)(p2 == 1 ? 1 : -1), (uint8_t)(g_trigGateCol && (f[colTouch] == "1" || f[colSpawn] == "1")), 0});
+                if (colChan >= 0 && !f[colChan].empty()) g_ctrlTrigs2.back().chan = std::atoi(f[colChan].c_str());
             }
         }
         if (o.id == 2899 && g_trigGateCol && f[colTouch] == "1" && !f[28].empty()) {
@@ -2161,6 +2165,13 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
             } else {
                 g_revTrigs.push_back({o.cx, o.uid});
                 loadPrintf("reversetrig: uid %d at x=%.0f turns the player round when x is crossed\n", o.uid, o.cx);
+            }
+        }
+        if (g_portalRotSup && o.radius == 0.0 && !o.slope && w0 > 1.0 && h0 > 1.0 && (type == 3 || type == 4 || type == 5 || type == 6 || type == 16 || type == 17 || type == 18 || type == 19 || type == 26 || type == 27 || type == 33 || type == 41 || type == 42)) {   // --portalrotsup (constants.hpp)
+            const double m0 = std::fabs(std::fmod(o.rot, 90.0));
+            if ((m0 < 0.5 || m0 > 89.5) && std::fabs(o.rot) > 0.5) {
+                const double sxP = (colScX >= 0 && !f[colScX].empty()) ? std::fabs(std::atof(f[colScX].c_str())) : 1.0, syP = (colScY >= 0 && !f[colScY].empty()) ? std::fabs(std::atof(f[colScY].c_str())) : 1.0;
+                o.uhw = (float)(w0 * 0.5 * (sxP > 0.01 ? sxP : 1.0)); o.uhh = (float)(h0 * 0.5 * (syP > 0.01 ? syP : 1.0));
             }
         }
         if (o.radius == 0.0 && !o.slope && w0 > 1.0 && h0 > 1.0) {
@@ -3220,6 +3231,16 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
             }
     std::sort(g_timeWarps.begin(), g_timeWarps.end(),
               [](const TimeWarp& a, const TimeWarp& b) { return a.cx < b.cx; });
+    if (g_tpRotKeepX)   // --tprotkeepx
+        for (TpTrig& tp : g_tpTrigs) {
+            if (tp.ignX) continue;
+            for (const double rx : rotCrossX)
+                if (std::fabs(rx - tp.cx) < 0.5) {
+                    tp.ignX = 1;
+                    loadPrintf("teleporttrig: uid %d at x=%.0f has a Rotate Gameplay at the same x - x kept (--tprotkeepx)\n", tp.uid, tp.cx);
+                    break;
+                }
+        }
     std::sort(g_tpTrigs.begin(), g_tpTrigs.end(),
               [](const TpTrig& a, const TpTrig& b) { return a.cx < b.cx; });
     // --stopjump: State::pcTouch is a byte (index + 1); the crossing list is walked in x order
@@ -3272,6 +3293,7 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
               [](const StaticCam& a, const StaticCam& b) { return a.cx < b.cx; });
     std::stable_sort(g_unlinkTrigs.begin(), g_unlinkTrigs.end(),
                      [](const UnlinkTrig& a, const UnlinkTrig& b) { return a.cx < b.cx; });
+    std::stable_sort(g_ctrlTrigs2.begin(), g_ctrlTrigs2.end(), [](const CtrlTrig2& a, const CtrlTrig2& b) { return a.cx < b.cx; });
     std::stable_sort(g_ctrlTrigs.begin(), g_ctrlTrigs.end(),
                      [](const CtrlTrig& a, const CtrlTrig& b) { return a.cx < b.cx; });
     std::sort(g_zoomTrigs.begin(), g_zoomTrigs.end(),
@@ -3363,11 +3385,7 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
                    - L.dyn.samples[ic->second][0].cy;
             ++armed;
         }
-        if (g_rotCompute && !g_rotSpec.empty())
-            loadPrintf("rotplace: %zu of %zu orbits armed (autonomous rotate "
-                       "+ recorded centre); %zu spec'd objects reached the "
-                       "router, %zu were routed into dyn\n",
-                       armed, g_rotSpec.size(), g_rotSeen, g_rotRouted);
+
     }
     // --rottail: each turned object's Rotates against this level -- the
     // g_autoTrig entry that dates each one, where its centre stands -- and the object's own box. An object
@@ -3838,7 +3856,7 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
     if (g_touchRecLeadsN)
         loadPrintf("touchrecleads: %d touch objects no box moves read as their recording (it moves before "
                    "the recorded attempt entered any of their boxes)\n", g_touchRecLeadsN);
-    if (g_touchRetimeCause) {
+    {
         const long long n = std::count_if(L.dyn.recOwnMove.begin(), L.dyn.recOwnMove.end(), [](int v) { return v >= 0; });
         if (n)
             loadPrintf("touchretimecause: %lld touch objects no box moves have a recorded motion of their own: a box "
@@ -3947,7 +3965,7 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
     // --tapdisarm: the objects an x-crossing trigger switches that a box can switch off (g_autoDisarm) get every
     // switch that reaches them (Dynamics::disarmEv), from the recording's reset snapshot, for the states where
     // it has.
-    if (g_tapDisarm && at && !L.dyn.objs.empty() && g_autoDisarm.size() == at->size()) {
+    if (at && !L.dyn.objs.empty() && g_autoDisarm.size() == at->size()) {
         std::unordered_set<int> hit;
         for (size_t k = 0; k < at->size(); ++k)
             if (!g_autoDisarm[k].empty())
@@ -4065,7 +4083,7 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
                 const int cross = xRefCross(A[k].cx);
                 if (cross < 0) continue;
                 int stopT = 1 << 30;
-                if (g_autoStop && k < g_autoStopBy.size())
+                if (k < g_autoStopBy.size())
                     for (const int s : g_autoStopBy[k])
                         if (s >= 0 && (size_t)s < A.size()) {
                             const int c2 = xRefCross(A[(size_t)s].cx);
@@ -4321,7 +4339,7 @@ loadPrintf("recleads: uid=%d first change t=%d at x=%.1f%s, before the nearest %
     }
     // --tapdisarm: the objects whose on/off asks a box whether it switched a trigger off (Dynamics::disarmDep). The
     // same tick's second group would otherwise be handed the first group's answer for them (isPure).
-    if (g_tapDisarm && !L.dyn.objs.empty()) {
+    if (!L.dyn.objs.empty()) {
         Dynamics& D = L.dyn;
         auto disarmable = [](const OnEvent& o) {
             return o.autoIdx >= 0 && (size_t)o.autoIdx < g_autoDisarm.size()
@@ -4453,6 +4471,7 @@ struct LoadLevelWrites {
     decltype(g_staticCams) staticCams;
     decltype(g_unlinkTrigs) unlinkTrigs;
     decltype(g_ctrlTrigs) ctrlTrigs;
+    decltype(g_ctrlTrigs2) ctrlTrigs2;
     decltype(g_armBoxes) armBoxes;
     decltype(g_slideBoxes) slideBoxes;
     decltype(g_rotTrig) rotTrig;
@@ -4465,8 +4484,6 @@ struct LoadLevelWrites {
     decltype(g_staticCamCol) staticCamCol{};
     decltype(g_lockBox) lockBox{};
     decltype(g_lockTicks) lockTicks{};
-    decltype(g_rotSeen) rotSeen{};
-    decltype(g_rotRouted) rotRouted{};
     // Written by loadLevelFrom and missing from the first reading of it (2026-09-26): found 2026-11-23 by diffing defaultsProfile() after the load of a cached attempt against a loaded one (a custom level, a level with a dual-ON portal: the
     // ladder's attempts with the cache on answered another search from the second attempt on; g_levelHasDualOn is read at the anchor's two-body test, cli.hpp). The counters are printed after the load (rotlag / rottail / the recording-end tail / nanslope).
     decltype(g_levelHasDualOn) levelHasDualOn{};
@@ -4500,6 +4517,7 @@ struct LoadLevelWrites {
         staticCams = g_staticCams;
         unlinkTrigs = g_unlinkTrigs;
         ctrlTrigs = g_ctrlTrigs;
+        ctrlTrigs2 = g_ctrlTrigs2;
         armBoxes = g_armBoxes;
         slideBoxes = g_slideBoxes;
         rotTrig = g_rotTrig;
@@ -4512,8 +4530,6 @@ struct LoadLevelWrites {
         staticCamCol = g_staticCamCol;
         lockBox = g_lockBox;
         lockTicks = g_lockTicks;
-        rotSeen = g_rotSeen;
-        rotRouted = g_rotRouted;
         levelHasDualOn = g_levelHasDualOn;
         nanSlopeDropped = g_nanSlopeDropped;
         rotLagN = g_rotLagN;
@@ -4546,6 +4562,7 @@ struct LoadLevelWrites {
         g_staticCams = staticCams;
         g_unlinkTrigs = unlinkTrigs;
         g_ctrlTrigs = ctrlTrigs;
+        g_ctrlTrigs2 = ctrlTrigs2;
         g_armBoxes = armBoxes;
         g_slideBoxes = slideBoxes;
         g_rotTrig = rotTrig;
@@ -4558,8 +4575,6 @@ struct LoadLevelWrites {
         g_staticCamCol = staticCamCol;
         g_lockBox = lockBox;
         g_lockTicks = lockTicks;
-        g_rotSeen = rotSeen;
-        g_rotRouted = rotRouted;
         g_levelHasDualOn = levelHasDualOn;
         g_nanSlopeDropped = nanSlopeDropped;
         g_rotLagN = rotLagN;

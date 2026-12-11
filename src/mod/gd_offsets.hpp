@@ -218,6 +218,22 @@ inline constexpr std::size_t kObjPositionYOffset = offsetof(GameObject, m_positi
 inline constexpr std::size_t kObjTempOffsetXRelated = offsetof(GameObject, m_tempOffsetXRelated);  // m_tempOffsetXRelated
 inline constexpr std::size_t kObjGlowSprite = offsetof(GameObject, m_glowSprite);          // m_glowSprite
 inline constexpr std::size_t kObjUniqueID = offsetof(GameObject, m_uniqueID);            // m_uniqueID
+// RVA (from the executable's image base) of the global the game numbers its objects from: GameObject::commonSetup does `m_uniqueID = m_tag = counter; counter++`
+// (2.2081 0x18de5b / 0x18de6c, 2.209 0x28880d, 2.209 hotfix 0x28ae7d) and GJBaseGameLayer's constructor-side reset (GameObject::resetMID) stores 10 into it
+// (0x206f5e / 0x30cebe). Found by the executable's own code in all three Windows builds. android64 (libcocos2dcpp.so 2.2091, from the library base): the int GameObject::
+// assignUniqueID loads, stores at +0x394 (m_uniqueID) and +0x34, and increments; GameObject::resetMID stores 10 into it; no other code touches it.
+inline constexpr std::size_t kGlobalUidCounter = GDOFF(0x6ba158, GD209(0x8f9470, 0x8fe470), 0x1548018);
+// RVA of the 32-bit seed commonSetup advances once per object it sets up (`seed = seed * 0x343fd + 0x269ec3`, MSVC's rand constants) to give each object a
+// number in 0..1900 (+0x3f4). The same global is read by one other function of the executable (GameObject's, 0x1906db on 2.2081). An object left out of a copy
+// leaves every later object a different number, so cfg slicedrop sets this too (mod/slice_uid.hpp). Found with the counter, in all three Windows builds.
+// android64: 0x155c680, a 64-bit global there (commonSetup: ldr x / mul / add / str x; the other user is resetObject); the mod reads and writes its low 32 bits, which
+// are all the LCG's low 32 bits and the number's bits 16..30 depend on.
+inline constexpr std::size_t kGlobalObjSeed = GDOFF(0x6c2ee0, GD209(0x906fd8, 0x90bfd8), 0x155c680);
+// android64 only: GameObject::objectFromVector (the bindings have no android64 address for it, so the hook is made by address, hooks_playlayer.cpp), and the
+// first words of it and of assignUniqueID / resetMID, checked before the two globals above are touched (slice_uid.hpp).
+inline constexpr std::size_t kAndObjectFromVectorRva = 0x7807c4;
+inline constexpr std::size_t kAndAssignUniqueIdRva = 0x76da74;
+inline constexpr std::size_t kAndResetMidRva = 0x76da64;
 inline constexpr std::size_t kObjVarianceIndex = offsetof(GameObject, m_varianceIndex);       // m_varianceIndex
 inline constexpr std::size_t kObjAreaStamp = offsetof(GameObject, m_unk4C8);           // m_unk4C8
 inline constexpr std::size_t kObjPassable = offsetof(GameObject, m_isPassable);            // m_isPassable

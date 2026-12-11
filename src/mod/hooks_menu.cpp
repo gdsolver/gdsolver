@@ -2,6 +2,7 @@
 // player picks is the play menu, hooks_playmenu.cpp.)
 #include "mod/playlayer_helpers.hpp"
 #include "mod/gd_compat.hpp"
+#include "mod/updater.hpp"
 
 using namespace p1;
 
@@ -40,6 +41,7 @@ class $modify(P1MenuLayer, MenuLayer) {
             resolveDataDir(); // must be settled BEFORE the first file access
             postmortem::install(); // leave at least one line of crash cause (after DATA_DIR)
             loadConfig();
+            updater::checkOnce();   // once a session, after the cfg is read (a test names its release there): is there a newer release? (setting check-updates; the play menu offers the install)
             // A key the flag clean-up removed (session.hpp kRemovedCfg) is refused by name for EVERY
             // autorun -- solve, replay, serve -- here, before any file is opened or session_start is
             // written: a stale autorun.cfg must not run as if the key had never been there. The game
@@ -94,6 +96,7 @@ class $modify(P1MenuLayer, MenuLayer) {
                 if (g_cfg.fps > 0) {
                     auto* gm = GameManager::sharedState();
                     gm->m_vsyncEnabled = false;
+                    gm->setGameVariable("0116", true);   // Options > Video > Unlock FPS: GameManager::updateCustomFPS does nothing without it
                     gm->m_customFPSTarget = (float)g_cfg.fps;
                     gm->updateCustomFPS();
                     // vsync is really the GL swap interval. Disable it directly at runtime

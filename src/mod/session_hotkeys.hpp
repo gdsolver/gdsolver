@@ -67,7 +67,7 @@ inline void keySpeed(int dir);
 // the held state is mirrored here and the polling structure is left exactly as it was.
 enum class Key {
     Overlay, Pause, Step1, Step10, Render, Hitboxes, Replay, Quit, Itermap,
-    Faster, Slower, SeekBack, SeekForward, TakeoverEnd, ReplayPanel, Count
+    Faster, Slower, SeekBack, SeekForward, TakeoverEnd, ReplayPanel, Veto, PanelFollow, Count
 };
 
 inline bool g_keyDown[(size_t)Key::Count] = {};
@@ -76,10 +76,25 @@ inline bool g_keyDown[(size_t)Key::Count] = {};
 inline const char* const kKeySettings[(size_t)Key::Count] = {
     "key-overlay", "key-pause", "key-step1", "key-step10", "key-render", "key-hitboxes",
     "key-replay", "key-quit", "key-itermap", "key-faster", "key-slower",
-    "key-seek-back", "key-seek-forward", "key-takeover-end", "key-replaypanel"
+    "key-seek-back", "key-seek-forward", "key-takeover-end", "key-replaypanel", "key-veto", "key-panelfollow"
 };
 
 inline bool keyHeld(Key k) { return g_keyDown[(size_t)k]; }
+
+// T293: a press the poll never saw. The poll reads g_keyDown once per update, so a press that comes and goes between two polls (a short tap, or one that lands while no poll runs -- the frames of a level swap, a slow
+// replay frame) left nothing to see and the takeover key seemed dead. The listener also stamps the press; keyEdge() hands each stamp out once, if it is under two seconds old.
+inline std::chrono::steady_clock::time_point g_keyEdgeAt[(size_t)Key::Count] = {};
+inline bool g_keyEdge[(size_t)Key::Count] = {};
+// T296: the on-screen takeover buttons (takeover_buttons.hpp) raise these; the poll below takes each once, as a press of F8 / F7.
+inline bool g_btnTk = false, g_btnF7 = false, g_btnF9 = false;
+inline void (*g_testTapHook)(int) = nullptr;   // takeover_buttons.hpp sets it: cfg testkeys 300..302
+inline bool keyEdge(Key k) {
+    if (g_latchOff) return false;
+    bool& e = g_keyEdge[(size_t)k];
+    if (!e) return false;
+    e = false;
+    return std::chrono::steady_clock::now() - g_keyEdgeAt[(size_t)k] < std::chrono::seconds(2);
+}
 
 // Whether the keyboard belongs to this game right now: the foreground window is one of our process's.
 //
@@ -154,13 +169,15 @@ inline void ensureHotkeyListeners() {
     s_installed = true;
     for (size_t i = 0; i < (size_t)Key::Count; ++i) {
         listenForKeybindSettingPresses(kKeySettings[i],
-            [i](Keybind const&, bool down, bool, double) {
+            [i](Keybind const&, bool down, bool repeat, double) {
                 // A release is always taken (a key must not stay down); a press only while the keyboard is ours.
                 if (down && !hotkeysFocused()) {
                     ++g_keysRefused;
                     ++g_keysRefusedTotal;
                     return;
                 }
+                if (i == (size_t)Key::TakeoverEnd) log::info("hotkey raw: takeover key {}{} focused={} held-before={}", down ? "down" : "up", repeat ? " (repeat)" : "", hotkeysFocused(), g_keyDown[i]);
+                if (down && !g_keyDown[i]) { g_keyEdge[i] = true; g_keyEdgeAt[i] = std::chrono::steady_clock::now(); }
                 g_keyDown[i] = down;
             });
     }
@@ -387,7 +404,18 @@ inline void renderTogglePress() {
         writeResult(fxCensus("render-toggle"));
 }
 
+// cfg testkeys 110 / 111 (T293): a takeover-key tap made by calling what the key listener does, twice (down, up), with no poll between -- 110 just before the poll reads the keys, 111 right after it, followed by
+// 5 polls that do not run at all (a stretch of frames the poll is not reached in). The poll that then looks finds the key up; only the press latch (not cfg latchoff=1) still shows the press.
+inline int g_tapSkipPolls = 0;
+inline void injectTap(Key k) {
+    const size_t i = (size_t)k;
+    g_keyEdge[i] = true; g_keyEdgeAt[i] = std::chrono::steady_clock::now();
+    g_keyDown[i] = true;
+    g_keyDown[i] = false;
+    log::info("testkeys: a tap of the takeover key injected (down and up, no poll between)");
+}
 inline void pollHotkeys() {
+    if (g_tapSkipPolls > 0) { --g_tapSkipPolls; return; }
     ensureHotkeyListeners();
     syncHotkeyFocus();
     // F5: rendering on / off. Only in a solve session -- that is the only time there is anything
@@ -411,17 +439,94 @@ inline void pollHotkeys() {
     // The human takeover's end (mod/takeover.hpp). Only in a session that armed it; elsewhere
     // the key is nobody's.
     static bool s_tkDown = false;
-    const bool tk = keyHeld(Key::TakeoverEnd);
+    static bool s_tapAfter = false;   // testkeys 111: the tap is made after this poll has read the keys
+    // cfg testkeys: the takeover keys pressed on a timetable (one poll each, so the edge tests below see a press)
+    bool synthTk = false, synthF9 = false, synthF7 = false;
+    if (!g_testKeys.empty()) {
+        static std::chrono::steady_clock::time_point s_t0 = std::chrono::steady_clock::now();
+        static size_t s_next = 0;
+        static bool s_pulsed = false;
+        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_t0).count();
+        if (s_pulsed) s_pulsed = false;   // the poll after a pulse sees the key up again
+        else if (s_next < g_testKeys.size() && el >= g_testKeys[s_next].first) {
+            const int k = g_testKeys[s_next++].second;
+            synthTk = k == 8; synthF9 = k == 9; synthF7 = k == 7;
+            if (k == 110) injectTap(Key::TakeoverEnd);
+            else if (k == 111) { s_tapAfter = true; g_tapSkipPolls = 5; }
+            else if (k == 112) {   // (test) what GD does to the song's channel at a death: every channel of the music group paused, the group itself left alone
+                if (auto* fe = FMODAudioEngine::sharedEngine()) if (auto* grp = fe->m_backgroundMusicChannel) { int n = 0; grp->getNumChannels(&n); for (int i = 0; i < n; ++i) { FMOD::Channel* ch = nullptr; if (grp->getChannel(i, &ch) == FMOD_OK && ch) ch->setPaused(true); } log::info("testkeys: {} channel(s) of the music group paused (as GD does at a death)", n); }
+            }
+            else if (k >= 300 && k <= 303) { if (g_testTapHook) g_testTapHook(k - 300); }   // (test) a touch through the game's own dispatcher: 300 / 301 the takeover buttons' places, 302 the middle of the screen
+            else if (k == 113) { if (auto* pl = PlayLayer::get()) { log::info("testkeys: Escape (pauseGame(false))"); pl->pauseGame(false); } }   // (test) the key GD turns into pauseGame(false)
+            if (k == 100) g_testBtn = 1; else if (k == 101) g_testBtn = 2; else if (k == 200) g_testShot = true; else if (k == 201) g_testClear = true;
+            else if (k == 102 || k == 103) { watchSpeedStep(k == 102 ? +1 : -1); log::info("hotkey: (test) {} -> {:g}x", k == 102 ? "faster" : "slower", g_watchSpeed); }
+            s_pulsed = true;
+            log::info("testkeys: key F{} at {:.1f} s", k, el);
+        }
+    }
+    // The poll gap (cfg testtiming): how long the game goes between two looks at the keys -- a press shorter than it was lost before the latch.
+    if (g_t285) {
+        static std::chrono::steady_clock::time_point s_prev{};
+        static double s_maxGap = 0.0;
+        const auto nowT = std::chrono::steady_clock::now();
+        if (s_prev.time_since_epoch().count() != 0) {
+            const double g = std::chrono::duration<double, std::milli>(nowT - s_prev).count();
+            if (g > s_maxGap && g > 100.0) { s_maxGap = g; log::info("hotkey poll: {:.0f} ms since the last poll (longest so far)", g); }
+        }
+        s_prev = nowT;
+    }
+    const bool edgeTk = keyEdge(Key::TakeoverEnd);   // a tap the held state never showed (T293)
+    const bool btnTk = g_btnTk;   // T296: the Takeover button
+    g_btnTk = false;
+    const bool tk = keyHeld(Key::TakeoverEnd) || synthTk || edgeTk || btnTk;
+    if (edgeTk && !keyHeld(Key::TakeoverEnd) && !s_tkDown) log::info("hotkey: takeover key tap caught by the press latch (it was already up at this poll)");
+    // Every press of the key says what it found, whether or not it did anything (a key that seems dead is otherwise indistinguishable from one that was never read).
+    if (tk && !s_tkDown)
+        log::info("hotkey: takeover key pressed: armed={} uiSession={} solveSession={} showingSolve={} setting takeover-in-solve={} request pending={} fromSolve={} live={} sessionOver={} done={} keyOnly={} started={} takeNow={}",
+                  takeover::armed(), g_uiSession, solveSession(), showingSolve(), Mod::get()->getSettingValue<bool>("takeover-in-solve"), g_takeSolveReq,
+                  takeover::g_fromSolve, takeover::g_live, g_sessionOver, takeover::g_done, takeover::keyOnly(), g_started, takeover::g_takeNow);
     // In a session armed by the key alone (cfg takeoverkey) the first press is the takeover itself.
-    if (tk && !s_tkDown && takeover::armed()) takeover::keyPressed();
+    if (tk && !s_tkDown && takeover::armed()) { t285Start("the takeover key in a replay armed for it (F8)"); takeover::keyPressed(); }
+    // In a Solve started from the play menu (and only when the setting takeover-in-solve is on) the key asks to leave the solve for a takeover: the verified plan is replayed on
+    // the real level, and the key then takes the input over wherever the person wants it (takeover_solve.hpp).
+    else if (tk && !s_tkDown && g_uiSession && showingSolve() && !g_takeSolveReq) {
+        if (Mod::get()->getSettingValue<bool>("takeover-in-solve")) {
+            g_takeSolveReq = true;
+            t285Start("the takeover key in a Solve (F8)");
+            writeResult("takeover: the key in a solve - the solve is left for a replay of the verified plan at the next frame boundary the level can be replaced at");
+            log::info("hotkey: takeover key in a solve");
+            g_pendingToast = "takeover: entering at the next flight boundary";   // the solve may be mid-search: the person is told the key was heard (shown at the frame boundary, hooks_gamelayer)
+        } else {
+            log::info("hotkey: takeover key in a solve ignored - the setting takeover-in-solve is off");
+            g_pendingToast = "takeover is off - turn on \"Take over a running solve\" in the mod's settings";
+        }
+    }
     s_tkDown = tk;
+    {   // T293: a press that has not taken the input after a second says where it is stuck (once a second)
+        static std::chrono::steady_clock::time_point s_since{}, s_said{};
+        const auto nowT = std::chrono::steady_clock::now();
+        if (!takeover::g_takeNow) s_since = {};
+        else {
+            if (s_since.time_since_epoch().count() == 0) { s_since = nowT; s_said = nowT; }
+            else if (nowT - s_said >= std::chrono::seconds(1)) {
+                s_said = nowT;
+                log::info("takeover: the key press has been pending {} ms: approaching={} armed={} done={} live={} started={} sessionOver={} secsearching={} afterUpdateCalls={}", (long long)std::chrono::duration_cast<std::chrono::milliseconds>(nowT - s_since).count(),
+                          takeover::approaching(), takeover::armed(), takeover::g_done, takeover::g_live, g_started, g_sessionOver, g_secSearching, g_tkAfterCalls);
+            }
+        }
+    }
+    if (s_tapAfter) { s_tapAfter = false; injectTap(Key::TakeoverEnd); }
     // A takeover session leaves the level alone except through the person's own play: F7 and the
-    // seek keys would restart or run the level under them, and the speed keys are on the arrows,
-    // where up is also GD's jump. The edge tracking below still runs. (A session armed by the key
-    // alone is an ordinary replay until the key is pressed, and keeps them.)
-    const bool takeoverOwnsLevel = takeover::ownsLevel();
-    bool f9 = keyHeld(Key::Quit);
-    if (f9 && !s_f9Down) {
+    // seek keys would restart or run the level under them (the speed keys, PageUp / PageDown, only
+    // change the pace of the frames, and work in a takeover too). The edge tracking below still runs.
+    // (A session armed by the key alone is an ordinary replay until the key is pressed, and keeps them.)
+    bool f9 = keyHeld(Key::Quit) || synthF9 || g_btnF9;   // (T296: the Abandon button, second tap)
+    g_btnF9 = false;
+    if (f9 && !s_f9Down && takeover::g_fromSolve && g_takeToSolverHook) {
+        // A takeover that came from a Solve: F9 abandons it -- what the person played is dropped, and the solver goes on from the plan it had verified before the takeover.
+        log::info("hotkey: F9 -> the takeover is abandoned, back to the solver");
+        g_takeToSolverHook(false);
+    } else if (f9 && !s_f9Down) {
         log::info("hotkey: F9 -> quit to the level screen");
         if (!g_sessionOver) {
             endSession("user_quit_hotkey");   // ends with GD's onQuit (see endSession)
@@ -442,7 +547,8 @@ inline void pollHotkeys() {
     // replays only -- in serve mode the session belongs to the driver, and resurrecting it
     // behind the driver's back would hand it a run it never asked for.
     static bool s_f7Down = false;
-    bool f7 = keyHeld(Key::Replay);
+    bool f7 = keyHeld(Key::Replay) || synthF7 || g_btnF7;   // (T296: the Replay button)
+    g_btnF7 = false;
     // In a session armed by the key alone (cfg takeoverkey) a person who has the input can give it
     // up with this key: the mode is left and the replay restarts below, whole, ready for the
     // takeover key. Elsewhere, and at a fixed point, a takeover session ignores it.
@@ -462,22 +568,20 @@ inline void pollHotkeys() {
             // GD leaves its end-of-level screen parented across resetLevel, so replaying a level
             // you have cleared stacks another one on every clear (see dismissEndScreen).
             itermap::dismissEndScreen();
+            if (takeover::armed()) takeover::dropGdCheckpoints(pl);   // a takeover that ended (its end key) leaves its checkpoints in GD's array: the reset would restore one
             log::info("hotkey: F7 -> replay from the start");
             pl->resetLevel();
         }
     }
     s_f7Down = f7;
-    // [2026-08-28, user direction] The arrows were remapped once the seek bar existed. They are
-    // now the transport a person actually reaches for while watching a replay:
+    // [2026-08-28, user direction] The transport a person actually reaches for while watching a replay:
     //
-    //   left / right   seek back / forward. A tap is five seconds; holding accelerates.
-    //   up / down      the spectating speed, one notch (0.25 ... 16x).
+    //   left / right        seek back / forward. A tap is five seconds; holding accelerates.
+    //   PageUp / PageDown   the spectating speed, one notch (0.1 ... 16x).
     //
-    // Up and down used to be deliberately unbound on the grounds that up is a jump in GD and a
-    // spectator key that also jumps is a trap. That reasoning does not reach here: this whole
-    // function only runs while the mod is DRIVING, where the plan owns the input and a keypress
-    // cannot jump. (pollProbeHotkeys, the one that also works in plain manual play, binds
-    // neither.)
+    // The speed keys were on the up and down arrows at first; they moved to PageUp / PageDown
+    // because up is also the game's jump key. (pollProbeHotkeys, the one that also works in
+    // plain manual play, binds none of these.)
     static bool s_upDown = false, s_downDown = false;
     const bool kUp   = keyHeld(Key::Faster);
     const bool kDown = keyHeld(Key::Slower);
@@ -485,7 +589,9 @@ inline void pollHotkeys() {
     if (kUp && !s_upDown) step = +1;
     if (kDown && !s_downDown) step = -1;
     s_upDown = kUp; s_downDown = kDown;
-    if (step != 0 && !takeoverOwnsLevel) {
+    // The speed keys work in a takeover too, a person's run included: they change how many update calls a frame makes (above 1x) or the frame's dt (below), never the 1/240 physics
+    // tick, so what the person plays is the same trajectory at any pace. (The seek keys stay off: a seek restarts the level under the person.)
+    if (step != 0) {
         if (replaypanel::owns()) {
             replaypanel::keySpeed(step);   // the screen is dark and the panel is playing: its pace, not the game's
         } else {

@@ -1,4 +1,5 @@
 #pragma once
+#include "dp/e9census.hpp"
 // The trigger shadow: GD's x-crossing triggers and the commands they make, run as a world of their own beside a trajectory. Read from the 22091 decompile
 // (notes/trigger-state-table-2091-1028.md): GJBaseGameLayer::update 0x3406d0 (one step = FUN_140369ae0 steps the commands -> processMoveActions writes the groups' motion into the objects ->
 // the player's update -> checkCollisions -> checkSpawnObjects 0x322080 fires the triggers the player's x has reached), GroupCommandObject2::step 0x361db0, FUN_140361e80 (the eased share),
@@ -34,6 +35,10 @@
 #include <vector>
 
 namespace dp {
+// --fed3640 (default off, T276): a touch-triggered id 3640 (a box on a pad: the player touching it spawns its target group) is run by the trigger shadow like a spawn-only Toggle Orb when the touch is fed
+// (the group's fire ticks): its spawn chain is then modelled, so the groups that chain moves can be supplied. Without it the chain is not modelled and a group it moves (a pad that sinks when stood on, the position Moves
+// it also has) stays on the model's own placement for the whole level (a pad on a custom level: 0.7 px short of the game's place when the cube first reaches it, one tick off in the contact).
+inline bool g_fed3640 = false;
 namespace gdtrig {
 // --trigshadowrandlog FILE (observation only, default off): every draw a Random / Advanced Random makes in the REPLAY of a parentless timeline (the steps along the game's own x track, trigshadow_live.hpp replayInto) is appended to FILE as
 // `step,uid,id,r15,group,rng,candidates` (r15 = the 15-bit number the draw used, group = the group it spawned, rng = the LCG state after the draw). Read against the game's own record, it says whether the shadow's branches are the game's.
@@ -46,6 +51,8 @@ inline bool g_areaCentreCover = false;
 // the touch path did not look. A GD flight of a custom level (the touch triggers of a group a Toggle switches off at tick 0, and nothing switches it on): the game fired none of the 34 touch triggers of that group, the model fired them as if the group were on.
 inline bool g_touchOwnOff = false;
 inline bool g_touchCallLog = false;   // --touchcalllog (observation only, off): one line per touch call the timeline is asked to run: "touchcall: step=T uid=U skipped=0|1"
+inline std::atomic<long long> g_pcSpawnShadowFiredT{-1};   // (the step of the last one)
+inline std::atomic<long long> g_pcSpawnShadowFiredN{0};   // --pcspawn: the Player Control fires the timeline made (shadow_step.hpp prints it next to the ones that reached a body)
 inline std::atomic<long long> g_touchOwnOffSkipped{0};   // the touch calls it passed over (printed with the shadow step summary; observation)
 // --shadowparticle (off): a Spawn Particle trigger (3608) moves nothing and starts nothing. Without the flag it counts as a trigger the shadow does not run that works on its target and centre groups, and as an
 // activator of its target group. [R] 2.2091: EffectGameObject::triggerObject (base+0x647bf0, case 0xe18) draws random numbers, reads its own or the centre object's place and calls spawnParticleTrigger
@@ -113,6 +120,124 @@ inline float eased(float x, int kind, float rate) {
     }
 }
 
+// --keyframes <file> (T267): a Keyframe Animate (3033) the shadow RUNS: the group command GJEffectManager::createKeyframeCommand builds (a GroupCommandObject2 of type 5, one entry per keyframe point after the
+// reference-only points are folded in) and GJBaseGameLayer::prepareMoveActions case 5 evaluates every step. The file is the segment table the game itself built (the mod's kfsegs.csv: per trigger uid, the entries
+// in order); this port reads it and evaluates the POSITION only (scale, rotation and spawn parts must be zero in every entry, else the trigger stays one the shadow does not run). The ease is eased() above (the
+// game's getEasedValue; type 18 is Back-out and ignores the rate), the curve is the natural cubic spline of tk::spline over the cumulative (time, position) of the entries from a curve head (setupSpline 0x2c0e00).
+// Checked against the game: Orbit (a custom level) orb group, 56 ticks, max 0.7 px (the rest being the Move-To beside it). Not checked: the ease types other than 18, a non-curve animation, scale / rotation / spawn.
+struct KfEntry {
+    double dur = 0, curveLen = 0, refRun = 0;
+    int ease = 0; float rate = 0.0f;
+    bool refOnly = false, curve = false, proximity = false;
+    float pdx = 0.0f, pdy = 0.0f;
+    double sclX = 0, sclY = 0, rot = 0; int spawnGroup = 0; float spawnDelay = 0.0f;
+};
+struct KfSpline {   // tk::spline, natural boundaries (second derivative 0 at both ends), as KeyframeObject::setupSpline builds it
+    std::vector<double> X, Y, b, c, d; double b0 = 0.0;
+    void build(const std::vector<double>& x, const std::vector<double>& y) {
+        X = x; Y = y; const int n = (int)x.size();
+        b.assign(n, 0.0); c.assign(n, 0.0); d.assign(n, 0.0);
+        if (n < 3) return;
+        std::vector<double> h(n - 1);
+        for (int i = 0; i < n - 1; ++i) h[i] = x[i + 1] - x[i];
+        std::vector<double> lo(n, 0.0), di(n, 0.0), up(n, 0.0), r(n, 0.0);
+        di[0] = 2.0; di[n - 1] = 2.0;
+        for (int i = 1; i < n - 1; ++i) {
+            lo[i] = h[i - 1] / 3.0; di[i] = 2.0 * (h[i - 1] + h[i]) / 3.0; up[i] = h[i] / 3.0;
+            r[i] = (y[i + 1] - y[i]) / h[i] - (y[i] - y[i - 1]) / h[i - 1];
+        }
+        for (int i = 1; i < n; ++i) { const double w = lo[i] / di[i - 1]; di[i] -= w * up[i - 1]; r[i] -= w * r[i - 1]; }
+        c[n - 1] = r[n - 1] / di[n - 1];
+        for (int i = n - 2; i >= 0; --i) c[i] = (r[i] - up[i] * c[i + 1]) / di[i];
+        for (int i = 0; i < n - 1; ++i) {
+            d[i] = (c[i + 1] - c[i]) / (3.0 * h[i]);
+            b[i] = (y[i + 1] - y[i]) / h[i] - (2.0 * c[i] + c[i + 1]) * h[i] / 3.0;
+        }
+        const double hh = h[n - 2];
+        b[n - 1] = 3.0 * d[n - 2] * hh * hh + 2.0 * c[n - 2] * hh + b[n - 2];
+        d[n - 1] = 0.0; b0 = b[0];
+    }
+    double at(double x) const {   // FUN_1404c6400
+        const int n = (int)X.size();
+        if (n < 3) return 0.0;
+        if (x < X[0]) { const double h = x - X[0]; return (0.0 * h + b0) * h + Y[0]; }
+        if (x > X[n - 1]) { const double h = x - X[n - 1]; return (c[n - 1] * h + b[n - 1]) * h + Y[n - 1]; }
+        const int i = (int)(std::upper_bound(X.begin(), X.end(), x) - X.begin()) - 1;
+        const int k = std::max(0, std::min(n - 1, i));
+        const double h = x - X[k];
+        return ((d[k] * h + c[k]) * h + b[k]) * h + Y[k];
+    }
+};
+struct KfTrig {
+    std::vector<KfEntry> e; std::vector<KfSpline> sx, sy; double cmdDur = 0.0; bool ok = false;
+    void finish() {   // the splines of the curve heads (an entry with curveLen > 0): the entries from the head on, until their durations add up to the head's curve length
+        const int n = (int)e.size();
+        sx.assign(n, KfSpline()); sy.assign(n, KfSpline());
+        cmdDur = 0.0; for (int i = 0; i + 1 < n; ++i) cmdDur += e[i].dur;
+        ok = n >= 2;
+        for (int i = 0; i < n; ++i) {
+            if (e[i].sclX != 0.0 && i > 0) ok = false;   // entry 0 carries the base scale 1; the others are scale deltas
+            if (i > 0 && (e[i].sclY != 0.0 || e[i].rot != 0.0)) ok = false;
+            if (e[i].spawnGroup > 0 && i >= 64) ok = false;   // the spawned flags of an entry are one bit each of a 64-bit word per command
+            if (!(e[i].curveLen > 0.0)) continue;
+            std::vector<double> T{0.0}, PX{0.0}, PY{0.0};
+            double acc = 0.0; int k = i;
+            while (k + 1 < n && acc + 1e-6 < e[i].curveLen) { acc += std::max(e[k].dur, 1e-5); ++k; T.push_back(acc); PX.push_back(PX.back() + (double)e[k].pdx); PY.push_back(PY.back() + (double)e[k].pdy); }
+            if (T.size() < 3) continue;
+            sx[i].build(T, PX); sy[i].build(T, PY);
+        }
+    }
+    // prepareMoveActions case 5, the position part: the offset from the start for the elapsed time `tNow` (the command's deltaTime after this step's increment)
+    // `spawned` (one bit per entry) and `fired` (group, delay): the entries' own spawn groups, started when the entry's segment is complete (or past 95% for a proximity entry), once per command (prepareMoveActions case 5, the (+0x1d) flag)
+    void eval(double tNow, double& ox, double& oy, uint64_t* spawned = nullptr, std::vector<std::pair<int, double>>* fired = nullptr) const {
+        ox = oy = 0.0;
+        const int n = (int)e.size(); if (n < 2) return;
+        double t = tNow, cum = 0.0; int ci = 0; const KfEntry* cur = nullptr;
+        for (int i = 0; i < n - 1; ++i) {
+            cur = &e[i];
+            if (cur->refRun > 0.0 && t < cur->refRun) t = cur->refRun * (double)eased((float)(t / cur->refRun), cur->ease, cur->rate);
+            if (t < cur->dur || ci == n - 2) { cum += t; break; }
+            t -= cur->dur; cum += cur->dur; ++ci;
+        }
+        double u = cum; bool curved = false;
+        for (int i = 0; i < n - 1; ++i) {
+            const KfEntry& A = e[i]; const KfEntry& B = e[i + 1];
+            bool prox11 = false;
+            if (A.curveLen > 0.0 && u < A.curveLen) {
+                double s = u;
+                if (cur && t < cur->dur && cur->ease > 0 && !cur->refOnly && cur->refRun <= 0.0) {
+                    const double f = (double)eased((float)(t / cur->dur), cur->ease, cur->rate);
+                    s = (u - t) + cur->dur * f;
+                    if (cur->proximity && 0.95 < f) prox11 = true;
+                }
+                curved = true;
+                ox += sx[i].at(s); oy += sy[i].at(s);
+            }
+            const bool last = (i == n - 2) && (cmdDur > tNow);
+            double frac; bool fire = false;
+            if (u < A.dur || last) {
+                frac = u / A.dur;
+                if (A.ease > 0 && !A.refOnly && A.refRun <= 0.0) frac = (double)eased((float)frac, A.ease, A.rate);
+                fire = (A.proximity && 0.95 < frac) || prox11;
+            } else { frac = 1.0; fire = true; }
+            if (fire && A.spawnGroup > 0 && spawned && fired && i < 64 && !((*spawned >> i) & 1ull)) { *spawned |= 1ull << i; fired->push_back(std::make_pair(A.spawnGroup, (double)A.spawnDelay)); }
+            if (!curved) { ox += (double)B.pdx * frac; oy += (double)B.pdy * frac; }
+            if (u < A.dur) break;
+            u -= A.dur;
+        }
+    }
+};
+inline std::map<int, std::vector<KfTrig>> g_kfTable;   // trigger uid -> its tables, one per animation of its keyframe group, in the order the game makes the commands (--keyframes)
+inline bool g_kfOn = false;
+inline bool kfRuns(int uid) {
+    const auto it = g_kfTable.find(uid);
+    if (!g_kfOn) return false;
+    if (it == g_kfTable.end()) return false;
+    if (it->second.empty()) return false;
+    for (const KfTrig& k : it->second) if (!k.ok) return false;
+    return true;
+}
+
 // A trigger as triggers.txt has it (only the columns the shadow reads)
 // --ordkeyedx (off): an ordered Spawn whose group's triggers carry a channel or an order value and stand at more than one x is run like any other ordered Spawn, in x order. The rule below left it out
 // because the order of such a group's array was not read. The rig calib_ordkeyed: two members 30 px apart, a channel on either, order values 1 / 2 and 2 / 1, either placed first -- in all five forms
@@ -126,6 +251,10 @@ inline bool g_ordKeyedX = false;
 // degrees switches to channel 2 and a spawned one really does, at the start; with the touch one read the list ran from the far end and the Item Compare behind the start waited 1985 steps for its turn.
 // (The game reads the direction off the object's own orientation, FUN_140299560, not the ground-direction key the dump's `gnddir` is; the two agree where the editor's arrow was turned with the object.)
 inline bool g_chanDirPlain = true;
+// --shadowrgord (default off): the 2899 / 2900 entries of the shadow's crossing array carry their m_ordValue (rotgameplay.txt `ord`). The loader built them from objrects.txt, which has no ord column, so they sorted
+// as ord 0 -- by x, ahead of every ord-0 trigger of their channel to the left of the player -- instead of after them (LevelTools::sortChannelOrderObjects: ord first). A custom level's channel 1 holds 47 plain triggers at
+// ord 0 (x 15,765..16,515) and a 2900 at ord 1 (x 17,265) that leaves the channel; run from x 16,545 to the left the shadow fired that 2900 at once and the channel's Moves never ran.
+inline bool g_shadowRgOrd = false;
 // --tprespawn (on by default; --no-tprespawn is the off arm): a spawn-triggered Teleport trigger (3022) runs every time it is spawned, multi-trigger or not. The rig calib_tprefire: a group of a Teleport, a Move and a Gravity trigger without
 // multi-trigger, spawned twice 600 px apart -- the Teleport runs both times, the other two once; with multi-trigger all three run twice. A custom level: its start spawns a group three times and an ordered
 // Spawn once more 23 ticks later; the Teleport that moves the body is that fourth fire.
@@ -133,7 +262,10 @@ inline bool g_tpRespawn = true;
 // --tpresetskip (on by default; --no-tpresetskip is the off arm): a Teleport trigger fired on the timeline's first step moves nobody. That step is the game's tick 0: PlayLayer::resetLevel calls checkSpawnObjects (2.2091, 0x51954a) before it puts
 // the player at the start, so what the triggers behind the start did to the player's place is overwritten. Measured twice: calib_chanhead (a crossing Teleport at x=-45 fires at tick 0 and the body stays on
 // the floor) and a custom level (three spawned Teleport fires at tick 0, the body at y 105 -> 99 until the one 23 ticks on).
-inline bool g_tpResetSkip = true;struct TrigDef {
+inline bool g_tpResetSkip = true;
+// --tplate: a Teleport trigger the trigger shadow fires from an event the body's own pass raised (an Event trigger, 3604, listening for a game event: a dash ring's start = event 23; GD runs it inside the same pass, teleportPlayer at gameEventTriggered) is learned after the step's list was taken (raiseEventLate), so the step never offered it: the event sat at step t in the shadow's record, and the list of step t had been read already. With the flag the next step's list carries it (as the Player Control's late entry does), so the body is put there at the end of the next pass. A custom level: a mini wave pressing a dash ring at t17411 -- GD puts y at 915.000 on the row of 17412, the model went on to 920.337 and stayed 5.3 px off for the rest of the run.
+inline bool g_tpLate = false;
+struct TrigDef {
     int uid = 0, id = 0, target = 0, center = 0, chan = 0, touch = 0, spawn = 0, togon = -1, ease = 0, t360 = 0;
     int actgrpCol = -1;   // a touch 1594's own "Activate Group" column (triggers.txt actgrp): 1 switches its target group on (and spawns it), 0 off; -1 = not read
     bool spawnOnly = false;   // a touch 1594 with m_isSpawnOnly (triggers.txt sponly = 1): its press SPAWNS the target group and switches nothing (triggers.hpp TrigRow::sponly); its Activate Group column is not what it does
@@ -173,6 +305,8 @@ inline bool g_tpResetSkip = true;struct TrigDef {
     int resetRemap = -1;   // Spawn property 581; -1 means an old dump did not record the flag
     std::string raw;   // a trigger that moves the player (Teleport 3022): its objrects.txt columns, as `name=value` text, for whoever reads the event
     double gmod = 1.0; int gpl = 0;   // a Gravity trigger (2066): the value it sets (objrects.txt gmod) and the player it is for (gpl)
+    // (g_pcSpawnShadowFiredN, below the struct)
+    bool pcOk = false;     // a Player Control trigger (1932) the shadow runs: Stop Jump for player 1, spawn-started (--pcspawn, modifiers.hpp)
     int optp1 = 0, optp2 = 0, optudg = 0;   // an Options trigger (2899): disable (1) / enable (-1) player 1's / 2's controls, unlink dual gravity (objrects.txt)
     int stopMode = 0;      // a Stop (1616): 0 stop, 1 pause, 2 resume (TriggerControlGameObject +0x760; stopdump.txt, absent = 0)
     bool stopCtrl = false; // ...and it works on a control ID instead of a group (+0x69c): not run
@@ -286,8 +420,8 @@ public:
     long long fired = 0, queueWaits = 0;
     // the player-visibility trigger (1612 hide / 1613 show) is an x-crossing object like the others: its place in the queue is real, and what it sets is the player's hidden byte (+0x733 by toggleVisibility)
     bool controlsDisabled[2] = {false, false};   // from the Options triggers (player 1's byte +0xa33)
-    struct Event { long long step; int uid, id; std::string raw; };
-    std::vector<std::pair<long long, int>> spawnReach;   // (step, trigger uid) of every spawn-triggered trigger the shadow does NOT run that its spawn chain reached (a report; the camera triggers' fire ticks)
+    struct Event { long long step; int uid, id; std::string raw; bool late = false; };   // late (Player Control only, --pcspawn): fired by an event learned after the step had run (raiseEventLate)
+    SharedLog<std::pair<long long, int>> spawnReach;   // (step, trigger uid) of every spawn-triggered trigger the shadow does NOT run that its spawn chain reached (a report; the camera triggers' fire ticks)
     // --shadowcamfire: (step, uid) of every call of a watched object by the spawn chain; watch_ = uid -> key 87 (without it the object is spawned once)
     std::vector<std::pair<long long, int>> watchReach;
     SharedConst<std::unordered_map<int, bool>> watch_;
@@ -306,7 +440,7 @@ public:
         const auto it = boxOff_->find(i);
         return it == boxOff_->end() ? std::pair<double, double>{0.0, 0.0} : it->second;
     }
-    std::vector<std::pair<long long, int>> spawnFires;   // (step, trigger uid) of every spawn-triggered trigger the shadow's own spawn chain fired
+    SharedLog<std::pair<long long, int>> spawnFires;   // (step, trigger uid) of every spawn-triggered trigger the shadow's own spawn chain fired
     long long timerSpawns = 0;   // the groups a timer's stop spawned (a report)
     size_t timersHeld() const { return timers_.size(); }
     double timerTimeForTest(int item) const { const auto it = timers_.find(item); return it == timers_.end() ? -1.0 : it->second.time; }
@@ -406,7 +540,9 @@ public:
         switch (t.id) {
             case 901: return (!t.lockCam || t.camLockOk) && t.dirDist == 0.0 && (t.center == 0 || (t.mvtgt && !t.dynmode));   // a centre group on a Move is the Move-To's destination (moveToOf); the dynamic one follows the objects every step: not run
             case 1049: return true;
+            case 3033: return kfRuns(t.uid);   // --keyframes: the entries of this trigger are in the table and are position-only
             case 1347: return t.followOk;
+            case 3640: return dp::g_fed3640;   // --fed3640 (constants.hpp): the touch is fed (the top of this function), the handler spawns the target group
             case 1594: return t.touch && t.togon >= 0;   // a Pickup (collectible) trigger: on a touch of its own object it switches its target group on / off (togon = its Activate Group column)
             case 1346: return !t.lockCam && !t.lockPlayer;
             case 1935: case 1612: case 1613: case 2899: case 2900: case 2066: case 3022: case 1616: return true;
@@ -419,6 +555,7 @@ public:
             case 3614: return t.tmOk;
             case 3607: return t.seqOk;
             case 3604: return evFed && t.evOk;
+            case 1932: return t.pcOk;
             case 1912: case 2068: return t.randOk;
             case 2067: return t.sclOk;
             case 1611: case 1811: return t.cntOk;
@@ -430,9 +567,12 @@ public:
     }
     // whether the shadow runs this trigger (valid after finish()): a crossed one of a known kind, or a spawn-triggered one whose every activator is itself run
     bool modelled(int uid) const { return modelled_.count(uid) > 0; }
+    // --pcspawn: is this uid a Player Control (Stop Jump, player 1) the shadow runs from a Spawn chain (TrigDef::pcOk)
+    bool isPcSpawn(int uid) const { const auto it = trigByUid_.find(uid); return it != trigByUid_.end() && trigs_[it->second].id == 1932 && trigs_[it->second].pcOk; }
     // --trigshadowtable (observation only): what finish() decided about one trigger
     bool kindRunsNow(const TrigDef& t) const { return kindRuns(t, touchFed_, recordComplete_, chanModel_, evFed_); }
     bool touchWasFed() const { return touchFed_; }
+    bool chanModelOn() const { return chanModel_; }
     bool modelledT(const TrigDef& t) const { return modelled_.count(t.uid) > 0; }
     // a touch-triggered trigger fires in the collision pass when the player's box meets its own; the shadow does not know the player's box, so it is told: the game's record of when each touch
     // trigger was called (trigfire.csv, cfg trigfire=1: the step is the game's tick, the shadow's step is one more). With it the touch-triggered triggers of a known kind are run.
@@ -491,9 +631,12 @@ public:
     }
     // an event learned AFTER the step it belongs to has run (the live search sees a pass's events in the next layer): raised at once, with the step's own tick and x still in curTick_ / curPx_; a Spawn it queued counts that step's dt now,
     // as fireTouchLate's does (the step's delayed spawns have counted down already: spawnPhase 2)
+    bool lateRaise_ = false;
     void raiseEventLate(int ev, int material = 0, int player = 0) {
         const size_t had = pendLen_;
+        lateRaise_ = true;
         raiseEvent(ev, material, player);
+        lateRaise_ = false;
         if (spawnPhase == 2 && pendLen_ > had) updateSpawns(had);
     }
     void endEventStep() { evDone_.clear(); }   // a caller that raises the events of several steps one after another (TrigLive::feedEvents): each step's (event, key) stamps are its own
@@ -755,6 +898,7 @@ public:
             // the groups the shadow could not vouch for before Area Moves were run (coveredObjectBase): every trigger it runs except an Area Move
             if (!(runsOld(t) && t.id != 3006)) { otherBase_.insert(t.target); if (t.center) otherBase_.insert(t.center); }
             if (modelledT(t)) continue;
+            if (g_e9cOn) { g_e9cUnrunIds[t.target].insert(t.id); if (t.center) g_e9cUnrunIds[t.center].insert(t.id); }   // --e9census (observation only)
             if (const auto* ei = editInfoOf(t); ei && ei->second) {   // an Edit Area that finds its Area by EFFECT id: `target` is an effect id, not a group (not the objects of the group of that number); what it can change is the Areas with that id
                 for (const auto& kv : areaDefs_) { const auto fx = areaFx_.find(kv.first); if (fx != areaFx_.end() && (fx->second == ei->first || ei->first <= 0)) other.insert(kv.second.target); }
                 continue;
@@ -924,6 +1068,16 @@ public:
         const auto mi = members.find(g);
         if (mi == members.end()) return false;
         for (size_t i : mi->second) for (int gg : objs[i].groups) if (lockTargets.count(gg)) { if (via) *via = gg; return true; }
+        return false;
+    }
+    // --camboundcover: a Move locked to the camera Y acts on a group g (the camera model never knows the camera Y: its target is blind in every step)
+    bool groupReadsCamY(int g) const {
+        const auto mi = members.find(g);
+        if (mi == members.end()) return false;
+        std::set<int> ys;
+        for (const TrigDef& t : trigs_) if (t.lockCam && t.lockCY) ys.insert(t.target);
+        if (ys.empty()) return false;
+        for (size_t i : mi->second) for (int gg : objs[i].groups) if (ys.count(gg)) return true;
         return false;
     }
     bool groupReadsCamera(int g, int* via = nullptr) const {
@@ -1402,9 +1556,9 @@ public:
         h.add(0x6704); h.add((uint64_t)cmds_.size());
         for (const Cmd& c : cmds_) {
             h.add((uint64_t)c.trig);
-            h.add((c.rotate ? 1 : 0) | (c.scale ? 2 : 0) | (c.skip ? 4 : 0) | (c.done ? 8 : 0) | (c.paused ? 16 : 0) | (c.lockrot ? 32 : 0) | (c.ctrCol ? 64 : 0) | (c.lockCX ? 128 : 0) | (c.lockCY ? 256 : 0) | (c.lockPX ? 512 : 0) | (c.lockPY ? 1024 : 0) | (c.follow ? 2048 : 0));
+            h.add((c.rotate ? 1 : 0) | (c.scale ? 2 : 0) | (c.skip ? 4 : 0) | (c.done ? 8 : 0) | (c.paused ? 16 : 0) | (c.lockrot ? 32 : 0) | (c.ctrCol ? 64 : 0) | (c.lockCX ? 128 : 0) | (c.lockCY ? 256 : 0) | (c.lockPX ? 512 : 0) | (c.lockPY ? 1024 : 0) | (c.follow ? 2048 : 0) | (c.kf ? 4096 : 0));
             h.addD(c.sclX); h.addD(c.sclY); h.addD(c.lastE); h.addD(c.dx); h.addD(c.dy); h.addD(c.total); h.addD(c.dur); h.addD(c.rate); h.addF(c.el);
-            h.addD(c.lastX); h.addD(c.lastY); h.addD(c.lastR); h.addD(c.modX); h.addD(c.modY); h.addD(c.time);
+            h.addD(c.lastX); h.addD(c.lastY); h.addD(c.lastR); h.addD(c.modX); h.addD(c.modY); h.addD(c.time); h.add(c.kfSpawned);
             h.add((uint64_t)(uint32_t)c.kind | ((uint64_t)(uint32_t)c.target << 32)); h.add((uint64_t)(uint32_t)c.center | ((uint64_t)(uint32_t)c.uid << 32)); h.add((uint64_t)(uint32_t)c.id | ((uint64_t)(uint32_t)c.ctrObj << 32));
         }
         sa = sb = 0;
@@ -1512,8 +1666,8 @@ public:
         for (size_t i = 0; i < cmds_.size(); ++i) {
             const Cmd& a = cmds_[i]; const Cmd& b = o.cmds_[i];
             if (a.trig != b.trig || a.rotate != b.rotate || a.scale != b.scale || a.skip != b.skip || a.done != b.done || a.paused != b.paused || a.lockrot != b.lockrot || a.ctrCol != b.ctrCol || a.lockCX != b.lockCX || a.lockCY != b.lockCY
-                || a.lockPX != b.lockPX || a.lockPY != b.lockPY || a.follow != b.follow || !bd(a.sclX, b.sclX) || !bd(a.sclY, b.sclY) || !bd(a.lastE, b.lastE) || !bd(a.dx, b.dx) || !bd(a.dy, b.dy) || !bd(a.total, b.total) || !bd(a.dur, b.dur) || !bd(a.rate, b.rate)
-                || !bf(a.el, b.el) || !bd(a.lastX, b.lastX) || !bd(a.lastY, b.lastY) || !bd(a.lastR, b.lastR) || !bd(a.modX, b.modX) || !bd(a.modY, b.modY) || !bd(a.time, b.time) || a.kind != b.kind || a.target != b.target || a.center != b.center
+                || a.lockPX != b.lockPX || a.lockPY != b.lockPY || a.follow != b.follow || a.kf != b.kf || !bd(a.sclX, b.sclX) || !bd(a.sclY, b.sclY) || !bd(a.lastE, b.lastE) || !bd(a.dx, b.dx) || !bd(a.dy, b.dy) || !bd(a.total, b.total) || !bd(a.dur, b.dur) || !bd(a.rate, b.rate)
+                || !bf(a.el, b.el) || !bd(a.lastX, b.lastX) || !bd(a.lastY, b.lastY) || !bd(a.lastR, b.lastR) || !bd(a.modX, b.modX) || !bd(a.modY, b.modY) || !bd(a.time, b.time) || a.kfSpawned != b.kfSpawned || a.kind != b.kind || a.target != b.target || a.center != b.center
                 || a.uid != b.uid || a.id != b.id || a.ctrObj != b.ctrObj) return "cmds";
         }
         if (spawnedOnce_ != o.spawnedOnce_) return "spawnedOnce";
@@ -1670,6 +1824,8 @@ private:
     struct Cmd {
         size_t trig = 0;
         bool rotate = false;
+        uint64_t kfSpawned = 0;   // the entries of a Keyframe command whose spawn group has started (one bit each)
+        bool kf = false;   // a Keyframe Animate (3033): g_kfTable[uid]'s entries evaluated each step (KfTrig::eval), the position delta of the step goes onto the target like a Move's
         bool follow = false;   // a Follow (1347): the target moves by the centre object's movement of the step times modX / modY
         bool scale = false; double sclX = 1.0, sclY = 1.0, lastE = 0.0;   // a Transform that scales: the scale it runs to, and the eased share of the step before
         double dx = 0, dy = 0, total = 0, dur = 0, rate = 2.0;
@@ -2355,6 +2511,8 @@ private:
         }
         std::vector<std::pair<const Cmd*, double>> rots;
         std::vector<std::pair<Cmd*, double>> scales;
+        struct KfLater { int group; double delay; int uid; };
+        std::vector<KfLater> kfLater;   // the spawn groups of Keyframe entries that completed this step
         for (Cmd& c : cmds_) {
             if (c.done || c.paused) continue;
             const float dtf = physicsStepDt();
@@ -2363,6 +2521,20 @@ private:
             else c.el = c.el + dtf;
             if (c.follow) {   // applied below, after the rotations and the Moves; it ends by its clock (dur -1 never)
                 if (c.dur != -1.0 && (double)c.el > 0.0 && (double)c.el >= c.dur) c.done = true;
+                continue;
+            }
+            if (c.kf) {   // prepareMoveActions case 5: the offset from the start at the command's own time (not the eased clock: it does not skip the first step), the delta of the step goes onto the target
+                double X = 0.0, Y = 0.0;
+                const auto kt = g_kfTable.find(c.uid);
+                std::vector<std::pair<int, double>> kfFired;
+                if (kt != g_kfTable.end() && (size_t)c.kind < kt->second.size()) kt->second[(size_t)c.kind].eval(c.time, X, Y, &c.kfSpawned, &kfFired);
+                const double mx = (double)(float)(X - c.lastX), my = (double)(float)(Y - c.lastY);
+                c.lastX = X; c.lastY = Y;
+                MoveNode& n = moveNodes_[c.target];
+                n.dx += mx; n.dy += my;
+                if (mx != 0.0 || my != 0.0) { n.uid = c.uid; n.id = c.id; }
+                if (c.time >= c.dur) c.done = true;
+                for (const auto& sp : kfFired) kfLater.push_back({sp.first, sp.second, c.uid});   // started below, after the loop: a spawned group's triggers push to cmds_
                 continue;
             }
             if (c.scale) {
@@ -2456,6 +2628,15 @@ private:
                 o.lastTrig = f.c->uid; o.lastTrigId = f.c->id;
             }
         }
+        for (const KfLater& sp : kfLater) {   // (prepareMoveActions starts them once the command's position is set): no delay now, else it waits
+            const int keepSp = curSpawnUid_; const SpawnRemap keepR = curRemap_;
+            curSpawnUid_ = sp.uid; curRemap_ = {};
+            if (!(sp.delay > 0.0)) spawnGroup(sp.group, false, 0.0);
+            else { PendingSpawn pd; pd.group = sp.group; pd.ordered = false; pd.delay = sp.delay; pd.trigUid = sp.uid; pendPush(pd); }
+            curRemap_ = keepR; curSpawnUid_ = keepSp;
+        }
+        { static const int kfPosUid = [] { const char* e = std::getenv("KFPOS"); return e ? std::atoi(e) : 0; }();   // diagnosis only: KFPOS=<uid> prints the object's place after each step's commands (the step is the dump tick)
+          if (kfPosUid > 0) { const auto bi = byUid.find(kfPosUid); if (bi != byUid.end()) std::printf("kfpos: step %lld uid %d x %.4f y %.4f cmds %zu\n", stepNo_, kfPosUid, objs[bi->second].x, objs[bi->second].y, cmds_.size()); } }
         cmds_.erase(std::remove_if(cmds_.begin(), cmds_.end(), [](const Cmd& c) { return c.done; }), cmds_.end());
     }
 
@@ -3146,6 +3327,10 @@ private:
             c.lockPX = t.lockPX; c.lockPY = t.lockPY; c.lockCX = t.lockCX && t.camLockOk; c.lockCY = t.lockCY && t.camLockOk; c.modX = t.modX; c.modY = t.modY;   // createMoveCommand 0x3669e0: a locked axis gets no eased share; a modifier of exactly 0 is 1
             if (!(t.ox != 0.0 || t.oy != 0.0 || t.lockPX || t.lockPY || c.lockCX || c.lockCY)) return;
             cmds_.push_back(c);
+        } else if (t.id == 3033) {   // Keyframe Animate (--keyframes): one command, stepped from the next step on (stepCommands)
+            const auto kt = g_kfTable.find(t.uid);
+            if (g_kfOn && kt != g_kfTable.end() && kfRuns(t.uid))
+                for (size_t ti = 0; ti < kt->second.size(); ++ti) { Cmd c; c.kf = true; c.target = t.target; c.uid = t.uid; c.id = t.id; c.dur = kt->second[ti].cmdDur; c.kind = (int)ti; cmds_.push_back(c); }   // one command per animation (kind = the table index)
         } else if (t.id == 1049) {
             if (t.togon >= 0) toggle(t.target, t.togon == 1, t.uid);
         } else if (t.id == 3604) {   // an Event trigger (activateEventTrigger 0x33ada0): a listener for each of its events, registered with the keys of the call
@@ -3155,6 +3340,8 @@ private:
                 if (!t.spawnOnly) toggle(t.target, t.togon == 1, t.uid);   // (a spawn-only 1594 switches nothing: its press only spawns the group)
                 if (t.togon == 1) { const int keepSp = curSpawnUid_; const SpawnRemap keepR = curRemap_; const double keepX = curExtraDelay_; curSpawnUid_ = t.uid; curRemap_ = {}; curExtraDelay_ = curLate_ ? orbDelay : 0.0; spawnGroup(t.target, false, 0.0); curExtraDelay_ = keepX; curRemap_ = keepR; curSpawnUid_ = keepSp; }
             }
+        } else if (t.id == 3640) {   // --fed3640: a touched box whose effect is to spawn its target group (the group's spawn-triggered triggers fire at the touch's tick), as a spawn-only Toggle Orb does
+            if (dp::g_fed3640 && t.target > 0) { const int keepSp = curSpawnUid_; const SpawnRemap keepR = curRemap_; const double keepX = curExtraDelay_; curSpawnUid_ = t.uid; curRemap_ = {}; curExtraDelay_ = curLate_ ? orbDelay : 0.0; spawnGroup(t.target, false, 0.0); curExtraDelay_ = keepX; curRemap_ = keepR; curSpawnUid_ = keepSp; }
         } else if (t.id == 3614) {   // a Timer (GJBaseGameLayer::activateTimerTrigger 0x33db80 -> GJEffectManager::startTimer 0x36d730)
             if (t.tmOk) {
                 const auto it = timers_.find(t.tmItem);
@@ -3230,8 +3417,11 @@ private:
         } else if (t.id == 2900) {   // Rotate Gameplay: only its channel half is here (rotateGameplay 0x31f980: m_changeChannel -> layer +0x33c = m_targetChannelID, and the channel's reverse bit = direction 2 / 3)
             if (t.rgSwarm && t.rgSwch >= 0) { activeChan_ = t.rgSwch; chanRev_[t.rgSwch] = (unsigned)(t.rgDir - 2) < 2u; }   // the channel's reverse bit is the pure predicate gnddir - 2 <u 2 (dp/src/dp/step.hpp applyRotation)
             if (!t.rgChanOnly) vertical_ = t.rgDir == 1 || t.rgDir == 2;   // the rotation half: up / down travel along y, left / right along x (measured: 24 of 24 fires after a dir-2 turn and 68 of 74 after a dir-1 turn line up with y, 831 of 849 after a dir-4 turn and all after dir 3 with x)
+        } else if (t.id == 1932) {   // Player Control (Stop Jump, player 1): the event says when; the body applies it (shadow_step.hpp, --pcspawn)
+            events.push_back({curTick_, t.uid, t.id, t.raw, lateRaise_});
+            g_pcSpawnShadowFiredN.fetch_add(1, std::memory_order_relaxed); g_pcSpawnShadowFiredT.store(curTick_, std::memory_order_relaxed);
         } else if (t.id == 3022) {   // Teleport: the player is put somewhere (outside the collision pass); the event says when and which trigger
-            if (!(g_tpResetSkip && curTick_ <= 1)) events.push_back({curTick_, t.uid, t.id, t.raw});   // (--tpresetskip: the reset's own pass moves nobody)
+            if (!(g_tpResetSkip && curTick_ <= 1)) events.push_back({curTick_, t.uid, t.id, t.raw, g_tpLate && lateRaise_});   // (--tpresetskip: the reset's own pass moves nobody)
         } else if (t.id == 2066) {   // Gravity: the trigger sets the value (EffectGameObject::triggerObject; +0xb8c of the player it names)
             gravChanges.push_back({curTick_, t.gpl, t.gmod, t.uid, touchCall_});
         } else if (t.id == 2899) {   // Options (processOptionsTrigger 0x32ba90): the controls of a player are disabled / enabled

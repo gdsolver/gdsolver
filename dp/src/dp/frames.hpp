@@ -162,6 +162,8 @@ inline long long g_qfoldLo = -1, g_qfoldHi = -1;
 // the cursor on (0x21ab62). Per state, because the touch is: the off/on
 // masks below are over State::trig. Off by default.
 inline bool g_rotQToggle = false;
+// --rottouchoff (needs --rotqtoggle): the --rottouch pass (step_shared.hpp applyRotation) leaves a touch 2900 alone while this state has switched its group off (the same off / on masks and autonomous Toggles the queue walk reads). GD's grouptrace shows such an object (on=0) is not hit at all: a custom level's touch 2900 is switched off at t=1,736 and never fires, while the model's touch pass fired it at t=1,973. Off by default.
+inline bool g_rotTouchOff = false;
 // ...its masks, built once the queue and the touch boxes are both loaded
 // (cli.hpp): for queue entry k (and pre-queue trigger k), the touch-box bits
 // whose Toggle switches that object's group off (togOn 0) or on (togOn 1). An
@@ -257,6 +259,12 @@ inline std::vector<RotQEntry> g_rotQ;      // grouped by channel, sorted in it
 // channel -> [beg, end) in g_rotQ. Two arrays rather than one of size 17,
 // because the channels a level uses are not consecutive (lv22 uses 15 of them
 // but not 0..14), so "the next channel's begin" is not this one's end.
+// --rotchanwide (default off): a swarm channel above 15 (State::rotChan is a byte). The queue's per-channel arrays are 16 wide and State::rotRev is one bit a channel, so a channel is
+// indexed through its SLOT: a channel 0..15 is its own slot (a level that never left that range is untouched), a channel 16..255 takes a slot no channel of 0..15 in the queue uses. A level with more
+// channels than slots keeps the old behaviour (the channel above 15 is not followed).
+inline bool g_rotChanWide = false;
+inline std::array<int16_t, 256> g_rotSlot = [] { std::array<int16_t, 256> a; a.fill(-1); for (int i = 0; i < 16; ++i) a[(size_t)i] = (int16_t)i; return a; }();
+inline int rotSlotOf(int ch) { return (ch < 0 || ch > 255) ? -1 : g_rotChanWide ? (int)g_rotSlot[(size_t)ch] : (ch <= 15 ? ch : -1); }
 inline std::array<int, 16> g_rotQBeg{};
 inline std::array<int, 16> g_rotQEnd{};
 // Bits of State::rotSpent that belong to each channel, so "how many of this
@@ -631,6 +639,17 @@ inline void buildRotQueue() {
     g_rotQBeg.fill(0);
     g_rotQEnd.fill(0);
     g_rotQChans = 0;
+    if (g_rotChanWide) {   // --rotchanwide: the slots (see rotSlotOf)
+        g_rotSlot.fill(-1);
+        for (int i = 0; i < 16; ++i) g_rotSlot[(size_t)i] = (int16_t)i;
+        bool used[16] = {};
+        std::vector<int> high;
+        auto note = [&](int c) { if (c < 0 || c > 255) return; if (c <= 15) used[c] = true; else if (std::find(high.begin(), high.end(), c) == high.end()) high.push_back(c); };
+        for (const RotQEntry& e : g_rotQ) { note(e.chan); if (e.swarm && e.id == 2900) note(e.swch); }
+        std::sort(high.begin(), high.end());
+        int freeSlot = 0;
+        for (int c : high) { while (freeSlot < 16 && used[freeSlot]) ++freeSlot; if (freeSlot >= 16) break; g_rotSlot[(size_t)c] = (int16_t)freeSlot; used[freeSlot] = true; }
+    }
     if (g_rotQ.empty()) return;
     // Pass 1: the direction of each channel, from the first switcher that
     // names it. "First" is array order, which is uid order.
@@ -642,13 +661,13 @@ inline void buildRotQueue() {
     std::sort(byUid.begin(), byUid.end(),
               [](const RotQEntry* a, const RotQEntry* b) { return a->uid < b->uid; });
     for (const RotQEntry* e : byUid) {
-        if (!e->swarm || e->swch < 0 || e->swch > 15) continue;
+        if (!e->swarm || rotSlotOf(e->swch) < 0) continue;
         if (e->skip) continue;                            // --rotqgdarray: not in the array the game reads the direction from
         if (g_rotQDirPlain && (g_rotSpawnType.count(e->uid) || g_rotNotInArray.count(e->uid))) continue;   // --chandirplain: the game's array holds no touch / spawn trigger at all
-        if (dir[e->swch]) continue;                       // first one wins
+        if (dir[(size_t)rotSlotOf(e->swch)]) continue;    // first one wins
         if (e->rotIdx < 0 || (size_t)e->rotIdx >= g_rotTrig.size()) continue;
         const RotTrig& rt = g_rotTrig[(size_t)e->rotIdx];
-        dir[e->swch] = rotQDirection(rt.rawRot, rt.flipX != 0);
+        dir[(size_t)rotSlotOf(e->swch)] = rotQDirection(rt.rawRot, rt.flipX != 0);
     }
     // Pass 2 + 3: bucket by channel, then sort inside each bucket.
     std::stable_sort(g_rotQ.begin(), g_rotQ.end(),
@@ -660,7 +679,8 @@ inline void buildRotQueue() {
         size_t j = i;
         const int ch = g_rotQ[i].chan;
         while (j < g_rotQ.size() && g_rotQ[j].chan == ch) ++j;
-        const int d = (ch >= 0 && ch <= 15 && dir[ch]) ? dir[ch] : 4;
+        const int chSlot = rotSlotOf(ch);
+        const int d = (chSlot >= 0 && dir[(size_t)chSlot]) ? dir[(size_t)chSlot] : 4;
         std::sort(g_rotQ.begin() + (long long)i, g_rotQ.begin() + (long long)j,
                   [d](const RotQEntry& a, const RotQEntry& b) {
                       if (a.ord != b.ord) return a.ord < b.ord;
@@ -671,16 +691,16 @@ inline void buildRotQueue() {
                       if (ka != kb) return ka < kb;
                       return a.uid < b.uid;
                   });
-        if (ch >= 0 && ch <= 15) {
-            g_rotQBeg[(size_t)ch] = (int)i;
-            g_rotQEnd[(size_t)ch] = (int)j;
+        if (chSlot >= 0) {
+            g_rotQBeg[(size_t)chSlot] = (int)i;
+            g_rotQEnd[(size_t)chSlot] = (int)j;
             // `k < 32` is the same 32-bit cursor limit step.hpp's `idx < 32`
             // obeys. A queue longer than that is REFUSED before it is used
             // (cli.hpp, right after loadRotQueue), so the truncation here is
             // unreachable rather than merely unlikely.
             uint64_t m = 0;
             for (size_t k = i; k < j && k < 64; ++k) m |= (uint64_t)1 << k;
-            g_rotQChanMask[(size_t)ch] = m;
+            g_rotQChanMask[(size_t)chSlot] = m;
             ++g_rotQChans;
         }
         i = j;
@@ -804,6 +824,12 @@ inline bool g_spentPadSeed = true;
 // as before (an unresolved hole).
 inline std::vector<std::pair<long long, long long>> g_ctrlWin;
 
+// --ctrlwinrelease (on by default, --no-ctrlwinrelease is the off arm): the controls flag an anchor carries (hist ctrlOff, State::ctrlT) is let go where the recorded windows say the game let it go. The Options trigger that closes a window
+// can be one nobody here runs (a Collision trigger that activates the Options' group: the trigger shadow has no collision blocks there), so the carried flag stood after the window and every press was ignored (a custom
+// level, the window 3135..4004 closed in the game on 4005; the UFO's press at 4042 flapped in the game on 4044 and not in the model). Only inside the recording's reach (g_ctrlTrigFrom), only for a window that
+// was open at the anchor's tick or later, and only on a tick whose neighbour is out of every window.
+inline bool g_ctrlWinRelease = true;   // on by default; --no-ctrlwinrelease is the off arm
+inline std::atomic<long long> g_ctrlWinReleasedN{0};   // --ctrlwinrelease: the state steps (one per searched state and tick, not per tick) that let the carried flag go; printed once per call
 inline bool ctrlOffAt(long long t) {
     for (const auto& w : g_ctrlWin)
         if (t >= w.first && t <= w.second) return true;
@@ -850,6 +876,12 @@ inline bool ctrlOff2At(long long t) {
 }
 // Whether the body being stepped takes no button at t: the second half reads its own windows
 // under --ctrlwinp2.
+inline bool ctrlWinReleasedAt(long long t, long long seedT) {   // --ctrlwinrelease: a recorded window that reached the anchor's tick has closed before t
+    if (g_ctrlWin.empty() || seedT < 0 || ctrlOffAt(t) || ctrlOffAt(t - 1)) return false;
+    for (const auto& w : g_ctrlWin)
+        if (w.second >= seedT && w.second < t - 1) return true;
+    return false;
+}
 inline bool ctrlBodyInputOffAt(long long t, bool secondHalf) {
     if (!secondHalf) return !g_ctrlWin.empty() && ctrlInputOffAt(t, false);
     if (g_ctrlWinLag) return ctrlOff2At(t - 1);
@@ -898,6 +930,31 @@ inline int ctrlChanCrossed(double xp, double xn, int chan, bool back) {
     return r;
 }
 inline long long g_ctrlTrigFrom = -1;        // the tick past which they answer (cli.hpp)
+// --ctrlcrossdual (default off): the x-crossed Options triggers of the body's channel also set the controls flags in a DUAL section: player 1's (State::ctrlT, which ctrlCrossedApply left alone while dual)
+// and the second body's (State::ctrlT2, from the optp2 column: 1 raises, -1 lowers). GD's ctrlOff / p2ctrlOff columns are the two flags and are independent: in a custom level's dual section the second body takes a press exactly
+// when its own p2ctrlOff is 0 (14 of 14 presses, p1's ctrlOff either way), and each of them changes on the tick whose x crosses an optp1 / optp2 Options trigger (objrects optp1 / optp2).
+inline bool g_ctrlCrossDual = false;
+struct CtrlTrig2 { double cx; int8_t v; uint8_t gated; int chan = 0; };   // optp2 of an Options trigger: 1 disables the second body's controls, -1 enables them
+inline std::vector<CtrlTrig2> g_ctrlTrigs2;   // sorted by cx at load
+// the last non-gated optp2 Options trigger of channel chan that the x moving from xp to xn crosses: 1 raises, 0 lowers, -1 none (ctrlChanCrossed's rule)
+inline int ctrlChanCrossed2(double xp, double xn, int chan, bool back) {
+    int r = -1;
+    if (!back) {
+        for (const CtrlTrig2& t : g_ctrlTrigs2) {
+            if (t.cx > xn) break;
+            if (t.cx <= xp || t.gated || t.chan != chan) continue;
+            r = t.v == 1 ? 1 : 0;
+        }
+    } else {
+        for (size_t i = g_ctrlTrigs2.size(); i-- > 0;) {
+            const CtrlTrig2& t = g_ctrlTrigs2[i];
+            if (t.cx < xn) break;
+            if (t.cx >= xp || t.gated || t.chan != chan) continue;
+            r = t.v == 1 ? 1 : 0;
+        }
+    }
+    return r;
+}
 // 1 off, 0 on, -1 unknown (the last trigger at or behind x is gated)
 inline int ctrlTrigStateAt(double x) {
     int st = 0;

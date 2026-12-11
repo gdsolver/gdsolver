@@ -590,6 +590,9 @@ inline uint64_t modelKeyOf(const State& s, long long t) {    // dedupe key: exac
     // Costs nothing where nothing moves: levels whose touch chains move
     // nothing have g_touchMoveTicks all zero, so the loop adds nothing and
     // their keys stay bit-identical.
+    // --touchrotgp (T286): the rot latch (State::trig bits kTouchBits and up) is part of the key. A state that has touched a Rotate Gameplay box is in another channel than one that has not, so the two are not interchangeable
+    // (the boxes below key on a box only while it moves something; a rot box moves nothing). Empty list (no flag): no term, the key is what it was.
+    if (!g_rotTouchBoxes.empty()) { const uint64_t rot = s.trig.word(0) >> kTouchBits; if (rot) k ^= (rot + 1) * 0x9E3779B97F4A7C15ull; }
     if (s.trig) {
         // kTouchBits, not 32: b indexes a touch BOX, and s.fireB is sized by
         // the constant. At a width of 64 the old cap left boxes 32..63 out of
@@ -618,6 +621,7 @@ inline uint64_t modelKeyOf(const State& s, long long t) {    // dedupe key: exac
     // so it is not the one beside it that can still jump (State::ctrlT), and near a box a held button
     // switches off the button is part of the state (nearCtrlHoldBox). 0 keeps every key as it was.
     if (s.ctrlT) k ^= 0x2545F4914F6CDD1Dull;
+    if (s.ctrlT2) k ^= 0x7F4A7C15A3C9E1B5ull;   // --ctrlcrossdual: the second body's flag
     if (s.action && nearCtrlHoldBox((double)s.xAbs)) k ^= 0x9FB21C651E98DF25ull;
     // --gravtouch: a branch that fired a touch-triggered gravity trigger falls at another rate (State::gravTouch)
     if (s.gravTouch) k ^= (uint64_t)s.gravTouch * 0xD6E8FEB86659FD93ull;
@@ -918,6 +922,7 @@ inline void autoOwnApplyCross(AutoOwnGuard& G, double gx, double gdx, long long 
             own = std::min((int)(t - 1 - k) + A.delay, A.fireT + A.fireSpreadT);
         } else if (g_crossBehind && gx < A.cx) {
             if (g_autoOwnT0 >= 0 && (long long)A.fireT <= g_autoOwnT0) continue;   // (dynamics.hpp)
+            if (crossTurnedBack(A, gx, gdx, t)) continue;   // --crossbehindturn (dynamics.hpp)
             G.saved.push_back({i, A.fireT});
             A.fireT = -1;   // this group has not reached it
             continue;

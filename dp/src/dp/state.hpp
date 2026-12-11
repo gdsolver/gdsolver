@@ -236,6 +236,8 @@ struct State {
     // switched player 1's controls off (modifiers.hpp, CtrlTouchBox); the button is ignored while it
     // is set. It accumulates and is not seeded: an anchor inside a recorded window keeps --ctrlwin.
     uint8_t ctrlT = 0;
+    // --ctrlcrossdual only (0 otherwise): the second body's own controls flag (GD's p2ctrlOff), raised / lowered by the optp2 of the Options triggers the x crossed; the second body takes no button while it is set.
+    uint8_t ctrlT2 = 0;
     // --shadowp2dir only (0 otherwise): the second dual body runs LEFT (GD's m_isGoingLeft of player 2, +0x9ca), after a reverse portal on its side of a teleport. Seeded at an anchor from
     // --startp2left, written back by the shadow's dual step each tick; in the search key while dual. (a custom level: player 2 runs left for 900 ticks while player 1 runs right.)
     uint8_t rev2 = 0;

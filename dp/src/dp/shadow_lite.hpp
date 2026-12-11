@@ -63,6 +63,10 @@ inline constexpr float kSlPruneMargin = 60.0f;
 inline constexpr int kSlActMax = 48;
 inline int g_slActCap = kSlAct;
 inline float g_slPruneMargin = kSlPruneMargin;
+// --shadowrevkeepever (default off): the reseed at a turn (--shadowrevseed: the model turned the body between two ticks) keeps the once-memory (`ever`) the carried block already held. The seed writes the rule
+// "a body travelling left has passed everything to its right" in place of it, but a body that ran from the level start HAS a record of what it met: a custom level's teleport portal 4,000 px ahead of the
+// turn was counted as already used, and the body ran through it when it came back to it forward (the replay's first divergence at the portal, GD teleports).
+inline bool g_shadowRevKeepEver = false;
 
 // flags
 enum : uint8_t { kSlValid = 1, kSlDashOn = 2, kSlDashFirst = 4, kSlSpeedDirty = 8, kSlRngOn = 16, kSlPlatNoted = 32, kSlOverflow = 64, kSlAmbiguous = 128 };

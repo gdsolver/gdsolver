@@ -34,8 +34,7 @@ inline long long g_stagePrepGroups = 0;
 // --trigsupply-group (trigshadow_live.hpp, P6-0): the movers of the supplied groups take the shadow's place for the tick, and dcx / dcy the step from tick t-1 to t (both read in the same phase). The search runs
 // it after model.prepare; a walk (model.hpp rollout, the --replay path) through g_rolloutPlaceHook after prepareGroup -- the same block, so the two cannot drift.
 inline void supplyPlaceMovers(const GroupEnv& env, int gframe, int grev) {
-    // --noplaceturned supplies in a turned frame too (the one exception to this return). --trigsupply-all (gd-04, a custom level:15800 g276): in a rotated gameplay frame the group's x is the frame's, not the world x the position triggers cross (the Move never fires in the shadow's timeline): the model's placement stays
-    if (g_trigLive.supplyAll && gframe != 0 && !g_noPlaceTurned) { ++g_trigLive.supFrame; return; }
+    if (gframe != 0) reachHit(reachc::noplaceturned_calls);   // --reachcount: the supply places in a turned gameplay frame (the folded --no-noplaceturned arm returned here when supplyAll)
     const std::vector<const Obj*>& near = env.near;
     const std::vector<const Obj*>& ports = env.ports;
     const std::vector<const Obj*>& pads = env.pads;
@@ -66,7 +65,7 @@ inline void supplyPlaceMovers(const GroupEnv& env, int gframe, int grev) {
             // --noplaceformula: the model's place can be the object's start, whose rect ends at 0 without being a raised one: only a rect the timeline has wholly below 0 is the raised one.
             if (!gframe && sy < 0.0 && std::fabs(o->cy + o->hh) < 0.02 && (!g_noPlaceFormula || sy + o->hh < 0.02)) { ++g_trigLive.supGround; continue; }
             double fx = sx, fy = sy, fpx = spx, fpy = spy, olx = o->cx, oly = o->cy;
-            if (gframe) { toFrame(gframe, sx, sy, fx, fy); toFrame(gframe, spx, spy, fpx, fpy); fromFrame(gframe, o->cx, o->cy, olx, oly); }
+            if (gframe) { reachHit(reachc::noplaceturned_movers); reachFirstTurned(g_trigLive.lastT, gframe, o->uid, env.x); toFrame(gframe, sx, sy, fx, fy); toFrame(gframe, spx, spy, fpx, fpy); fromFrame(gframe, o->cx, o->cy, olx, oly); }
             g_trigLive.dbgFrame = gframe; g_trigLive.dbgRev = grev;
             g_trigLive.supplyNote(o->uid, o->cx, o->cy, o->dcx, o->dcy, fx, fy, fx - fpx, fy - fpy, olx, oly, sx, sy);
             o->cx = fx; o->cy = fy; o->dcx = fx - fpx; o->dcy = fy - fpy;
@@ -84,7 +83,7 @@ inline void supplyPlaceMovers(const GroupEnv& env, int gframe, int grev) {
             // (Dynamics::turnedBox), and a supplied group has no recording to read: the box stood at the angle it was loaded with. a custom level t=18056: a cube portal and a size portal (uid 152886 / 152885,
             // loaded at 45 degrees, eased round by a Rotate; the flight's row says 52.09) were met at t=18058 both, GD's at 18056 and 18057 -- the tick each box at the row's angle first overlaps the ship.
             // Only a box that is oriented as loaded (its own halves are known and a turn does not change them: turnedBox's `only the angle is redrawn`), in the level's own frame.
-            if (!gframe && o->oriented && (lp == &ports || lp == &pads || lp == &orbs)) {
+            if (!gframe && (o->oriented || (g_padRotSup && lp == &pads && std::fabs(o->rot) < 1e-9) || (g_portalRotSup && lp == &ports && o->uhw > 0.0f)) && (lp == &ports || lp == &pads || lp == &orbs)) {
                 double rdeg = 0.0;
                 if (g_trigLive.rotAt(o->uid, rdeg)) { o->rotSup = rdeg; o->rotT = g_trigLive.lastT; }   // (stamped with its tick, as the scale: object.hpp)
             }
@@ -277,6 +276,7 @@ inline void rolloutPlaceShadow(const GroupEnv& env, int gframe, int grev) {
 }
 inline const std::vector<int>& tpEventsAt(long long t) { return g_trigLive.tpFiresAt(t); }
 inline bool tpEventsSupplyOn() { return g_trigLive.supplyOn(); }
+inline bool pcSpawnUidOf(int uid) { return g_trigLive.base && g_trigLive.base->isPcSpawn(uid); }
 inline bool tpEventsModelled(int uid) { return g_trigLive.base && g_trigLive.base->modelled(uid); }
 inline bool supBoxPlace(int uid, double& x, double& y, bool& on) {   // shadow_step.hpp placeBox: a special box a trigger moves, with no recording rows, stands where the supply's timeline has it
     if (!g_trigLive.supplyOn()) return false;
@@ -286,7 +286,7 @@ inline bool supBoxPlace(int uid, double& x, double& y, bool& on) {   // shadow_s
     on = g_trigLive.onAt(uid, o) ? o : true;
     return true;
 }
-inline const bool g_tpEventsHooksInstalled = [] { g_tpEventsHook = &tpEventsAt; g_tpEventsSupplyOnHook = &tpEventsSupplyOn; g_tpEventsModelledHook = &tpEventsModelled; g_supBoxPlaceHook = &supBoxPlace; return true; }();
+inline const bool g_tpEventsHooksInstalled = [] { g_tpEventsHook = &tpEventsAt; g_tpEventsSupplyOnHook = &tpEventsSupplyOn; g_pcSpawnUidHook = &pcSpawnUidOf; g_tpEventsModelledHook = &tpEventsModelled; g_supBoxPlaceHook = &supBoxPlace; return true; }();
 inline const std::vector<int>& gravEventsAt(long long t) { return g_trigLive.gravFiresAt(t); }
 // --shadowareay: the hazards whose sole Area is the shape shadowAreaYPlace places again, from the supplied uids; once per set of slots (their uids do not change with the tick).
 inline std::shared_ptr<const std::vector<int>> areaYHazards() {
@@ -682,7 +682,54 @@ inline std::atomic<bool> g_ladderStop{false};
 // once per level object and kept while its object count and rows are the ones it was built from, for one call (g_shCallGen: a new call empties the list, so
 // no entry outlives the level it names); under a mutex, since the groups that ask may run at once.
 struct MovRingBox { double x0, x1, y0, y1; bool anywhere; };   // anywhere: a mover with no rows (no bound from them, in x or y)
-struct MovRingBoxes { const void* dyn = nullptr; size_t n = 0; const void* rows0 = nullptr; uint64_t gen = 0; std::vector<MovRingBox> box; size_t anywhere = 0; };
+struct MovRingBoxes {
+    const void* dyn = nullptr; size_t n = 0; const void* rows0 = nullptr; uint64_t gen = 0; std::vector<MovRingBox> box; size_t anywhere = 0;
+    // The same answer as a scan of every box, found through a grid on x. The boxes are fixed for the call (they bound every recorded place of each mover, see above), so the grid is made once, where the
+    // boxes are. A box is put in each cell its x range, widened by the largest half a player can have (kGridHalf), reaches; a query with a half no larger than that looks at the cell of its x only (plus the
+    // boxes too wide for the grid), and tests those boxes exactly as the scan does. A query with a larger half, or an x that is not a finite number, scans every box.
+    static constexpr double kCell = 64.0;
+    static constexpr size_t kWideCells = 64;   // a box reaching more cells than this stays out of the grid and is tested every time
+    double gridHalf = 0.0, gx0 = 0.0;
+    std::vector<std::vector<uint32_t>> cell;
+    std::vector<uint32_t> wide;
+    bool gridOn = false;
+    void buildGrid(double hmax) {
+        gridHalf = hmax; gridOn = false; cell.clear(); wide.clear();
+        if (box.empty() || !(hmax >= 0.0) || !std::isfinite(hmax)) return;
+        double lo = 0.0, hi = 0.0; bool any = false;
+        for (const MovRingBox& b : box) {
+            if (!std::isfinite(b.x0) || !std::isfinite(b.x1)) continue;
+            if (!any) { lo = b.x0 - hmax; hi = b.x1 + hmax; any = true; }
+            else { lo = std::min(lo, b.x0 - hmax); hi = std::max(hi, b.x1 + hmax); }
+        }
+        if (!any) return;
+        gx0 = lo;
+        const double span = (hi - lo) / kCell;
+        if (!(span >= 0.0) || span > 4.0e6) return;
+        cell.assign((size_t)span + 2, {});
+        for (uint32_t i = 0; i < (uint32_t)box.size(); ++i) {
+            const MovRingBox& b = box[i];
+            if (!std::isfinite(b.x0) || !std::isfinite(b.x1)) { wide.push_back(i); continue; }
+            const long long c0 = (long long)std::floor((b.x0 - hmax - gx0) / kCell), c1 = (long long)std::floor((b.x1 + hmax - gx0) / kCell);
+            if (c1 < c0 || (size_t)(c1 - c0) >= kWideCells || c0 < 0 || (size_t)c1 >= cell.size()) { wide.push_back(i); continue; }
+            for (long long c = c0; c <= c1; ++c) cell[(size_t)c].push_back(i);
+        }
+        gridOn = true;
+    }
+    static bool hit(const MovRingBox& b, double x, double y, double half) { return x >= b.x0 - half && x <= b.x1 + half && y >= b.y0 - half && y <= b.y1 + half; }
+    // Is some box within `half` of (x, y)? (What the scan `for each box: x >= x0 - half && x <= x1 + half && y >= y0 - half && y <= y1 + half` answered.)
+    bool anyIn(double x, double y, double half) const {
+        if (!gridOn || !(half <= gridHalf) || !std::isfinite(x)) {
+            for (const MovRingBox& b : box) if (hit(b, x, y, half)) return true;
+            return false;
+        }
+        for (const uint32_t i : wide) if (hit(box[i], x, y, half)) return true;
+        const double cf = std::floor((x - gx0) / kCell);
+        if (cf < 0.0 || cf >= (double)cell.size()) return false;
+        for (const uint32_t i : cell[(size_t)cf]) if (hit(box[i], x, y, half)) return true;
+        return false;
+    }
+};
 inline std::mutex g_movRingMu;
 inline std::vector<std::unique_ptr<MovRingBoxes>> g_movRings;
 inline const MovRingBoxes& heldRingBoxesOf(const Dynamics& D) {
@@ -705,6 +752,7 @@ inline const MovRingBoxes& heldRingBoxesOf(const Dynamics& D) {
         else { b.anywhere = true; ++m->anywhere; }
         m->box.push_back(b);
     }
+    m->buildGrid(std::max({kWaveHalf, kWaveHalfMini, kSpiderHalf, kSpiderHalfMini, kMiniHalf, kCubeHalf}));
     std::printf("heldring: %zu moving ring(s) (%zu without rows) for the held-jump test\n", m->box.size(), m->anywhere);
     g_movRings.push_back(std::move(m));
     return *g_movRings.back();
@@ -1422,7 +1470,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
             A.fireT = F.fireT;
             A.fireX = F.fireX;
             A.fireSpreadT = F.fireSpreadT;
-            A.lockLastX = F.lockLastX; A.lockTick = -1;
+            A.lockLastX = F.lockLastX;
         }
         g_rotTrig = S.rotTrig;
         for (int f = 0; f < 4; ++f)
@@ -1476,6 +1524,15 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
     for (long long t = tStart; t <= tEnd && !solved; ++t) {
         if (lpOn) g_lpc.layerX.push_back(bestX);   // the x this layer's capAtX / gridAtX read
         ppMark(6);
+        static const long long kMemLayers = std::getenv("DP_MEMSTAGE_LAYERS") ? std::atoll(std::getenv("DP_MEMSTAGE_LAYERS")) : 40;   // DP_MEMSTAGE: how many layers from the start of a search are marked
+        g_memMarkWin = g_memMark && t - tStart < kMemLayers;
+        if (g_memMark && g_pageDedup && t - tStart < kMemLayers && (t - tStart) % 4 == 3) { char pb[160]; std::snprintf(pb, sizeof pb, "pagededup t=%lld layers=%lld layerEnd: seen=%lld replaced=%lld; at the step: seen=%lld replaced=%lld; ms(layerEnd)=%.1f", t, g_trigLive.pdLayers, g_trigLive.pdSeen, g_trigLive.pdRep, g_trigLive.pdStepSeen.load(), g_trigLive.pdStepRep.load(), g_trigLive.pdMs); g_memMark(pb); }
+        if (g_memMark && t - tStart < kMemLayers && (t - tStart) % 4 == 3) {   // DP_MEMSTAGE: what a line has cloned (see TrigLive::pageDiag)
+            double pdf, och, mnp, psm, fdf[8] = {}; size_t ns; g_trigLive.pageDiag(pdf, och, mnp, ns, 16, &psm, fdf);
+            { char cb[420]; g_trigLive.memCensus(cb, sizeof cb); g_memMark(cb); }
+            char pb[420]; std::snprintf(pb, sizeof pb, "pagediag t=%lld lines=%zu pairs=%zu pagesHeld/line=%.1f pagesNotShared/pair=%.1f objsDiffer/pair=%.1f minPages/pair=%.1f of %zu pages; objs differing per pair in: areaStamp %.0f lastTrig %.0f areaScale %.0f ownScale %.0f areaMove %.0f blind %.0f anyByte %.0f", t, g_trigLive.cur.size(), ns, psm, pdf, och, mnp, g_trigLive.init.pageCount(), fdf[0], fdf[1], fdf[2], fdf[3], fdf[4], fdf[5], fdf[6]); g_memMark(pb);
+        }
+        if (g_memMark && t - tStart < kMemLayers) { char mb[200]; std::snprintf(mb, sizeof mb, "search layer t=%lld alive=%zu groups-so-far=%lld shadow-lines cur=%zu prev=%zu batchViews=%zu objCount=%zu sizeof(ObjState)=%zu shadowEst=%zuMiB", t, cur.size(), g_ppGroups, g_trigLive.cur.size(), g_trigLive.prev.size(), g_trigLive.batchViews.size(), (size_t)g_trigLive.objCount, sizeof(gdtrig::ObjState), g_trigLive.shadowBytesEstimate() >> 20); g_memMark(mb); }   // DP_MEMSTAGE
         if (g_layerProf.f) { double lpT[LayerProf::kMax]; const int lpN = layerProfTotals(lpT); g_layerProf.top(t, bestX, cur.size(), lpT, lpN); }   // --layerprof: the layer before this one is over
         nxt.clear();
         // ---- reference watch, part 1: where is it now (--refwatch) ---------
@@ -2654,8 +2711,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 auto it = std::lower_bound(LV.orbs.begin(), LV.orbs.end(), x - orbMaxHw - half, [](const Obj& o, double xx) { return o.cx < xx; });
                 for (; it != LV.orbs.end() && it->cx - it->hw - half <= x; ++it)
                     if (std::fabs(it->cx - x) <= it->hw + half && std::fabs(it->cy - y) <= it->hh + half) return true;
-                for (const MovRingBox& b : movRings.box)
-                    if (x >= b.x0 - half && x <= b.x1 + half && y >= b.y0 - half && y <= b.y1 + half) return true;
+                if (movRings.anyIn(x, y, half)) return true;
             }
             return false;
         };
@@ -2675,8 +2731,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                 auto it = std::lower_bound(LV.orbs.begin(), LV.orbs.end(), x - orbMaxHw - half, [](const Obj& o, double xx) { return o.cx < xx; });
                 for (; it != LV.orbs.end() && it->cx - it->hw - half <= x; ++it)
                     if (std::fabs(it->cx - x) <= it->hw + half && std::fabs(it->cy - y) <= it->hh + half) return true;
-                for (const MovRingBox& b : movRings.box)
-                    if (x >= b.x0 - half && x <= b.x1 + half && y >= b.y0 - half && y <= b.y1 + half) return true;
+                if (movRings.anyIn(x, y, half)) return true;
             }
             return false;
         };
@@ -3985,6 +4040,8 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                        // (refwatch on a human route the model replays to 0 px).
                        ^ (bandClass ? (s.trig & g_actMask).word(0) * 0x94D049BB133111EBull
                                     : 0)
+                       // --capboxclass: ...and which off-switching touch boxes it has touched (triggers.hpp g_touchOffMask)
+                       ^ (g_capBoxClass ? (s.trig & g_touchOffMask).word(0) * 0xD6E8FEB86659FD93ull : 0)
                        ^ (uint64_t)(uint32_t)std::lround(s.dx * 1000.0)
                        // --capdashclass (removed): a state holding a dash is a class of its own
                        // (always on: the switch --capdashclass is removed)
@@ -4566,12 +4623,14 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
         // emitted plan keeps the horizon guarantee: a prefix that is known to
         // still be alive (t-t0)/2 ticks past its end, i.e. the same contract
         // as the horizon cut, just with a smaller effective horizon.
-        if (g_memLimitMiB > 0 && !solved && (t & 127) == 0 && t - t0 > 2) {
+        if (g_memLimitMiB > 0 && !solved && ((t & 127) == 0 || g_memGuardShadow) && t - t0 > 2) {
             // arenaMode is empty with no subscriber, so this term is 0 and the estimate --
             // and therefore the tick this limit fires on -- is exactly what it was.
-            const size_t est = arena.capacity() * sizeof(Node) + arenaMode.capacity()
+            size_t est = arena.capacity() * sizeof(Node) + arenaMode.capacity()
                                + (cur.capacity() + nxt.capacity()) * sizeof(State)
                                + seen.bucket_count() * 8 + seen.size() * 48;
+            size_t shadowEst = 0;
+            if (g_memGuardShadow && g_trigLive.on) { shadowEst = g_trigLive.shadowBytesEstimate(); est += shadowEst; }   // --memguardshadow
             if (est > g_memLimitMiB * (size_t)1048576) {
                 solved = true;
                 goalState = rules.pick(cur);
@@ -4581,6 +4640,7 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                             "(half the searched depth)\n",
                             est >> 20, arena.size(), cur.size(), t, x,
                             planCut);
+                if (g_memGuardShadow) std::printf("MEMORY_LIMIT: of it the trigger shadow's timelines %zuMiB (%zu + %zu lines)\n", shadowEst >> 20, g_trigLive.cur.size(), g_trigLive.prev.size());
                 break;
             }
         }
@@ -5199,7 +5259,7 @@ inline int searchMontecarlo(E& e, const Rules& rules, SearchResult& out) {
             if (A.fireT >= 0) continue;
             if (xPrev < A.cx) break;   // sorted by cx
             A.fireT = (int)(t - 1) + A.delay;
-            A.fireX = A.lockLastX = xPrev; A.lockTick = -1;
+            A.fireX = A.lockLastX = xPrev;
         }
         GroupEnv env;
         double pLo = x, pHi = x;
@@ -5269,7 +5329,7 @@ inline int searchMontecarlo(E& e, const Rules& rules, SearchResult& out) {
             if (autoInit[i].fireT >= 0) {
                 A.fireT = autoInit[i].fireT;
                 A.fireX = autoInit[i].fireX;
-                A.lockLastX = autoInit[i].lockLastX; A.lockTick = -1;
+                A.lockLastX = autoInit[i].lockLastX;
                 continue;
             }
             size_t a = 1, b = last + 1;   // the first k in [1, last] with x >= cx
@@ -5279,7 +5339,7 @@ inline int searchMontecarlo(E& e, const Rules& rules, SearchResult& out) {
             }
             if (a <= last) {
                 A.fireT = (int)(t0 + (long long)a) + A.delay;
-                A.fireX = A.lockLastX = (double)path[a].s.xAbs; A.lockTick = -1;
+                A.fireX = A.lockLastX = (double)path[a].s.xAbs;
             } else {
                 A.fireT = -1;
             }
@@ -5317,7 +5377,7 @@ inline int searchMontecarlo(E& e, const Rules& rules, SearchResult& out) {
         for (size_t i = 0; i < g_autoTrig.size() && i < v.size(); ++i) {
             g_autoTrig[i].fireT = v[i].fireT;
             g_autoTrig[i].fireX = v[i].fireX;
-            g_autoTrig[i].lockLastX = v[i].lockLastX; g_autoTrig[i].lockTick = -1;
+            g_autoTrig[i].lockLastX = v[i].lockLastX;
         }
     };
     // What a lane hands Model::prepare on a tick, beyond its state's own fields.
@@ -5412,7 +5472,7 @@ inline int searchMontecarlo(E& e, const Rules& rules, SearchResult& out) {
                     if (A.fireT >= 0) continue;
                     if (P.xPrev < A.cx) break;   // sorted by cx
                     A.fireT = (int)(t - 1) + A.delay;
-                    A.fireX = A.lockLastX = P.xPrev; A.lockTick = -1;
+                    A.fireX = A.lockLastX = P.xPrev;
                 }
                 GroupEnv env;
                 double pLo = P.x, pHi = P.x;

@@ -249,6 +249,24 @@ _GUARD_HEAD_BYTES = 256 * 1024
 _GUARD_WATCH_S = 180.0
 
 
+# The mod answers a cfg that names a removed setting by refusing (src/mod/hooks_menu.cpp "autorun: refused", src/mod/repair.hpp
+# "dpsolve: refused"): the game then sits in the menu, or idles after the first search, and writes nothing more.
+MOD_REFUSAL_PHRASES = ("autorun: refused", "dpsolve: refused")
+
+
+def mod_refusal(new_text: str) -> str:
+    """The sentence for a launch the mod refused, from the result.txt text appended since the last poll, or "" -- the refusing line
+    with the `cfg:` lines (which setting, since when) that came with it."""
+    if not new_text:
+        return ""
+    lines = [ln.strip() for ln in new_text.split("\n") if ln.strip()]
+    hit = next((ln for ln in lines if any(ph in ln for ph in MOD_REFUSAL_PHRASES)), "")
+    if not hit:
+        return ""
+    why = [ln for ln in lines if ln.startswith("cfg: ")]
+    return "the mod refused to run: " + hit[:240] + (" (" + "; ".join(w[5:140] for w in why[:4]) + ")" if why else "")
+
+
 def geode_logs(worker_dir: Path) -> set[str]:
     """Names of the logs under this worker's geode/logs."""
     try:
@@ -804,6 +822,14 @@ def run_session(worker_id: int, cfg_lines: list[str], timeout_s: float = 360.0,
             break
         lines_new, seen_new = tail.poll()
         if R.marker_line_seen(done_marker, lines_new):
+            timed_out = False
+            break
+        refusal = mod_refusal(seen_new)
+        if refusal:
+            # The mod read the cfg, refused it and left the game idle at the menu (no session is started): nothing more will be
+            # written, and the stall / level-deadline timers would hold the worker for 40-60 minutes. It ends as a crash does.
+            watch.reason = refusal
+            wall_event("mod-refused", f"worker={worker_id} {refusal[:200]}")
             timed_out = False
             break
         if not entered and seen_new and level_entered(seen_new):

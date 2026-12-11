@@ -4,6 +4,8 @@
 #include "mod/playlayer_helpers.hpp"
 #include "mod/profsample.hpp"
 #include "mod/replaystep.hpp"
+#include "mod/takeover_solve.hpp"
+#include "mod/takeover_buttons.hpp"
 #include <Geode/modify/GameObject.hpp>   // cfg objwatch: ActWatchObject
 // For PROCESS_MEMORY_COUNTERS's named fields -- the struct is only used through
 // GetProcAddress("K32GetProcessMemoryInfo"), so nothing links psapi.
@@ -786,6 +788,10 @@ class $modify(GJBaseGameLayer) {
     }
 
     void update(float dt) {
+        if (g_secUserPause) { auto* pp = PlayLayer::get(); if (!pp || !pp->m_isPaused) { g_secUserPause = false; log::info("pause: the section search's pause menu is closed - the search goes on"); } }   // T292
+        switchoverlay::frame();   // T291: closes the switch window one frame after the last PlayLayer::init
+        switchoverlay::secTick(secsolve::inFlight());   // T292: the window stays up from the first slice of a section search to its end
+        takeoverbtn::tick();   // T296: the touch buttons for the takeover follow the state
         // Re-entrancy guard. GD's resetLevel calls update internally, so every hook
         // re-entry stacks another fast loop and the stack runs out (0xC00000FD). Nested
         // calls pass through; session bookkeeping, the fast loop and hotkeys belong to
@@ -1288,6 +1294,7 @@ class $modify(GJBaseGameLayer) {
                     // same frame -- so the one-frame path and the sliced path start identically.
                     else {
                         secsolve::g_task = runSectionSolve(pl);
+                        switchoverlay::secTick(true);   // T292: up before the first slice
                         secsolve::g_taskLayer = pl;
                     }
                 }
@@ -1530,6 +1537,18 @@ class $modify(GJBaseGameLayer) {
                 pl->resetLevel();
             }
         }
+        if (g_logTakeLayer) {
+            if (auto* tpl = PlayLayer::get()) {
+                g_logTakeLayer = false;
+                // The pointer is no evidence (the game may build the layer's level object afresh for a main level); the level STRING is: the layer's against the retained original's (the level the session was started on).
+                const std::string ls = tpl->m_level->m_levelString, os = levelslice::g_orig ? std::string(levelslice::g_orig->m_levelString) : std::string();
+                log::info("takeover: the replay layer has {} objects (level {}, type {}); its level string is {} chars, the retained original's {} chars, {}", (int)tpl->m_objects->count(),
+                          (int)tpl->m_level->m_levelID.value(), (int)tpl->m_level->m_levelType, ls.size(), os.size(), os.empty() ? "no original retained" : (ls == os ? "IDENTICAL" : "DIFFERENT"));
+            }
+        }
+        takeoverTestHooks();
+        if (!g_pendingToast.empty()) { notify::show(g_pendingToast, NotificationIcon::Info, 5.f); g_pendingToast.clear(); }
+        if (g_takeSolveReq && !secsolve::inFlight()) takeFromSolve();   // takeover_solve.hpp: the key in a menu Solve, answered here
         if (!secsolve::inFlight())
             dpsolve::poll();   // installs the in-process solver's plan at a frame boundary
         // cfg cpflight: the plan poll just installed -- or the probe it queued -- starts from a
@@ -1587,6 +1606,17 @@ class $modify(GJBaseGameLayer) {
                             + std::to_string(before) + " -> " + std::to_string(postmortem::privateMB())
                             + " MB)");
                 dpsolve::memCensus("search dropped");   // cfg memcensus (print only)
+            } else if (g_secPauseReq) {
+                // T292: the layer boundary a kept Escape was waiting for: the search stays suspended (it is not resumed below) and GD's pause menu opens.
+                g_secPauseReq = false;
+                switchoverlay::g_pausing = false;
+                g_secUserPause = true;
+                switchoverlay::hide();
+                g_secPauseBypass = true;
+                PlayLayer::get()->pauseGame(false);
+                g_secPauseBypass = false;
+                log::info("pause: the section search is suspended at a layer boundary - the pause menu is open (paused {})", (int)PlayLayer::get()->m_isPaused);
+                return;
             } else {
                 secsolve::g_sliceStart = std::chrono::steady_clock::now();
                 if (secsolve::g_sliceEnded) {
@@ -2162,7 +2192,16 @@ class $modify(GJBaseGameLayer) {
         // so this can only be noticed on the render side. Must come before the render
         // skip (after it, it would never run with skiprender=1)
         // Not while a person plays a takeover: their pause is a pause (the pause menu, focus lost).
-        if (g_started && !g_sessionOver && !takeover::personDriving()) {
+        if (g_secUserPause && g_testSecResumeS != 0.0) {   // (test only) answer the search's pause menu with Resume (positive: after that many seconds) or Exit (negative: after -value seconds)
+            static std::chrono::steady_clock::time_point s_t0{};
+            const auto nowT = std::chrono::steady_clock::now();
+            if (s_t0.time_since_epoch().count() == 0) s_t0 = nowT;
+            else if (std::chrono::duration<double>(nowT - s_t0).count() >= std::fabs(g_testSecResumeS)) {
+                s_t0 = {};
+                if (auto* sc = cocos2d::CCDirector::sharedDirector()->getRunningScene()) if (auto* pause = sc->getChildByType<PauseLayer>(0)) { if (g_testSecResumeS > 0.0) { log::info("testsecresume: Resume"); pause->onResume(nullptr); } else { log::info("testsecresume: Exit"); pause->onQuit(nullptr); } }
+            }
+        }
+        if (g_started && !g_sessionOver && !takeover::personDriving() && !g_secUserPause) {
             if (auto* pl = PlayLayer::get())
                 if (pl->m_isPaused) {
                     ++g_unfocusPauseBlocked;
@@ -2894,6 +2933,7 @@ class $modify(GJBaseGameLayer) {
     // reached; later, a strict checkpoint for each one the game places. Taken between two update
     // calls, where a restore also lands, as the loop's are (cpTake).
     void takeoverAfterUpdate() {
+        ++g_tkAfterCalls;
         if (secsolve::g_active) return;
         const bool start = takeover::approaching();
         if (!start && !(takeover::personDriving() && !takeover::g_waiting)) return;
@@ -2904,7 +2944,15 @@ class $modify(GJBaseGameLayer) {
                 takeover::g_cpWanted = false;
                 takeover::dropPending();
             } else {
-                takeover::g_takeNow = false;   // a key press does not wait for the next attempt
+                if (takeover::g_takeNow) {   // T293: say why a press has not taken the input yet (at most every 2 s)
+                    static std::chrono::steady_clock::time_point s_said{};
+                    const auto nowT = std::chrono::steady_clock::now();
+                    if (nowT - s_said > std::chrono::seconds(2)) {
+                        s_said = nowT;
+                        log::info("takeover: the key press {} - the player is dead at t={}", takeover::g_fromSolve ? "waits for the next moment the player lives" : "is dropped (a plain replay does not wait)", (long long)g_tick);
+                    }
+                }
+                if (!takeover::g_fromSolve) takeover::g_takeNow = false;   // a key press does not wait for the next attempt (a takeover that came from a Solve does: its replay may die every second, and a press on the corpse is the person asking for the next moment the player lives)
             }
             return;
         }
@@ -2941,12 +2989,22 @@ class $modify(GJBaseGameLayer) {
     void takeoverTake(PlayLayer* pl, takeover::TakeKind kind) {
         const bool start = kind == takeover::TakeKind::Start;
         const long long T = g_tick;
+        t285Mark("takeoverTake: entered");
         takeover::Cp c;
         c.rec = std::make_shared<cpflight::Rec>();
         c.rec->tick = T;
         cpCaptureState(pl, *c.rec);
-        if (!takeoverMark(pl, *c.rec)) {
+        t285Mark("takeoverTake: cpCaptureState done");
+        const bool markedOk = takeoverMark(pl, *c.rec);
+        t285Mark("takeoverTake: takeoverMark (GD's checkpoint) done");
+        if (!markedOk) {
             if (start) {
+                log::info("takeover: refused - GD gave no checkpoint at t={} (fromSolve {}): {}", T, takeover::g_fromSolve, takeover::g_fromSolve ? "the press is dropped, the next one tries again" : "the mode is off for this session");
+                if (takeover::g_fromSolve) {   // T293: a latched g_done made every later F8 a silent no-op ("never works again until a new Solve"); a takeover from a Solve may try again at the next press
+                    takeover::g_takeNow = false;
+                    takeover::line("refused: GD gave no checkpoint at t=" + std::to_string(T) + " - the press is dropped, the key may be pressed again");
+                    return;
+                }
                 takeover::g_done = true;
                 takeover::line("refused: GD gave no checkpoint at t=" + std::to_string(T)
                                + " - the mode is off for this session");
@@ -3000,13 +3058,25 @@ class $modify(GJBaseGameLayer) {
             takeover::line("warning: the session ran the fast loop - realtime from here, and the "
                            "screen stays as it was");
         }
+        // Faster than 1x goes back to 1x for the person's run; a slower speed (0.1x .. 0.5x) is kept, so the person can play at it. (g_slowmo is slower by construction -- dt / N -- and was never reset here.)
+        if (g_watchIdx > WATCH_SPEED_1X) { log::info("takeover: the spectating speed {:g}x goes back to 1x for the person's run", (double)g_watchSpeed); watchSpeedSet(WATCH_SPEED_1X); }
+        else if (g_watchIdx < WATCH_SPEED_1X || g_slowmo > 1.f) log::info("takeover: the person plays at the slower speed kept from the replay: spectating {:g}x, slowmo 1/{:g}", (double)g_watchSpeed, (double)g_slowmo);
+        t285Mark("takeoverTake: the checkpoint is filed");
         takeover::begin(std::move(c));
+        t285Mark("takeoverTake: takeover::begin done");
         // ...and the game's checkpoints from here on are the person's (its auto setting, Z and X),
         // each replaced by a strict one. Practice mode is what turns them on; entering it keeps the
         // run where it is (togglePracticeMode(true) sets the flag, the checkpoint buttons and the
         // practice song, and resets nothing -- only leaving it restarts the level). After the take,
         // so the start point's checkpoint is the plan's world as it was.
+        {   // T290: the byte after m_isPracticeMode is the practice-music-sync flag (2.202 GJBaseGameLayer: bool m_isPracticeMode; bool m_practiceMusicSync); logged before and after, and settable with cfg testpracticesync=1
+            uint8_t* flags = reinterpret_cast<uint8_t*>(&pl->m_isPracticeMode);
+            if (g_testPracticeSync) flags[1] = 1;
+            log::info("takeover: practice flags before: m_isPracticeMode={} next byte (practice music sync?)={}", (int)flags[0], (int)flags[1]);
+        }
         if (!pl->m_isPracticeMode) pl->togglePracticeMode(true);
+        { uint8_t* flags = reinterpret_cast<uint8_t*>(&pl->m_isPracticeMode); log::info("takeover: practice flags after: m_isPracticeMode={} next byte={}", (int)flags[0], (int)flags[1]); }
+        t285Mark("takeoverTake: practice mode on, done");
     }
 
     // A death while the person plays (or anything else that asked GD for a reset) comes back here
@@ -5513,15 +5583,16 @@ class $modify(GJBaseGameLayer) {
                     // treated as dead (see the note on secsolve::g_secBands). Placed before
                     // the goal test -- so that an arc that "crosses and survives" inside the
                     // band is not returned as a solution.
-                    if (!secsolve::g_secBands.empty()) {
+                    if (!secsolve::g_secBands.empty() || !secsolve::g_humanSecBands.empty()) {
                         bool banned = false;
-                        for (const auto& db : secsolve::g_secBands)
-                            if (px >= db.x0 && px <= db.x1
-                                && py >= db.y0 && py <= db.y1
-                                && (db.mode < 0 || modeIdx(p) != db.mode)) {
-                                banned = true;
-                                break;
-                            }
+                        for (const auto* bands : {&secsolve::g_secBands, &secsolve::g_humanSecBands})
+                            for (const auto& db : *bands)
+                                if (px >= db.x0 && px <= db.x1
+                                    && py >= db.y0 && py <= db.y1
+                                    && (db.mode < 0 || modeIdx(p) != db.mode)) {
+                                    banned = true;
+                                    break;
+                                }
                         if (banned) {
                             ++layDead;
                             deadMaxX = std::max(deadMaxX, px);
@@ -6377,6 +6448,7 @@ class $modify(GJBaseGameLayer) {
             // over anyway. The HUD is written first so the frame that follows draws the
             // progress rather than the phase this started in.
             g_frontierNow = cur.size();
+            switchoverlay::g_layer = depth; switchoverlay::g_horizon = g_horizon;   // T292: the window's progress words (atomics read by its own thread)
             if (g_sliceMs > 0) {
                 char hb[96];
                 snprintf(hb, sizeof(hb), "secsolve: layer %d/%d, frontier %zu",
@@ -7379,6 +7451,63 @@ class $modify(GJBaseGameLayer) {
                 g_stopFired = true;   // never twice per attempt (the directive itself is kept)
                 if (auto* pl = PlayLayer::get())
                     { solver::g_selfKillWhy = "stop"; pl->destroyPlayer(m_player1, m_player1); }
+            }
+            // cfg humanveto: a box put down while this flight is in the air. The boxes in the file when the attempt began are the ones the
+            // search already had; one that appears later and holds the player's centre ends the attempt on the spot (as a death at the box),
+            // and the death goes to the ladder, which re-solves from before the path's entry into the box (repair.hpp humanVetoEntry).
+            // Not in a section solve (its branches fly this layer) and not in a recording pass.
+            if (g_cfg.humanVeto && g_cfg.dpSolve && g_started && !dpsolve::g_deepActive && !dpsolve::g_ckFlying && !secsolve::g_on) {
+                static int s_att = -1, s_killedAtt = -1;
+                static long long s_chk = 0;
+                static bool s_snap = false;
+                static std::vector<std::string> s_known, s_scanned;
+                static std::vector<std::pair<humanveto::Box, bool>> s_boxes;   // (box, put down after the attempt began)
+                if (s_att != g_attempt) { s_att = g_attempt; s_chk = 0; s_snap = false; s_known.clear(); s_scanned.clear(); s_boxes.clear(); }
+                if (g_tick >= s_chk) {
+                    s_chk = g_tick + 30;
+                    s_boxes.clear();
+                    for (const std::string& raw : humanveto::readLines()) {
+                        humanveto::Box bx;
+                        if (!humanveto::parseLine(raw, bx)) continue;
+                        const std::string ln = humanveto::trim(raw);
+                        if (!s_snap) { s_known.push_back(ln); s_boxes.push_back({bx, false}); continue; }
+                        const bool isNew = std::find(s_known.begin(), s_known.end(), ln) == s_known.end();
+                        s_boxes.push_back({bx, isNew});
+                        // a box put down on ground this flight has already crossed: held against the flight's own record (what the ladder
+                        // reads, anchors::g_live) the moment it is found, not when the player next meets it
+                        if (isNew && s_killedAtt != g_attempt && std::find(s_scanned.begin(), s_scanned.end(), ln) == s_scanned.end()) {
+                            s_scanned.push_back(ln);
+                            for (long long ti = 1; ti <= (long long)g_tick && (size_t)ti < anchors::g_live.size(); ++ti) {
+                                const AnchorRow& ar = anchors::g_live[(size_t)ti];
+                                if (!ar.valid) continue;
+                                if (ar.x >= bx.x0 && ar.x <= bx.x1 && ar.y >= bx.y0 && ar.y <= bx.y1) {
+                                    s_killedAtt = g_attempt;
+                                    char hb[220];
+                                    snprintf(hb, sizeof(hb), "humanveto: a box put down during attempt %d is on ground this flight crossed at t=%lld (now t=%lld) - ending the flight here", g_attempt, ti, (long long)g_tick);
+                                    writeResult(hb);
+                                    if (auto* pl = PlayLayer::get()) { solver::g_selfKillWhy = "humanveto"; pl->destroyPlayer(m_player1, m_player1); }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    s_snap = true;
+                }
+                if (s_killedAtt != g_attempt) {
+                    const double px = m_player1->getPositionX(), py = m_player1->getPositionY();
+                    for (const auto& bb : s_boxes) {
+                        if (!bb.second) continue;
+                        const humanveto::Box& b = bb.first;
+                        if (px >= b.x0 && px <= b.x1 && py >= b.y0 && py <= b.y1) {
+                            s_killedAtt = g_attempt;
+                            char hb[200];
+                            snprintf(hb, sizeof(hb), "humanveto: a box put down during attempt %d holds the player (t=%lld x=%.1f y=%.1f) - ending the flight here", g_attempt, (long long)g_tick, px, py);
+                            writeResult(hb);
+                            if (auto* pl = PlayLayer::get()) { solver::g_selfKillWhy = "humanveto"; pl->destroyPlayer(m_player1, m_player1); }
+                            break;
+                        }
+                    }
+                }
             }
         }
         // Observing the trigger of automatic checkpoint placement (cfg `ckpttrace=1`).

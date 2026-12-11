@@ -227,6 +227,15 @@ struct Config {
     // cfg `dphorizonmax` (0 = none): the longest plan dphorizongrow asks for. At 200 % a 7,000-tick flight asked
     // 14,000 ticks, and one search that long near the wall took 100 to 230 s.
     int dpHorizonMax = 0;
+    // cfg `dphorizonphys` (default off; 1 = on): the plan length asked for after a death (dpadaptivehorizon, repair.hpp "the game ended the plan N ticks past its anchor") is measured from the tick the
+    // player really died at, not from the tick the death is CREDITED at. A coin run credits a death that missed a coin where the coin was nearest ("[coin] died at t=17184 without coin 0 - ranked at its closest approach
+    // t=14050"), so a plan the game flew 3,140 ticks past its anchor read as 6 ticks past it, the step length stayed at 3,000 and the same plan was flown again twice (one SubZero coin level: it=4, 5, 6).
+    bool dpHorizonPhys = false;
+    // cfg `humanveto` (default 0 = off): boxes a person puts down for the search to keep out of, read from DATA_DIR/humanveto_lv<level id>.txt before every solver call and passed as --deadband (the same box, the same rule:
+    // a place in the world, no direction and no time). A debugging aid for the person at the screen; a run that used one is not a cold result (the result.txt line `humanveto:` says so).
+    int humanVeto = 0;
+    // cfg `humanvetofile`: another place to read the boxes from (an absolute path), for a run whose data folder is emptied at its start.
+    std::string humanVetoFile;
     // cfg `dphorizongrowmin` (ticks, 60000): dphorizongrow acts only on a level whose whole length in ticks is at least this; a shorter one keeps the whole-level answer.
     // Measured on the official 22, nocoin, one session each: with the growth at 200 % lv20 took 8 rounds (3 without), lv21 7 (2), lv22 25 rounds in 1,467 s (16 in 503 s);
     // on the long ship/wave level it was made for (84,333 ticks) it took 1,715 s to 1,238 s. The levels this threshold keeps out are all under 40,000 ticks.
@@ -455,6 +464,12 @@ struct Config {
     // cfg `dpneedgmod` (on by default; 0 = off; needs dpneedspeed): the speed question's other half. A gravity factor the plan took by touching a gravity trigger (m_gravityMod, AnchorRow::gmod) and carries to the wall is asked about like
     // a speed change: a search from just before the change must not cross the wall's x with that factor (dp --needgmod x:!<mod>), i.e. is there a way over the wall that does not take it (repair.hpp speedArm).
     bool dpNeedGmod = true;
+    // cfg `dpdeepestbyx` (off; 1 = on): the loop's "deepest" and "improvement" are ranked by x, GD's own progress (x / level length), where the two flights are comparable, not by the tick of the
+    // death alone. A route that reaches farther at a lower tick (another lane, a shortcut) is the deeper one; the tick ranking called it "no improvement" and rewound onto the slower route
+    // (a custom level: t=6400 x=8434 against t=6727 x=6406, and the rewind went back to the second). Used only over the stretch both flights cover where x only grows in upright gameplay (the same
+    // test as dpneedspeed's lane: no teleport, reverse or rotated stretch in it) and when the deaths are kDeepByXMargin apart; everywhere else the tick decides as ever. One rule feeds the best
+    // (`deeper`), the rewind target and the no-improvement count, which all follow from it.
+    bool dpDeepestByX = false;
     // cfg `dpsecchain` (on; 0 = off; needs dpsecauto): a wall right behind the pin -- the splice died
     // within kAutoCreep ticks of its end, which leaves the ladder nothing to plan with -- doubles
     // the next window's margin, and doubles it again for each such wall in a row (up to 8x).
@@ -652,10 +667,26 @@ struct Config {
     // cfg `slicealiasgroups` (on by default; 0 = off): an object read as a position through one of its groups makes
     // every group it is in relevant to the cut, so a trigger that moves it through another group is kept (slice.hpp).
     bool sliceAliasGroups = true;
+    // cfg `slicecoveredhaz` (off; 1 = on): a hazard no trigger can touch, whose hit box (the object rect, read from the game) lies
+    // inside that of one other such hazard, is left out of the copy (a placeholder holds its uid) (slice.hpp dropCoveredHazards).
+    bool sliceCoveredHaz = false;
     // cfg `sliceuids` (on; 0 = off): an object the cut leaves out is replaced in its place by a
     // placeholder that takes the same uids, so the copy numbers its objects as the level does
     // (slice.hpp "HOLDING THE UIDS"). Off removes it, which renumbers every object after it.
     bool sliceUids = true;
+    // cfg `slicedrop` (on by default; 0 = off): a decoration the slice drops whose groups the game never reads as a position nor counts the members of
+    // is not replaced by a placeholder but not built at all; the game's uid counter is set before each object the copy builds, so every object that
+    // remains has the level's uid (mod/slice_uid.hpp, slice.hpp Options::removeUnread). On the Windows builds whose counter the mod knows and a game
+    // the exe guard allows, and on the android64 2.2091 library whose code matches (slice_uid.hpp); anywhere else it says so in the result and the copy keeps its placeholders. Not with `sliceuids=0`. The stage pieces (stagecuts, stageauto) are cut from the copy and use it too.
+    bool sliceDrop = true;
+    // cfg `slicedropseed` (on; `=0` = slicedrop sets the uid counter only, the way it did before the seed was found): slicedrop also sets the seed
+    // commonSetup draws each object's variance index (+0x3f4) from, so that the objects that remain have the level's numbers. A test control: with it off the
+    // copy's enter / exit effects move other objects differently from the level's (mod/slice_uid.hpp).
+    bool sliceDropSeed = true;
+    // cfg `slicedropmode` (3; a test control): which decorations slicedrop leaves out -- 1 the ones with no group, 2 the ones with a group, 3 both.
+    int sliceDropMode = 3;
+    // cfg `slicedropprotect=<g>.<g>...` (a test control): groups whose members slicedrop never leaves out.
+    std::string sliceDropProtect;
     // cfg `slicekeepgroups` (on by default; `=0` restores the old copy): the placeholders keep their
     // objects' groups and parent groups, so the copy's groups have the level's members, order and
     // parents (slice.hpp g_placeholderGroups). Without it the copy runs the game's group logic on
@@ -751,9 +782,6 @@ struct Config {
     // cfg `dpswitch` (OFF): on a two-player level, run the level twice more before the first solve with one body pressing on a schedule (nodeath) to see what
     // each button does to the world, and give the search the table (dp --p2switch). See repair.hpp "cfg dpswitch".
     bool dpSwitch = false;
-    // cfg `dpincanchor` (ON since 2026-10-21; 0 is the off arm): place the objects an autonomous trigger moves by a closed form only on the ticks something about them can change
-    // (dp --incanchor). Exact: the same plan, a quarter of the placement time on a level with 25,000 moving objects.
-    bool dpIncAnchor = true;
     // cfg `dprlbound` (1500 since 2026-10-21; 0 = off): probe each rung of the resim ladder with a search to the walk's death plus this many ticks before the rung's full
     // search (dp --rlbound).
     long long dpRlBound = 1500;
@@ -918,6 +946,14 @@ struct Config {
     // and the split this cfg makes possible then turned a platform off under it (6 new divergences).
     // The recording side alone is right; it waits for the state side.
     int recEnteredFire = 0;
+    // cfg `dpkeyframes` (1 = on; off by default, T267): the Keyframe Animate triggers (3033) are run by the trigger shadow: the mod writes keyframes.txt (the tables the game builds with createKeyframeCommand, solver.hpp writeKeyframes) and
+    // the dp gets `--keyframes @DATA@/keyframes.txt` (addTrigShadowArgs). Without it the groups a 3033 names count as acted on by a trigger the shadow does not run.
+    bool dpKeyframes = false;
+    // cfg `touchenteredeffect` (1 = on, since 2026-12-07; 0 is the off arm): the date a touch box is handed to dp as entered (--touchentered, --rectouch, --rectouchentered) is the tick the trigger's EFFECT started
+    // (the first EffectGameObject::triggerObject call of the attempt, effectfire in sweep.hpp, plus 1 as touchfire's date) where the game has one, not the tick the player's rect first overlapped the
+    // box (the rows' test, touchfire's first call). The two differ when the player grazes the box: two touch Moves of a custom level, overlap 29102 / 29144, effect 29150 / 29152, and an anchor
+    // that starts them at the earlier date moves the group they drive ahead of the game by up to one pixel for the rest of the section.
+    int touchEnteredEffect = 1;
     // cfg `gtdeathrow` (1 = on, since 2026-10-14): at a death, write the grouptrace row of the dying tick (g_tick + 1, the
     // dump's dead row) before the roll, and end the recording there. The per-tick row is written after
     // ++g_tick, by which time roll() has already committed the attempt, so a dying attempt's recording
@@ -965,6 +1001,12 @@ struct Config {
     // while its own walk died where the replay had, at t=21,152, and no rung was taken -- 529 + 234 s of a 1,205 s run. A rung is taken
     // when its walk gets past the death, which a search to death + <ticks> shows as well.
     int dpMrHorizon = 0;
+    // cfg `dpfinecap=<states>` (default 50000, the old constant): the cap of the fine-bin search a doomed flying-mode rung is asked once more
+    // (repair.hpp, kFineLead). The default is the unchanged behaviour; a smaller cap is an experiment (T268).
+    int dpFineCap = 50000;
+    // cfg `dpfineadapt=1` (default off, T277): the fine-bin search starts at the base cap (kCap) and is asked again at twice the cap while it comes back
+    // not taken with capHits > 0 (the cap was binding), up to the dpfinecap ceiling. A fine search that fits its cap is not paid the ceiling's time.
+    bool dpFineAdapt = false;
     // (cfg `dpspentorb` is gone: dp --spentorb, the rings this attempt fired before t0, is passed
     // to the anchored solves and the fixup resims always since 2026-09-26. Without it an anchored
     // model re-fires a ring GD spent just before t0 -- an old custom level, six kitref
@@ -1682,6 +1724,8 @@ inline LevelProgress sampleProgress(GJGameLevel* lv) {
     p.orbCompletion = lv->m_orbCompletion.value();
 #if defined(GEODE_IS_WINDOWS) && GEODE_COMP_GD_VERSION >= 22090
     p.practiceAttempts = *reinterpret_cast<const int*>(reinterpret_cast<const char*>(lv) + gdoff::kLevelPracticeAttempts);
+#elif GEODE_COMP_GD_VERSION >= 22090
+    p.practiceAttempts = lv->m_practiceAttempts;   // (by name where the offset was never measured: android64's matches the binary, k154)
 #endif
     p.valid = true;
     return p;
@@ -1746,6 +1790,8 @@ inline void restoreProgress() {
 #if defined(GEODE_IS_WINDOWS) && GEODE_COMP_GD_VERSION >= 22090
     if (w.practiceAttempts >= 0)
         *reinterpret_cast<int*>(reinterpret_cast<char*>(g_progressLevel) + gdoff::kLevelPracticeAttempts) = w.practiceAttempts;
+#elif GEODE_COMP_GD_VERSION >= 22090
+    if (w.practiceAttempts >= 0) g_progressLevel->m_practiceAttempts = w.practiceAttempts;
 #endif
 }
 // Number of times focus loss nearly stopped us (the main reason workers die silently, so it goes
@@ -1890,6 +1936,7 @@ inline bool armed() { return g_cfg.takeoverAt >= 0 || g_cfg.takeoverX > 0.f || g
 // session is an ordinary replay.
 inline bool keyOnly() { return g_cfg.takeoverKey && g_cfg.takeoverAt < 0 && g_cfg.takeoverX <= 0.f; }
 inline bool g_live = false;            // a person has the input (from the take to the mode's end)
+inline bool g_fromSolve = false;       // this takeover session was entered from a menu Solve (takeover_solve.hpp): its F8 hands the plan back to the solver, its F9 abandons it
 inline bool g_takeNow = false;         // the key was pressed: the start point is here, at the next
                                        // update boundary
 inline bool g_done = false;            // the mode has ended in this session (it does not re-arm)
@@ -1957,6 +2004,7 @@ inline bool takesReset() { return g_live && !g_restoring && g_started && !g_sess
 // person's run starts after the stop, at the next frame.
 inline bool stopsBatch() { return g_live && g_waiting; }
 inline void resetState() {
+    g_fromSolve = false;
     g_live = g_done = g_restoring = g_restorePending = g_waiting = g_cpWanted = g_takeNow = false;
     g_T = -1;
     g_cps.clear();
@@ -1976,6 +2024,7 @@ inline void endByKey();
 inline void keyPressed();
 inline void takeNow(const char* by);
 inline bool resetByReplayKey();
+inline void dropGdCheckpoints(PlayLayer* pl);
 }  // namespace takeover
 
 // Live commands (data/cmd.txt): pause / resume / step N
@@ -2068,9 +2117,9 @@ inline bool solvingNow();
 // Spectating speed. Left/right arrows (or up/down) step one notch; F8 toggles between FAST and
 // realtime + cycles through 1x and above. Physics stays fixed at 1/240 and only "how many
 // substeps per frame" changes, so the trajectory and tick numbers are identical to 1x
-constexpr float WATCH_SPEEDS[] = { 0.25f, 0.5f, 1.f, 2.f, 4.f, 8.f, 16.f };
+constexpr float WATCH_SPEEDS[] = { 0.1f, 0.25f, 0.5f, 1.f, 2.f, 4.f, 8.f, 16.f };
 constexpr int WATCH_SPEED_N = (int)(sizeof(WATCH_SPEEDS) / sizeof(WATCH_SPEEDS[0]));
-constexpr int WATCH_SPEED_1X = 2;               // WATCH_SPEEDS[2] == 1.0
+constexpr int WATCH_SPEED_1X = 3;               // WATCH_SPEEDS[3] == 1.0 (cfg watchspeed is an index into the table: it moved by one when 0.1x was added below 0.25x)
 constexpr float WATCH_SPEED_MAX = WATCH_SPEEDS[WATCH_SPEED_N - 1];
 inline int g_watchIdx = WATCH_SPEED_1X;
 inline float g_watchSpeed = 1.f;

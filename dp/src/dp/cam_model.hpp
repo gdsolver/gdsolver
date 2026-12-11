@@ -86,6 +86,10 @@ inline bool g_camFloorFresh = false;
 // called certain (a custom level: 1481 px off the game's +0x410 on the tick of a Teleport trigger). Everything that reads it reads it in the next step (the screen Areas' and the camera locks' camera of
 // the step before, the centre a Static Camera starts from), where the jump shows: there the camera of the step before is taken back.
 inline bool g_camTpVoid = false;
+// --camexitaxis (off; E9 camera): an exit Static Camera (key 110) with key 101 = 2 leaves the camera's X static alone. [R] 22091: CameraTriggerGameObject::triggerObject (base+0x65e690) calls the exit
+// FUN_140349410 with the X flag (key 101 != 2) and the Y flag (key 101 != 1), and the exit touches an axis only when its flag is set. [M] a custom level's dump (a Static following a group from x 3975, an exit
+// with key 101 = 2 at x 4995, another exit at x 5505): the camera's left edge stays put through the first exit and snaps to the follow position at the second. Off: every exit releases X.
+inline bool g_camExitAxis = false;
 // --camnogroupspawn (off): a spawn-triggered trigger with no group (and not touch-triggered) never fires; without the flag it counts as "may have fired from the start of the level". [R] 22091: the list the
 // x crossings walk takes a trigger only while it is neither touch- (+0x5d0, key 11) nor spawn-triggered (+0x5d1, key 62) (base+0x3fed3e; the third arm, a virtual at +0x600, is false in every object class),
 // the start-position pass skips a spawn-triggered one (base+0x3fb513), GJBaseGameLayer::spawnObject is reached through spawnGroup (base+0x322370), which walks the members of one group, and an object
@@ -283,7 +287,7 @@ public:
         else if (t.id == 1935) s.tw = t.tw;
         else if (t.id == 2062) { if (t.mode == 1 || t.mode == 2) { s.edgeX[t.mode] = t.grp != 0; s.edgeG[t.mode] = t.grp; } else if (t.mode == 3) s.edgeTGrp = t.grp; else if (t.mode == 4) s.edgeBGrp = t.grp; }
         else if (t.id == 1914) {
-            if (t.grp != 0) { if (s.staticX) s.exitUntil = n + (long long)std::ceil((double)t.dur * 60.0 * (double)substeps(s.tw)) + 2; s.staticX = false; if (t.mode != 1) s.staticY = false; }   // [R] FUN_140349410 (the exit) takes the axis key like the start: key 101 = 1 leaves Y alone (the Y side only; X is as before)
+            if (t.grp != 0) { if (!(g_camExitAxis && t.mode == 2)) { if (s.staticX) s.exitUntil = n + (long long)std::ceil((double)t.dur * 60.0 * (double)substeps(s.tw)) + 2; s.staticX = false; } if (t.mode != 1) s.staticY = false; }   // [R] FUN_140349410 (the exit) takes the axis key like the start: key 101 = 1 leaves Y alone (the Y side only; X is as before)
             else {
                 if (t.mode != 2) {   // key 101: 1 = X only moves, 2 = Y only, 0 = both (the model's fit: X static unless 2)
                     s.staticX = true;

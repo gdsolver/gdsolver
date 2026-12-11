@@ -1677,3 +1677,41 @@
 --no-anchormove 79457fe7 79457fe7 off arm of a switch folded into the default
 --camlockx 79457fe7 79457fe7 a Move locked to the camera's x is read as locked to the player's x: always so now
 --no-camlockx 79457fe7 79457fe7 off arm of a switch folded into the default
+--noplaceturned 975f566c 654413b5 the supply places in a turned gameplay frame: always so now
+--no-noplaceturned 975f566c 654413b5 off arm of a switch folded into the default
+--autostop 015d01ae 3e84e497 an x-crossing Stop halts the Moves it names: always so now
+--no-autostop 015d01ae 3e84e497 off arm of a switch folded into the default
+--obbscale 015d01ae 71d07723 a scaled turned portal keeps its scaled box: always so now
+--no-obbscale 015d01ae 71d07723 off arm of a switch folded into the default
+--recinterpsize 015d01ae cde5357d a recorded size is interpolated between close rows: always so now
+--no-recinterpsize 015d01ae cde5357d off arm of a switch folded into the default
+--incuevents 015d01ae d6fe53e5 the incremental placement covers the rows' neighbourhoods: always so now
+--no-incuevents 015d01ae d6fe53e5 off arm of a switch folded into the default
+--incplace 015d01ae d476fdb0 the placement is incremental: always so now
+--no-incplace 015d01ae d476fdb0 off arm of a switch folded into the default
+--offafter 015d01ae df2e6c46 a recorded OFF takes effect after the tick's collision: always so now
+--no-offafter 015d01ae df2e6c46 off arm of a switch folded into the default
+--incanchor 015d01ae c3e61a20 closed-form objects are placed only where they can change: always so now
+--no-incanchor 015d01ae c3e61a20 off arm of a switch folded into the default
+--dashringrot 015d01ae baaccdba a recorded dash ring takes the row's angle: always so now
+--no-dashringrot 015d01ae baaccdba off arm of a switch folded into the default
+--tapdisarm 015d01ae 692d254f a box's chain that switches a trigger off disarms it: always so now
+--no-tapdisarm 015d01ae 692d254f off arm of a switch folded into the default
+--dynobbrot 92cd224f 92cd224f a moving hazard takes its turned box at the recording's angle: always so now
+--no-dynobbrot 92cd224f 92cd224f off arm of a switch folded into the default
+--recinterpslow 233da24f 233da24f far-apart rows of a slow mover are interpolated: always so now
+--no-recinterpslow 233da24f 233da24f off arm of a switch folded into the default
+--autotrigframe 665c8083 665c8083 a channelled trigger is crossed along its channel's travel axis: always so now
+--no-autotrigframe 665c8083 665c8083 off arm of a switch folded into the default
+--togquiet 269c54d1 269c54d1 a recording-driven Toggle object is a quiet object of the walks: always so now
+--no-togquiet 269c54d1 269c54d1 off arm of a switch folded into the default
+--touchretimecause a139bb42 a139bb42 a box does not re-time the clock of a recording it did not start: always so now
+--no-touchretimecause a139bb42 a139bb42 off arm of a switch folded into the default
+--moverextendvel 5a30f4d8 5a30f4d8 a mover recording is not extended at terminal velocity without Move data: removed
+--no-moverextendvel 5a30f4d8 5a30f4d8 off arm of a switch removed
+--rotcompute 88f187d9 88f187d9 the computed-orbit placement of turned objects never ran: removed
+--no-rotcompute 88f187d9 88f187d9 off arm of a switch removed
+--xtrackworld 39e1b6af 39e1b6af the world columns of --xtrack are read for --trigshadowworld only: removed
+--no-xtrackworld 39e1b6af 39e1b6af off arm of a switch removed
+--lockxtick db84c886 db84c886 a lock's held x is read as the last build wrote it: removed
+--no-lockxtick db84c886 db84c886 off arm of a switch removed

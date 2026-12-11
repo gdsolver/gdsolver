@@ -10,7 +10,7 @@ FAMILIES = {
     'band_dash': 'tight bandFloor bandCeil bandAnim bandBranch bandRefY pFlap pSpiderTap pNoTerm rHover rHover2 spiderJumpT slideT slideT2 dashNeg dashF dashAng dashSlope dashSlope2 lawSv prevC6q',
     'rotation_frame': 'rot rotPrev rotNeg rotNeg2 rotStep rotStep2 rotGm rotSpent rotChan rotRev rot2 frame frameChg revOff revCarry tpFromX tpMarkA tpMarkB tpArrive pExitVy tpSkip',
     'world_trigger': 'fireB coins taps tapsX items tog xgate evgate evKey tapN tapAge tapWin tapDown dxHist xcId xcLag xcOver followF followOk followOwn followN trig trigT',
-    'shadow': 'y vy mode flip grounded xAbs dx dx2 rev dual mini boost ctrlT gravTouch gravTouch2 tpBack tpTouch revFired lockOff dashing dashing2 y2 vy2 mode2 mini2 flip2 grounded2 rev2 slRef slRef2 prevWX prevWY trigBtn',
+    'shadow': 'y vy mode flip grounded xAbs dx dx2 rev dual mini boost ctrlT ctrlT2 gravTouch gravTouch2 tpBack tpTouch revFired lockOff dashing dashing2 y2 vy2 mode2 mini2 flip2 grounded2 rev2 slRef slRef2 prevWX prevWY trigBtn',
     'lineage': 'parent',
 }
 

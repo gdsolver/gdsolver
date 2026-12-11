@@ -8,8 +8,11 @@
 // less than 1/n s runs neither the update nor the actions (the scheduler is given dt 0), so a screen faster than 60 Hz does not run the animations fast.
 // What it does not do is draw in between: the picture changes n times a second.
 //
-// Off for the fast loop (a solve, and a replay run fast), for the person's own play (botDriving is false), and for anything that sets its own speed
-// (the notches, slow motion, a seek, the takeover's approach, a pause).
+// The spectating speed (the notches 0.25x ... 16x) and slow motion are made HERE and nowhere else: the time the frames bring is scaled by the notch
+// (and divided by the slow motion) before it is gathered, so 2x runs twice as many steps of the same 1/n s, and 0.25x a quarter as many. A step is never
+// longer or shorter than 1/n s, so a replay at any speed, on any screen, runs the same steps and the same boundaries as at 1x on 60 Hz.
+//
+// Off for the fast loop (a solve, and a replay run fast), for the person's own play (botDriving is false), and for a seek, the takeover's approach and a pause.
 #pragma once
 #include "mod/playlayer_helpers.hpp"
 #include <cmath>
@@ -23,7 +26,7 @@ constexpr int kMaxCalls = 8;      // the most one frame runs; what has gathered 
 
 inline bool active() {
     return g_replayStep > 0 && g_started && !g_sessionOver && g_cfg.fastdt <= 0.f && !g_cfg.dpSolve && botDriving()
-           && g_watchSpeed == 1.f && g_slowmo == 1.f && g_cfg.framedt <= 0.f && !g_paused && !probe::g_pause && !itermap::seeking()
+           && g_cfg.framedt <= 0.f && !g_paused && !probe::g_pause && !itermap::seeking()
            && !takeover::personDriving() && !g_endzoneBurn;
 }
 
@@ -38,8 +41,10 @@ inline float feed(float dt) {
     if (g_lastTick < 0 || (long long)g_tick < g_lastTick) g_acc = 0.0;
     g_lastTick = (long long)g_tick;
     if (g_replayStepDiagDt > 0.f) dt = g_replayStepDiagDt;   // diagnostic: every frame brings this much, whatever the screen does
-    g_acc += (double)dt;
-    if (g_acc > step * kMaxCalls) g_acc = step * kMaxCalls;
+    // The speed: more (or fewer) steps per frame, never a different step. The notch and slow motion are 1.0 at 1x, where this is the plain sum.
+    g_acc += (double)dt * (double)g_watchSpeed / (double)(g_slowmo > 1.f ? g_slowmo : 1.f);
+    const double cap = step * kMaxCalls * (g_watchSpeed > 1.f ? (double)g_watchSpeed : 1.0);
+    if (g_acc > cap) g_acc = cap;
     const int n = (int)std::floor(g_acc / step + 1e-9);
     g_acc -= n * step;
     if (g_acc < 0.0) g_acc = 0.0;

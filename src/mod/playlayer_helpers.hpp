@@ -83,6 +83,12 @@ struct PlayTimeRecord209 {
         level = layer->m_level;
         auto* p = reinterpret_cast<const unsigned char*>(level);
         for (int i = 0; i < 5; ++i) v[i] = *reinterpret_cast<const int*>(p + kOff[i]);
+#elif GEODE_COMP_GD_VERSION >= 22090
+        // Android (and any build that is not Windows): the same five fields by their names in the bindings, whose android64 layout matches the binary (encodeWithCoder's loads, 0x600 .. 0x670).
+        level = nullptr;
+        if (!layer || !layer->m_level) return;
+        level = layer->m_level;
+        v[0] = level->m_deathTrackerFormatVersion; v[1] = level->m_firstPlayedUnix; v[2] = level->m_lastExitedUnix; v[3] = level->m_sessionPlayTime; v[4] = level->m_totalPlayTime;
 #else
         (void)layer;
 #endif
@@ -97,6 +103,12 @@ struct PlayTimeRecord209 {
             auto& x = *reinterpret_cast<int*>(p + kOff[i]);
             if (x != v[i]) { x = v[i]; moved = true; }
         }
+        return moved;
+#elif GEODE_COMP_GD_VERSION >= 22090
+        if (!level) return false;
+        bool moved = false;
+        auto put = [&](int& x, int w) { if (x != w) { x = w; moved = true; } };
+        put(level->m_deathTrackerFormatVersion, v[0]); put(level->m_firstPlayedUnix, v[1]); put(level->m_lastExitedUnix, v[2]); put(level->m_sessionPlayTime, v[3]); put(level->m_totalPlayTime, v[4]);
         return moved;
 #else
         return false;

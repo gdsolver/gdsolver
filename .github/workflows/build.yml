@@ -79,4 +79,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OUT: ${{ steps.package.outputs.build-output }}
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" "$OUT"/*.geode --clobber --repo "${{ github.repository }}"
+          # Next to it, its SHA-256 in `sha256sum`'s own form ("<64 hex>  <name>"): the mod's in-game update (updater.cpp) offers a release only when the file and this hash are both
+          # attached, and checks the download against it before replacing anything.
+          for f in "$OUT"/*.geode; do (cd "$OUT" && sha256sum "$(basename "$f")" > "$(basename "$f").sha256"); done
+          gh release upload "${{ github.event.release.tag_name }}" "$OUT"/*.geode "$OUT"/*.geode.sha256 --clobber --repo "${{ github.repository }}"

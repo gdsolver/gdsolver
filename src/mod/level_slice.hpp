@@ -26,6 +26,8 @@
 // modified main level away as soon as it starts, and an editor-type copy of one plays the same
 // (the player's state on every tick of known solutions of the four heaviest official levels).
 #include "mod/level_entry.hpp"
+#include "mod/slice_uid.hpp"
+#include "mod/switch_overlay.hpp"
 #include "solver/slice.hpp"
 
 namespace p1 {
@@ -76,6 +78,11 @@ inline long long g_ownWall = -1;         // ...when that check found it the leve
 inline long long g_giveUpCopyAt = -1;    // the wall a give-up last went on on a fresh copy from
 inline int g_wallChecks = 0;
 inline bool g_swapInit = false;          // the PlayLayer being built is one of our swaps
+// A swap is queued (swapTo) and the outgoing layer is still the one in play: from there to the new layer's init, a reset of the outgoing layer (the game resets a layer
+// that died, and the swap waits for the scene to settle) must not build the level table, the POIs or start the solve. It would make them from a layer that has
+// already flown an attempt -- its moved objects' doubles are the end of that attempt's, not the start's -- and the solve would take that table for the new layer's
+// (a layer built again from the string, and numbered differently after an add-back).
+inline bool g_swapQueued = false;
 inline size_t g_keptNow = 0;             // objects in the level being played
 inline int g_verifies = 0;               // plans flown on the level itself
 inline int g_heldType = -1;              // a copy's own type while it builds as its level (below)
@@ -88,6 +95,29 @@ inline std::vector<int> g_levelUid;
 inline std::vector<std::vector<int>> g_levelExtra;
 inline std::vector<int> g_copyOrd, g_copyIds;
 inline size_t g_placeholders = 0;
+// cfg slicedrop (solver/slice.hpp Options::removeUnread, mod/slice_uid.hpp): g_dropOk = the game's uid counter has been found and has shown itself to be
+// the counter, so the copy may leave decorations out; g_dropArmed = the copy being built does; g_origAfterLast = the counter after the level's own last
+// object; the rest follows the copy being built, object by object (dropBefore).
+inline bool g_dropOk = false;
+inline bool g_dropArmed = false;
+struct GhostSet { float maxX = 0.f; std::vector<std::pair<int, std::string>> rows; };
+inline std::unordered_map<GJGameLevel*, GhostSet> g_ghostMax;   // per copy: what the placeholder copy would hold of the objects not built (makeCopy)
+inline double g_ghostUpTo = 1e18;
+inline bool g_dropStopped = false;
+inline int g_origAfterLast = -1;
+inline const void* g_dropLayer = nullptr;
+inline int g_dropLastCount = 0;
+inline size_t g_dropNext = 0;
+inline long long g_dropSet = 0, g_dropBackwards = 0, g_dropMismatch = 0;
+// The seed commonSetup draws each object's number from (slice_uid.hpp seed()), as it stood before the level's object of each uid was built (g_seedByUid, valid
+// where g_seedHave) and after its last object (g_origSeedAfterLast): the copy sets it the way it sets the uid counter.
+inline std::vector<std::uint32_t> g_seedByUid;
+inline std::vector<char> g_seedHave;
+inline std::uint32_t g_origSeedAfterLast = 0;
+inline bool g_origSeedHave = false;
+// the number commonSetup drew for each object of the level (m_varianceIndex, +0x3f4), by uid -- to see that a copy has the same (noteLevelUids, checkCopyUids)
+inline std::vector<short> g_varByUid;
+inline std::vector<char> g_varHave;
 inline bool g_uidCheckPending = false;
 inline bool g_uidsHeld = false;
 // cfg slicefirstref (onVerifyDeath / onRefFlightEnd): the wall check's plan and the level's flight
@@ -113,6 +143,9 @@ inline bool g_stageGateOpen = false;   // cfg stageautogate: the slice keeps eno
 inline int g_stage = -1;
 inline int g_stageHandOffs = 0;
 inline std::string g_stageBase;   // what the pieces are cut from: the level's string, or the slice's copy of it
+struct StageRemoved { double x; std::string g57, g274; };   // an object the copy does not build: where it is and the groups its placeholder would carry
+inline std::vector<StageRemoved> g_stageRemoved;
+inline std::vector<double> g_stageExtraX;   // cfg slicedrop: the x of each object the copy does not build; the automatic cuts weigh each as the placeholder it would be
 inline bool g_stageSliced = false;
 // The check of a hand-off (stageCompare): the clearing flight of the piece just left, and whether the first
 // flight on the next piece is still to be compared with it.
@@ -129,10 +162,15 @@ inline bool flightUnrecorded() {
 
 inline int sliceMin() { return g_cfg.sliceMin >= 0 ? g_cfg.sliceMin : kSliceMinDefault; }
 
+// The length GD gives the level the session was started on (PlayLayer::m_levelLength of its own layer), kept for what is SHOWN: a piece's layer has a length of its own (its objects end where the cut does), so a percentage
+// computed on it read 65% where the level itself reads 47% at the same x, and fell back at every hand-off from one piece to the next. Display only: the game's rules, the gates and the solver never read it.
+inline float g_origLength = 0.f;
+
 inline void holdOrig(GJGameLevel* l) {
     if (l) l->retain();
     if (g_orig) g_orig->release();
     g_orig = l;
+    g_origLength = 0.f;
 }
 
 // The 2.2 changes bytes of the level's own layer and players, which every copy's layer takes. GJBaseGameLayer::resetLevelVariables derives them from
@@ -144,6 +182,10 @@ inline Flags22 g_flags22;
 
 inline void takeFlags22(PlayLayer* pl) {
     if (!pl || !g_orig || pl->m_level != g_orig || !pl->m_player1 || !pl->m_player2) return;
+    if (pl->m_levelLength > 1.f && g_origLength != pl->m_levelLength) {   // (the original's layer, about to be replaced by the first piece: see g_origLength)
+        g_origLength = pl->m_levelLength;
+        writeResult("slice: the original level's length is " + std::to_string((long long)g_origLength) + " - the percentages the HUD and the bars show are against it while a piece is flown");
+    }
     g_flags22 = {true, false, pl->m_enable22Changes, pl->m_player1->m_enable22Changes, pl->m_player2->m_enable22Changes};
 }
 
@@ -160,6 +202,13 @@ inline void giveFlags22(GJBaseGameLayer* l) {
     l->m_enable22Changes = g_flags22.layer;
     l->m_player1->m_enable22Changes = g_flags22.p1;
     l->m_player2->m_enable22Changes = g_flags22.p2;
+}
+
+// The level length a percentage is shown against: the original level's while a piece of it is flown, the layer's own otherwise (the original itself, a replay, a level that is not sliced).
+inline float displayLength(PlayLayer* pl) {
+    if (!pl) return 0.f;
+    if (g_phase != Off && g_origLength > 1.f && g_orig && pl->m_level != g_orig) return g_origLength;
+    return pl->m_levelLength;
 }
 
 inline void reset() {
@@ -182,6 +231,7 @@ inline void reset() {
     g_giveUpCopyAt = -1;
     g_wallChecks = 0;
     g_swapInit = false;
+    g_swapQueued = false;
     g_keptNow = 0;
     g_verifies = 0;
     g_levelUid.clear();
@@ -189,6 +239,24 @@ inline void reset() {
     g_copyOrd.clear();
     g_copyIds.clear();
     g_placeholders = 0;
+    g_dropOk = false;
+    g_dropArmed = false;
+    g_ghostMax.clear();
+    g_ghostUpTo = 1e18;
+    solver::g_dropMaxX = 0.f;           // a session that ended or stopped on a copy leaves these for the next level's layer
+    solver::g_dropGroupRows.clear();
+    g_dropStopped = false;
+    g_origAfterLast = -1;
+    g_dropLayer = nullptr;
+    g_dropLastCount = 0;
+    g_dropNext = 0;
+    g_dropSet = g_dropBackwards = g_dropMismatch = 0;
+    g_seedByUid.clear();
+    g_seedHave.clear();
+    g_origSeedAfterLast = 0;
+    g_origSeedHave = false;
+    g_varByUid.clear();
+    g_varHave.clear();
     g_uidCheckPending = false;
     g_uidsHeld = false;
     g_verifyPlan.clear();
@@ -213,6 +281,8 @@ inline void reset() {
     g_stage = -1;
     g_stageHandOffs = 0;
     g_stageBase.clear();
+    g_stageExtraX.clear();
+    g_stageRemoved.clear();
     g_stageSliced = false;
 }
 
@@ -236,6 +306,16 @@ inline std::vector<slice::LiveObj> liveObjects(GJBaseGameLayer* l) {
         slice::LiveObj r;
         r.id = o->m_objectID;
         r.type = (int)o->m_objectType;
+        r.uid = o->m_uniqueID;
+        if (g_cfg.sliceCoveredHaz && o->m_objectType == GameObjectType::Hazard && o->m_objectRadius <= 0.f
+            && !o->m_isNoTouch && !o->m_isDisabled) {
+            const cocos2d::CCRect rc = o->getObjectRect();   // the latch is read after it (see solver.hpp, outerob)
+            if (!o->m_shouldUseOuterOb) {
+                r.hitBox = true;
+                r.rx0 = rc.origin.x; r.ry0 = rc.origin.y;
+                r.rx1 = rc.origin.x + rc.size.width; r.ry1 = rc.origin.y + rc.size.height;
+            }
+        }
         if (o->m_groupCount > 0 && o->m_groups)
             for (int i = 0; i < std::min((int)o->m_groupCount, 10); ++i)
                 if ((*o->m_groups)[i] > 0) r.groups.push_back((int)(*o->m_groups)[i]);
@@ -265,7 +345,8 @@ inline std::vector<std::pair<int, int>> byUid(GJBaseGameLayer* l) {
 
 // The level's own manifest, taken before the first copy is built: each string object's uid and
 // the uids of what the game built right behind it (slice_uids_level_lv<id>.tsv).
-inline void noteLevelUids(GJBaseGameLayer* l) {
+// Returns whether every string object was matched to a built object (the manifest is whole).
+inline bool noteLevelUids(GJBaseGameLayer* l) {
     const std::vector<int> ids = slice::stringIds(g_raw);
     slice::OrdinalUids o = slice::ordinalUids(ids, byUid(l));
     g_levelUid = std::move(o.uid);
@@ -278,10 +359,30 @@ inline void noteLevelUids(GJBaseGameLayer* l) {
         for (size_t e = 0; e < g_levelExtra[k].size(); ++e) f << (e ? " " : "") << g_levelExtra[k][e];
         f << '\n';
     }
+    if (g_cfg.sliceDrop) {
+        long long tagOff = 0;
+        if (l && l->m_objects)
+            for (auto* ob : CCArrayExt<GameObject*>(l->m_objects))
+                if (ob && sliceuid::companionOfUid(ob) != ob->m_uniqueID) ++tagOff;
+        writeResult("slice: slicedrop - the level itself has " + std::to_string(tagOff) + " object(s) with a +0x34 other than their uid; "
+                    "the counter after its last object is " + std::to_string(g_origAfterLast));
+        g_varByUid.clear();
+        g_varHave.clear();
+        if (l && l->m_objects)
+            for (auto* ob : CCArrayExt<GameObject*>(l->m_objects)) {
+                if (!ob || ob->m_uniqueID < 0 || ob->m_uniqueID >= (1 << 24)) continue;
+                if ((size_t)ob->m_uniqueID >= g_varByUid.size()) { g_varByUid.resize((size_t)ob->m_uniqueID + 1, 0); g_varHave.resize((size_t)ob->m_uniqueID + 1, 0); }
+                g_varByUid[(size_t)ob->m_uniqueID] = ob->m_varianceIndex;
+                g_varHave[(size_t)ob->m_uniqueID] = 1;
+            }
+    }
     if (o.matched != ids.size())
         writeResult("slice: uids - only " + std::to_string(o.matched) + " of the level's "
                     + std::to_string(ids.size()) + " string objects were found among its objects "
                       "in uid order");
+    if (o.suspect)
+        writeResult("slice: uids - a built coin is not any string object's own (it went behind another object): the manifest is not trusted");
+    return o.matched == ids.size() && !o.suspect;
 }
 
 // The copy's string from the cut and what has been put back, noting which of the level's string
@@ -292,6 +393,10 @@ inline std::string copyString(size_t* kept) {
     std::string s = slice::build(g_cut, g_keepX, kept, g_cfg.sliceUids, &ph, &g_copyOrd);
     g_copyIds = slice::stringIds(s);
     g_placeholders = ph;
+    g_dropArmed = g_dropOk && g_cut.removed > 0;
+    g_dropLayer = nullptr;   // the copy's layer starts its own count
+    g_dropNext = 0;
+    g_dropStopped = false;
     g_uidCheckPending = true;
     return s;
 }
@@ -336,10 +441,132 @@ inline void checkCopyUids(GJBaseGameLayer* l) {
                         : ("NOT the level's numbering (first at copy object "
                            + std::to_string(firstBad) + ") - not for fidelity").c_str());
     writeResult(b);
+    if (g_dropArmed) {
+        // the node's tag (+0x34) is numbered from the same counter as the uid: the objects of the copy whose tag is not their uid
+        long long tagOff = 0;
+        if (l && l->m_objects)
+            for (auto* o : CCArrayExt<GameObject*>(l->m_objects))
+                if (o && sliceuid::companionOfUid(o) != o->m_uniqueID) ++tagOff;
+        writeResult("slice: slicedrop - " + std::to_string(tagOff) + " object(s) of the copy have a +0x34 other than their uid");
+        // ...and the number commonSetup drew for each object (m_varianceIndex), against the level's for the same uid
+        long long varOff = 0, varSame = 0;
+        std::string first;
+        if (l && l->m_objects)
+            for (auto* o2 : CCArrayExt<GameObject*>(l->m_objects)) {
+                if (!o2 || o2->m_uniqueID < 0 || (size_t)o2->m_uniqueID >= g_varHave.size() || !g_varHave[(size_t)o2->m_uniqueID]) continue;
+                if (o2->m_varianceIndex == g_varByUid[(size_t)o2->m_uniqueID]) { ++varSame; continue; }
+                if (++varOff <= 5) first += " uid " + std::to_string(o2->m_uniqueID) + " (copy " + std::to_string(o2->m_varianceIndex) + ", level " + std::to_string(g_varByUid[(size_t)o2->m_uniqueID]) + ")";
+            }
+        writeResult("slice: slicedrop - " + std::to_string(varOff) + " object(s) of the copy have another variance index (+0x3f4) than the level's object of the same uid, "
+                    + std::to_string(varSame) + " have the same" + (first.empty() ? std::string() : ("; first:" + first)));
+        char d[300];
+        snprintf(d, sizeof(d), "slice: slicedrop - the uid counter was set before %lld of the copy's objects (%lld would have had to go back, %lld "
+                 "objects did not match the copy's string%s)", g_dropSet, g_dropBackwards, g_dropMismatch,
+                 g_dropStopped ? "; the setting stopped there" : "");
+        writeResult(d);
+    }
 }
 
+// cfg slicedrop: the hook on GameObject::objectFromVector (hooks_playlayer.cpp). Is the layer being built the copy that leaves objects out?
+// The copy itself, or the last stage piece (which is the copy): not the earlier pieces, which leave out what lies past their x (makeStageCopy).
+inline bool inDropCopyBuild() {
+    return g_dropArmed && (g_phase == Sliced || g_phase == RefFlight) && (g_stage < 0 || g_stage >= (int)g_stageCuts.size());
+}
+// The level itself is being built: where the counter after its last object is taken from.
+inline bool inLevelBuild() { return g_phase == Off || g_phase == Whole || g_phase == Verifying; }
+
+// Did the seed advance, from one object of the level to the next (uids u and u+1, so nothing was built between them), as the LCG commonSetup applies?
+// Nine in ten of at least ten such pairs: it is the global it was taken to be.
+inline bool seedChainOk() {
+    size_t total = 0, good = 0;
+    for (size_t u = 0; u + 1 < g_seedHave.size(); ++u) {
+        if (!g_seedHave[u] || !g_seedHave[u + 1]) continue;
+        ++total;
+        if (sliceuid::seedStep(g_seedByUid[u]) == g_seedByUid[u + 1]) ++good;
+    }
+    return total >= 10 && good * 10 >= total * 9;
+}
+
+// What the hook does before the game builds the object `id` of a layer: on the copy that leaves objects out, the counter is set to the level's uid of
+// the object this is (the k-th object of the copy's string, whose level ordinal slice::build noted). Returns 2 for the copy's last object, 1 for another
+// one it set, 0 when it did nothing.
+inline int dropBefore(GJBaseGameLayer* layer, int id, int* ctr, std::uint32_t* sd) {
+    // The level itself: the seed as it stands before the object the counter is about to number (read on every build of it, before the slice decides anything).
+    if (inLevelBuild()) {
+        if (sd && *ctr >= 0 && *ctr < (1 << 24)) {
+            if ((size_t)*ctr >= g_seedByUid.size()) { g_seedByUid.resize((size_t)*ctr + 1, 0); g_seedHave.resize((size_t)*ctr + 1, 0); }
+            g_seedByUid[(size_t)*ctr] = *sd;
+            g_seedHave[(size_t)*ctr] = 1;
+        }
+        return 0;
+    }
+    if (!g_dropOk || !inDropCopyBuild()) return 0;
+    const int count = layer && layer->m_objects ? (int)layer->m_objects->count() : 0;
+    if ((const void*)layer != g_dropLayer || count < g_dropLastCount) {   // a layer that starts building
+        g_dropNext = 0;
+        g_dropStopped = false;
+    }
+    g_dropLayer = layer;
+    g_dropLastCount = count;
+    if (g_dropStopped) return 0;
+    const size_t k = g_dropNext++;
+    if (k >= g_copyIds.size() || k >= g_copyOrd.size() || g_copyIds[k] != id) {
+        ++g_dropMismatch;
+        g_dropStopped = true;
+        return 0;
+    }
+    const int ord = g_copyOrd[k];
+    const int uid = (ord >= 0 && (size_t)ord < g_levelUid.size()) ? g_levelUid[(size_t)ord] : -1;
+    if (uid >= 0) {
+        if (uid >= *ctr) {
+            *ctr = uid;
+            ++g_dropSet;
+            if (sd && g_cfg.sliceDropSeed && (size_t)uid < g_seedHave.size() && g_seedHave[(size_t)uid]) *sd = g_seedByUid[(size_t)uid];
+        } else {
+            ++g_dropBackwards;
+        }
+    }
+    return k + 1 == g_copyIds.size() ? 2 : 1;
+}
+
+// ...and after it: the copy's last object leaves the counter where the level's last one did, so what the game builds later is numbered as in the level;
+// any other layer (the level itself) is where that value is taken from.
+inline void dropAfter(int* ctr, std::uint32_t* sd, int mode) {
+    if (mode == 2) {
+        if (g_origAfterLast >= 0 && g_origAfterLast >= *ctr) *ctr = g_origAfterLast;
+        if (sd && g_cfg.sliceDropSeed && g_origSeedHave) *sd = g_origSeedAfterLast;
+    } else if (inLevelBuild()) {
+        g_origAfterLast = *ctr;
+        if (sd) { g_origSeedAfterLast = *sd; g_origSeedHave = true; }
+    }
+}
+
+// cfg slicedrop: per copy, the largest x of the objects it does not build (those in a window put back are built); the layer's levelMaxX, hence the
+// horizon, counts them as the placeholder copy would. g_ghostUpTo: a stage piece holds only what lies up to its cut.
 inline GJGameLevel* makeCopy(const std::string& raw) {
     auto* c = GJGameLevel::create();
+    if (g_dropArmed) {
+        GhostSet gs;
+        const bool whole = g_ghostUpTo >= 1e17;   // the copy of the whole level: its objects have the level's uids
+        std::vector<int> ordOfBody(g_cut.body.size(), -1);
+        { int ord = -1; for (size_t i = 0; i < g_cut.body.size(); ++i) if (!g_cut.body[i].empty()) ordOfBody[i] = ++ord; }
+        for (const auto& so : g_cut.objs) {
+            if ((size_t)so.idx >= g_cut.remove.size() || !g_cut.remove[(size_t)so.idx] || so.x > g_ghostUpTo) continue;
+            bool back = false;
+            for (const auto& w : g_keepX) if (so.x >= w.first && so.x <= w.second) { back = true; break; }
+            if (back) continue;
+            gs.maxX = std::max(gs.maxX, (float)so.x);
+            if (so.groups.empty()) continue;
+            const int ord = ordOfBody[(size_t)so.idx];
+            const int uid = (whole && ord >= 0 && (size_t)ord < g_levelUid.size() && g_levelUid[(size_t)ord] >= 0)
+                                ? g_levelUid[(size_t)ord] : (1 << 28) + std::max(ord, 0);
+            std::string row;
+            for (size_t k = 0; k < so.groups.size() && k < 10; ++k) row += (k ? " " : "") + std::to_string(so.groups[k]);
+            gs.rows.emplace_back(uid, std::move(row));
+        }
+        g_ghostMax[c] = std::move(gs);
+    }
+    g_ghostUpTo = 1e18;
     c->m_levelName = g_orig->m_levelName;
     c->m_levelID = g_orig->m_levelID.value();
     c->m_levelType = GJLevelType::Editor;
@@ -387,6 +614,7 @@ inline void forgetLayer() {
     padtrace::reset();
     touchseed::reset();
     touchfire::reset();
+    effectfire::reset();
     portalseed::reset();
     padseed::reset();
     ringseed::reset();
@@ -468,6 +696,7 @@ inline void swapWhenClear(geode::Ref<GJGameLevel> keep, int frames, std::string 
         g_forceCleanStart = true;
         g_swapInit = true;
         phase::begin("cutting / swapping the level in (slice)");
+        switchoverlay::show("Switching level");   if (auto* oldLayer = PlayLayer::get()) oldLayer->pauseSchedulerAndActions();   /* the layer that goes: no further frame of its own once the successor exists (T284: its visibility pass put its objects into the successor's batch nodes) */
         cocos2d::CCDirector::sharedDirector()->replaceScene(PlayLayer::scene(keep.data(), false));
         phase::end();
     });
@@ -487,7 +716,15 @@ inline void endWhenClear(std::chrono::steady_clock::time_point since = std::chro
 }
 
 inline void swapTo(GJGameLevel* level, size_t objects) {
+    g_swapQueued = true;
     forgetLayer();
+    solver::g_dropMaxX = 0.f;   // read when the new layer's objects are extracted (solver.hpp)
+    solver::g_dropGroupRows.clear();
+    if (level != g_orig) {
+        const auto gm = g_ghostMax.find(level);
+        if (gm != g_ghostMax.end()) { solver::g_dropMaxX = gm->second.maxX; solver::g_dropGroupRows = std::move(gm->second.rows); }
+    }
+    g_ghostMax.clear();
     g_paused = true;
     g_keptNow = objects;
     swapWhenClear(geode::Ref<GJGameLevel>(level), 0);
@@ -552,15 +789,92 @@ inline double stringMaxX(const std::string& raw) {
     return best;
 }
 
+// The value of key `key` in one object of a level string ("" when it has none).
+inline std::string_view objectKey(std::string_view o, std::string_view key) {
+    size_t pos = 0;
+    while (pos < o.size()) {
+        const size_t c1 = o.find(',', pos);
+        if (c1 == std::string_view::npos) return {};
+        const size_t c2 = o.find(',', c1 + 1);
+        if (o.substr(pos, c1 - pos) == key) return o.substr(c1 + 1, (c2 == std::string_view::npos ? o.size() : c2) - c1 - 1);
+        if (c2 == std::string_view::npos) return {};
+        pos = c2 + 1;
+    }
+    return {};
+}
+// The groups of one object ("57,a.b.c") as ints.
+inline std::vector<int> objectGroups(std::string_view o) {
+    std::vector<int> g;
+    const std::string_view v = objectKey(o, "57");
+    for (size_t pos = 0; pos < v.size();) {
+        size_t e = v.find('.', pos);
+        if (e == std::string_view::npos) e = v.size();
+        if (e > pos) g.push_back(std::atoi(std::string(v.substr(pos, e - pos)).c_str()));
+        pos = e + 1;
+    }
+    return g;
+}
 // py/cutlevel.py cut_level: the header and every object whose x is not past the cut (an object with
 // no x stays); when something was dropped and the survivors stop short of the cut, a decoration
 // (id 503) at the cut puts the level's end there.
+// A Keyframe Animate trigger (3033) the cut keeps asks the keyframe points (3032) of the group it names (key 76) which animations it plays (their key 373, the animation id), and builds each animation
+// from EVERY keyframe point of that id in the level (GJBaseGameLayer::m_keyframeGroups), wherever the author put them (a custom level: the group of the trigger holds four points at x 34187..34215 that name
+// animations 8 and 9, and animation 8 is 51 points at x 34141..34219, for triggers at x 4245..4485). Cut with the rest they leave the trigger without a table, or with one of the few points that
+// stayed (the Keyframe Animate shadow, dpkeyframes). So the points of the animations a kept trigger plays are kept whatever their x, and take no part in where the survivors end (maxKept): the copy's end
+// stays the cut's. A keyframe point only sets the path the trigger's animation follows; it is not an object the player meets.
+// The game ends a level at its last object, so points left where they are would carry the copy's end out to their x (a custom level: the copy's length 14600 -> 36559, the plan flew empty air to x 15412 in
+// the first piece). They are moved instead, all by the same amount, to end at the cut: a table is built from the points' differences, so a common shift leaves it as it was (row 0 of an animation holds
+// the first point's own position, the one number that does change; the shadow reads the entries after it as steps).
 inline std::string cutPrefix(const std::string& raw, double cutX, size_t* kept, size_t* dropped) {
     *kept = *dropped = 0;
     const size_t h = raw.find(';');
     if (h == std::string::npos) return raw;
     std::string out = raw.substr(0, h + 1);
     double maxKept = 0.0;
+    std::unordered_set<int> animGroups;   // the animation groups of the Keyframe Animate triggers the cut keeps
+    for (size_t pos = h + 1; pos < raw.size();) {
+        size_t e = raw.find(';', pos);
+        if (e == std::string::npos) e = raw.size();
+        const std::string_view o(raw.data() + pos, e - pos);
+        pos = e + 1;
+        if (o.empty() || o.rfind("1,3033,", 0) != 0) continue;
+        double x = 0.0;
+        if (objectX(o, &x) && x > cutX) continue;
+        const std::string_view a = objectKey(o, "76");
+        if (!a.empty()) animGroups.insert(std::atoi(std::string(a).c_str()));
+    }
+    std::unordered_set<int> animIds;      // the animations those triggers play: key 373 of the points in their groups
+    if (!animGroups.empty())
+        for (size_t pos = h + 1; pos < raw.size();) {
+            size_t e = raw.find(';', pos);
+            if (e == std::string::npos) e = raw.size();
+            const std::string_view o(raw.data() + pos, e - pos);
+            pos = e + 1;
+            if (o.rfind("1,3032,", 0) != 0) continue;
+            for (const int g : objectGroups(o)) if (animGroups.count(g)) {
+                const std::string_view a = objectKey(o, "373");
+                if (!a.empty()) animIds.insert(std::atoi(std::string(a).c_str()));
+                break;
+            }
+        }
+    double farMin = 1e300, farMax = -1e300;   // the x of the points that lie past the cut and are kept
+    if (!animIds.empty())
+        for (size_t pos = h + 1; pos < raw.size();) {
+            size_t e = raw.find(';', pos);
+            if (e == std::string::npos) e = raw.size();
+            const std::string_view o(raw.data() + pos, e - pos);
+            pos = e + 1;
+            double x = 0.0;
+            if (o.rfind("1,3032,", 0) != 0 || !objectX(o, &x) || x <= cutX) continue;
+            const std::string_view a = objectKey(o, "373");
+            if (a.empty() || !animIds.count(std::atoi(std::string(a).c_str()))) continue;
+            farMin = std::min(farMin, x);
+            farMax = std::max(farMax, x);
+        }
+    // a whole number of units, so that the x the game reads (the string's decimal rounded to a float: a multiple of 2^-8 out at 34000) minus it is a multiple of 2^-8 still and a float exactly: the table
+    // is built from the differences of those floats, and a shift that put them in a finer binade by rounding the decimal again would change the steps by up to 0.003 and the times by 4e-4 (measured)
+    const double farShift = farMax >= farMin ? std::ceil(farMax - (cutX - 1.0)) : 0.0;   // the last of them ends about one unit short of the cut
+    size_t keptPoints = 0;
     for (size_t pos = h + 1; pos < raw.size();) {
         size_t e = raw.find(';', pos);
         if (e == std::string::npos) e = raw.size();
@@ -569,12 +883,42 @@ inline std::string cutPrefix(const std::string& raw, double cutX, size_t* kept, 
         if (o.empty()) continue;
         double x = 0.0;
         const bool has = objectX(o, &x);
-        if (has && x > cutX) { ++*dropped; continue; }
+        if (has && x > cutX) {
+            bool point = false;
+            if (!animIds.empty() && o.rfind("1,3032,", 0) == 0) {
+                const std::string_view a = objectKey(o, "373");
+                point = !a.empty() && animIds.count(std::atoi(std::string(a).c_str())) > 0;
+            }
+            if (!point) { ++*dropped; continue; }
+            // the same object with its x moved by farShift (key 2 is rewritten in place; the other keys are as they were)
+            std::string moved;
+            for (size_t q = 0; q < o.size();) {
+                const size_t c1 = o.find(',', q);
+                if (c1 == std::string_view::npos) { moved.append(o.substr(q)); break; }
+                const size_t c2 = o.find(',', c1 + 1);
+                const std::string_view k = o.substr(q, c1 - q);
+                const std::string_view v = o.substr(c1 + 1, (c2 == std::string_view::npos ? o.size() : c2) - c1 - 1);
+                moved.append(k);
+                moved += ',';
+                if (k == "2") { char b[64]; snprintf(b, sizeof(b), "%.17g", (double)(float)std::strtod(std::string(v).c_str(), nullptr) - farShift); moved += b; }
+                else moved.append(v);
+                if (c2 == std::string_view::npos) break;
+                moved += ',';
+                q = c2 + 1;
+            }
+            out += moved;
+            out += ';';
+            ++*kept;
+            ++keptPoints;
+            if (const double nx = (double)(float)x - farShift; nx > maxKept) maxKept = nx;
+            continue;
+        }
         out.append(o);
         out += ';';
         ++*kept;
         if (has) maxKept = std::max(maxKept, x);
     }
+    if (keptPoints) log::info("stage cut at x={}: {} keyframe point(s) past the cut kept for {} animation group(s) ({} animation(s))", cutX, keptPoints, animGroups.size(), animIds.size());
     if (*dropped > 0 && maxKept < cutX) {
         char m[96];
         snprintf(m, sizeof(m), "1,503,2,%g,3,15;", cutX);
@@ -654,6 +998,14 @@ inline std::vector<StageReader> stageReaders(const std::string& base) {
             r.reads.push_back(t);
         if (!r.reads.empty()) readers.push_back(std::move(r));
     }
+    // cfg slicedrop: the objects the copy does not build are members of their groups all the same (the placeholder copy holds them, with key 57 and 274).
+    for (const StageRemoved& rm : g_stageRemoved)
+        for (const std::string* key : {&rm.g57, &rm.g274})
+            for (const int g : slice::intList(*key)) {
+                auto it = span.find(g);
+                if (it == span.end()) span[g] = {rm.x, rm.x};
+                else { it->second.first = std::min(it->second.first, rm.x); it->second.second = std::max(it->second.second, rm.x); }
+            }
     for (const Reader& r : readers) {
         double gpLo = 1e18, gpHi = -1e18;
         for (const int g : r.reads) {
@@ -736,6 +1088,7 @@ inline double sessionSeconds() {
 inline GJGameLevel* makeStageCopy(int idx, size_t* keptOut) {
     size_t kept = 0, dropped = 0;
     const std::string s = cutPrefix(g_stageBase, g_stageCuts[(size_t)idx], &kept, &dropped);
+    g_ghostUpTo = g_stageCuts[(size_t)idx];
     {
         std::ofstream f(std::string(DATA_DIR) + "/stage_lv" + std::to_string(g_cfg.levelId) + "_"
                             + std::to_string(idx) + ".lvl", std::ios::binary | std::ios::trunc);
@@ -747,6 +1100,8 @@ inline GJGameLevel* makeStageCopy(int idx, size_t* keptOut) {
              g_stageCuts[(size_t)idx], kept, dropped, sessionSeconds());
     writeResult(b);
     *keptOut = kept;
+    // (A piece leaves out what lies past its x altogether, in the string's order, so its k-th object is not the copy's k-th: the pieces before the last
+    // are numbered by the game as they have always been, and cfg slicedrop does not set the uid counter for them -- inDropCopyBuild.)
     return makeCopy(s);
 }
 
@@ -799,6 +1154,12 @@ inline std::vector<double> autoStageCuts(const std::string& base, double maxX) {
         const double w = stageObjectWeight(metric, (int)id);
         if (w > 0.0) { pts.push_back({x, w}); total += w; }
     }
+    // cfg slicedrop leaves decorations out of the string that the placeholder copy holds as objects of their own id (weight 1 each): count them,
+    // so the pieces are cut where they are cut without slicedrop. (A custom level: 49,623 kept objects either way; weight 56,248 without the
+    // placeholders, 185,675 with them; the cuts sat at x=6825 / 17786 / 32034 against 9543 / 18417 / 31575, and a count in between put the third
+    // cut at 29272, where no safe x was left: two pieces instead of three, the last one 24,000 px longer.)
+    if (metric == 0)
+        for (const double ex : g_stageExtraX) { pts.push_back({ex, 1.0}); total += 1.0; }
     std::sort(pts.begin(), pts.end());
     int n = g_cfg.stageAuto;
     if (n < 2 && g_stageGateOpen) n = 4;   // the gate stands in for stageauto=4
@@ -1003,8 +1364,26 @@ inline bool maybeSliceOnly(GJBaseGameLayer* l) {
     // out after 60 iterations; with the triggers kept the copy's calls read the level's own
     // trigger table and it cleared with all three coins.
     const bool dropTriggers = g_cfg.sliceTriggers && !g_cfg.coinRoute;
+    // cfg slicedrop: only where the game's uid counter is known and has shown itself to be the counter (mod/slice_uid.hpp); anywhere else the copy
+    // keeps its placeholders, as with the option off.
+    g_dropOk = false;
+    if (g_cfg.sliceDrop) {
+        std::string why;
+        int* ctr = sliceuid::counter();
+        int maxUid = -1;
+        for (auto* o : CCArrayExt<GameObject*>(l->m_objects))
+            if (o && o->m_uniqueID > maxUid) maxUid = o->m_uniqueID;
+        if (!g_cfg.sliceUids) why = "cfg sliceuids=0";
+        else if (!ctr) why = "this game's uid counter is not known (Android, or an executable the mod was not built for)";
+        else if (g_origAfterLast < 0) why = "the counter after the level's last object was not seen (the level was built before the session began)";
+        else if (g_cfg.sliceDropSeed && (!sliceuid::seed() || !g_origSeedHave || !seedChainOk())) why ="the seed commonSetup draws object numbers from was not seen to advance as an LCG (mod/slice_uid.hpp), so it cannot be held";
+        else if (!sliceuid::plausible(*ctr, maxUid)) why ="the global at the counter's address (" + std::to_string(*ctr) + ") is not a counter past the highest uid (" + std::to_string(maxUid) + ")";
+        if (!why.empty()) writeResult("slice: cfg slicedrop is off here - " + why + "; the copy keeps its placeholders");
+        else g_dropOk = true;
+    }
     g_cut = slice::cut(g_raw, live, slice::Options{!g_cfg.sliceNoPosition, g_cfg.sliceNoTouch,
-                                                   dropTriggers, g_cfg.sliceAliasGroups});
+                                                   dropTriggers, g_cfg.sliceAliasGroups, g_cfg.sliceCoveredHaz, g_dropOk, g_cfg.sliceDropMode, g_cfg.sliceDropProtect});
+    if (g_cfg.sliceCoveredHaz) slice::dropCoveredHazards(g_cut, live);
     if (g_cfg.sliceNoPosition)
         writeResult("slice: cfg slicenoposition - decorations read as positions are dropped too "
                     "(a cut that is wrong on purpose)");
@@ -1050,7 +1429,16 @@ inline bool maybeSliceOnly(GJBaseGameLayer* l) {
         return o.id == 142 || o.id == 1329;
     });
     holdOrig(pl->m_level);
-    noteLevelUids(l);
+    const bool uidsWhole = noteLevelUids(l);
+    // cfg slicedrop sets the counter from the level's manifest; an object the manifest has no uid for would be numbered wherever the counter happens to
+    // stand, and the check of the copy cannot see it either (both sides read -1). So an incomplete manifest keeps the placeholders.
+    if (g_dropOk && !uidsWhole) {
+        std::fill(g_cut.remove.begin(), g_cut.remove.end(), 0);
+        g_cut.removed = 0;
+        g_dropOk = false;
+        writeResult("slice: cfg slicedrop is off here - the level's uid manifest is incomplete (not every string object was matched to a built "
+                    "object, see above); the copy keeps its placeholders");
+    }
     size_t kept = 0;
     const std::string cutStr = copyString(&kept);
     {
@@ -1065,11 +1453,25 @@ inline bool maybeSliceOnly(GJBaseGameLayer* l) {
              "%lld ms - its plan is verified on the level itself before it is filed", kept,
              g_cut.objects, 100.0 * (double)kept / (double)g_cut.objects, (long long)ms);
     writeResult(b);
+    if (g_dropArmed)
+        writeResult("slice: cfg slicedrop - " + std::to_string(g_cut.removed) + " of the objects left out are not built at all (the game's uid "
+                    "counter is set before each object the copy builds, mod/slice_uid.hpp); the other " + std::to_string(g_placeholders)
+                    + " are placeholders that take their uids (slice.hpp)");
+    else
     writeResult(g_cfg.sliceUids
                     ? "slice: the " + std::to_string(g_placeholders) + " objects left out are each "
                       "replaced by a placeholder that takes their uids (slice.hpp)"
                     : std::string("slice: cfg sliceuids=0 - the objects left out are removed, which "
                                   "renumbers every object after them (not for fidelity)"));
+    g_stageExtraX.clear();
+    g_stageRemoved.clear();
+    if (g_dropArmed)
+        for (const auto& so : g_cut.objs)
+            if ((size_t)so.idx < g_cut.remove.size() && g_cut.remove[(size_t)so.idx]) {
+                if (so.id != slice::kPlaceholderId) g_stageExtraX.push_back(so.x);   // a decoration of id 1292 weighs 0 as a placeholder too
+                const std::string_view body = g_cut.body[(size_t)so.idx];
+                g_stageRemoved.push_back({so.x, std::string(slice::kvGet(body, "57")), std::string(slice::kvGet(body, "274"))});
+            }
     // cfg stagecuts: the pieces are cut from this copy (STAGES, above); the last is the copy itself.
     if (stageCutsWanted() && setStageCuts(stringMaxX(g_raw), cutStr) && startStages(cutStr, true)) return true;
     g_phase = Sliced;
@@ -1147,6 +1549,9 @@ inline bool onSliceCleared(const std::vector<InputCmd>& plan, long long tick) {
     return true;
 }
 
+inline long long partingTick(const std::vector<AnchorRow>& a, const std::vector<AnchorRow>& b,
+                             long long until, const char** field);
+
 // The level itself was cleared.
 inline void onLevelCleared(long long tick) {
     if (g_phase == Off) return;
@@ -1155,6 +1560,24 @@ inline void onLevelCleared(long long tick) {
              tick, g_phase == Verifying ? "the copy's plan held" : "after solving on it",
              g_addBacks, g_addBacks == 1 ? "" : "s");
     writeResult(b);
+    // Observation only: the plan that cleared the copy was flown on the level (the clear above); the two flights' rows, tick by tick -- the part of
+    // the check that otherwise runs only when the level dies. x, y, vy and mode, as partingTick reads them.
+    if (g_phase == Verifying && !g_clearRows.empty() && !anchors::g_live.empty()) {
+        const long long n = (long long)std::min(g_clearRows.size(), anchors::g_live.size());
+        long long valid = 0;
+        for (long long t = 0; t < n; ++t)
+            if (g_clearRows[(size_t)t].valid && anchors::g_live[(size_t)t].valid) ++valid;
+        const char* field = "";
+        const long long pt = partingTick(g_clearRows, anchors::g_live, n, &field);
+        char c[320];
+        if (pt < 0)
+            snprintf(c, sizeof(c), "slice: the level's flight and the copy's clearing flight agree on x, y, vy and mode on all %lld compared ticks "
+                     "(%lld of them with both rows valid; the copy's %zu rows, the level's %zu)", n, valid, g_clearRows.size(), anchors::g_live.size());
+        else
+            snprintf(c, sizeof(c), "slice: the level's flight parts from the copy's clearing flight at tick %lld on %s (%lld ticks compared, %zu rows "
+                     "of the copy, %zu of the level)", pt, field, n, g_clearRows.size(), anchors::g_live.size());
+        writeResult(c);
+    }
 }
 
 // Where the attempt on the level itself first parted from the copy's clearing attempt: the first

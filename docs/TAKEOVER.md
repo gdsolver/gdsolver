@@ -61,7 +61,7 @@ The worker is always named (`--worker-id <N>`, a worker you provisioned with `py
   game while another application has the foreground.)
 - `--slowmo N` plays at 1/N speed. It only divides the frame time: the physics steps and the tick
   numbers are unchanged, so a run played slowly replays as it is at full speed.
-- Once the input is yours, the seek, speed and replay keys do nothing (up is also the game's jump).
+- Once the input is yours, the seek and replay keys do nothing (a seek would restart the level under you); the speed keys (PageUp / PageDown, down to 0.1x) still work, changing only the pace of the frames and never the physics tick.
   Before that, in a session with no fixed point (below), the plan plays as an ordinary replay and
   they work.
 
@@ -74,11 +74,11 @@ python py/takeover.py play --level 16 --plan data/solution_lv16_dp.txt --worker-
 ```
 
 With neither `--at` nor `--at-x` (the session's `takeoverkey=1`, off by default) there is no point
-fixed ahead. The plan plays as an ordinary replay at the speed you choose (up and down arrows; left
+fixed ahead. The plan plays as an ordinary replay at the speed you choose (PageUp and PageDown; left
 and right seek, `F7` restarts it from the start), and the first press of `F8` takes the input over
 where it stands: the strict checkpoint is put at the next update boundary and everything above
-applies from there. From then on `F8` ends the session as it does after a fixed point, and the seek,
-speed and replay keys are off. A driver with no keyboard writes `takeovernow` to `cmd.txt` for the
+applies from there. From then on `F8` ends the session as it does after a fixed point, and the seek
+and replay keys are off (the speed keys keep working). A driver with no keyboard writes `takeovernow` to `cmd.txt` for the
 first press. A death of the plan before the key is pressed is the replay's own death; it does not
 end the session.
 

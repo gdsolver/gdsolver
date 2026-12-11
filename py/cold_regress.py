@@ -671,6 +671,8 @@ def read_result(txt: str, timed_out: bool = False) -> dict:
             "deepest_x": max((d[1] for d in deaths), default=-1.0),
             "fx": len(re.findall(r"\[fixup\] t=\d+ x=", txt)),
             "record": record,
+            # calls that went out with a person's veto box in force (cfg humanveto): such a run is not a cold result
+            "humanveto": len(re.findall(r"^dpsolve:   \[humanveto\] \d+ box", txt, re.M)),
             "coins": coins[-1] if coins else "",
             # The last [fp] is the state the run ended in -- the cheapest single
             # value to diff two runs by (see logFingerprint in repair.hpp).
@@ -944,6 +946,8 @@ def report(results: list[dict], base: dict, a) -> int:
         if coins and r["cleared"] and b.get("coins") and r.get("coins") != b["coins"]:
             bad.append(f"lv{r['lv']}: coins {r.get('coins') or 'none'} against the "
                        f"baseline's {b['coins']}")
+        if r.get("humanveto"):
+            bad.append(f"lv{r['lv']}: HUMAN VETO in force on {r['humanveto']} call(s) - not a cold result")
         kind = "CLEARED" if r["cleared"] else \
             ("TIMEOUT" if r.get("timeout") else r["why"])
         print(f"lv{r['lv']:<3} {kind:<40}iters={r['iters']:<4}"

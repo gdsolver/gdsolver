@@ -1238,6 +1238,11 @@ static void trigStackLine(EffectGameObject* o, GJBaseGameLayer* layer, int via) 
 }
 static void trigFireRow(EffectGameObject* o, GJBaseGameLayer* layer, int via) {
     trigStackLine(o, layer, via);
+    // cfg touchenteredeffect: the first triggerObject call per uid in the attempt (effectfire, sweep.hpp); p1's attempt, one map entry per trigger
+    if (g_cfg.touchEnteredEffect && g_started && !g_sessionOver) {
+        auto& m = effectfire::g_first;
+        if (m.find((int)o->m_uniqueID) == m.end()) m[(int)o->m_uniqueID] = (int)g_tick;
+    }
     if (!(g_cfg.trigFire && g_started && !g_sessionOver)) return;
     // a game that plays several levels (a suite) opens a file for each: trigfire_<level>.csv, the single level's trigfire.csv as before
     static std::ofstream f;

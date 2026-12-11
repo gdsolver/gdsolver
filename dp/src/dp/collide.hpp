@@ -23,7 +23,7 @@
 #include "dp/game_event.hpp"
 #define GDCOL_DIED(c) do { (c).died = true; if (!(c).why) { (c).why = __LINE__; (c).whyUid = (c).curUid; } } while (0)
 namespace dp {
-namespace gdcol {
+namespace gdcol { inline bool g_objChanGate = false;   // --objchangate (default off): collisionCheckObjects skips a candidate that passed the overlap tests when the layer has a swarm channel (+0x33c != 0), the object has one (+0x700, objrects `chan`) and they differ (22091 0x31bce0, just before the type switch; GD also tests obj+0x4e8 == 1, which was 1 on every object watched and has no dump column). Measured: speed portals of channel 4 do not fire while the layer's channel is 3, whatever their rect overlaps, and fire the call after it becomes 4. (One line: the __LINE__ of the kills below stay.)
 
 // ----------------------------------------------------------------------------------------------------------------------------------------
 // the player's bytes
@@ -112,14 +112,14 @@ struct GObj {
     float rot = 0, w0 = 0, h0 = 0;           // the rotation in degrees and the unrotated hitbox size (objrects.txt)
     float slopeAngle = 0;                   // atan(h / w) of the slope's rect, radians
     double sy0 = 0, sy1 = 0;                // the slope line's y at the rect's left and right edge (objrects.txt)
-    int objectId = 0;
+    int objectId = 0; int chan = 0, rotSwch = -1;   // rotSwch: a Rotate Gameplay's target channel when it has Change Channel set, else -1 (--objchangate). chan: +0x700, the swarm channel the object is active in (objrects `chan`); 0 = any
     bool operator<(const GObj& o) const { return uid < o.uid; }
     double realX() const { return (double)cx + realDx; } double realY() const { return (double)cy + realDy; }
 };
 struct Layer {
     bool freeMode = false;      // +0x311
     bool dual = false;          // +0x422
-    bool f317c = false, f317e = false;
+    bool f317c = false, f317e = false; int chan = 0;   // chan: +0x33c, the swarm channel (State::rotChan); 0 = none yet
     float scaleX = 0, scaleY = 0, ceilWord = 0;   // +0x37a0, +0x37a4, +0x37a8
     float w764 = 0;
     float maxPortalY = 0, minPortalY = 0;
@@ -1454,7 +1454,13 @@ inline Obb objObb(const GObj& o) {
     const float cs = std::fabs(std::cos(ang)), sn = std::fabs(std::sin(ang));
     const float det = cs * cs - sn * sn;
     float bw = o.w0, bh = o.h0;
-    if (o.bw > 0.0f && o.bh > 0.0f) { bw = o.bw; bh = o.bh; }
+    if (o.bw > 0.0f && o.bh > 0.0f) {
+        bw = o.bw; bh = o.bh;
+        if (g_scaledObb && o.type == 2 && std::fabs(det) > 0.05f) {   // hazards only: a portal turned by a Rotate has a rect that is not the bound of its turned box   // --scaledobb (constants.hpp): the box is solved from this tick's rect and angle, not taken from the size it was loaded at
+            const float sbw = (o.rw * cs - o.rh * sn) / det, sbh = (o.rh * cs - o.rw * sn) / det;
+            if (sbw > 0.0f && sbh > 0.0f) { bw = sbw; bh = sbh; }
+        }
+    }
     else if (std::fabs(det) > 0.002f) { bw = (o.rw * cs - o.rh * sn) / det; bh = (o.rh * cs - o.rw * sn) / det; }
     return makeObb(o.cx, o.cy, bw, bh, ang);
 }
@@ -1487,6 +1493,14 @@ inline bool rotAskOverlap(int site, Mem& P, const GObj& o) {
     const Obb ob = objObb(o);
     const Obb pb = playerObb(P);
     const bool hit = obbOverlap(pb, ob);
+    if (g_obbDumpHi >= g_obbDumpLo) {   // --obbdump (constants.hpp): observation only
+        const double ppx = (double)P.f32(po::PosX);
+        if (ppx >= g_obbDumpLo && ppx <= g_obbDumpHi)
+            std::printf("obbdump site=%d px=%.3f uid=%d rot=%.4f bw=%.4f bh=%.4f w0=%.3f h0=%.3f hasGc=%d rect=%.3f,%.3f,%.3f,%.3f c=%.3f,%.3f obb=%.3f,%.3f;%.3f,%.3f;%.3f,%.3f;%.3f,%.3f pl=%.3f,%.3f;%.3f,%.3f;%.3f,%.3f;%.3f,%.3f hit=%d\n", site, ppx, o.uid, (double)o.rot, (double)o.bw, (double)o.bh, (double)o.w0, (double)o.h0, (int)o.hasGc,
+                        (double)o.rx, (double)o.ry, (double)o.rw, (double)o.rh, (double)o.cx, (double)o.cy,
+                        (double)ob.cx[0], (double)ob.cy[0], (double)ob.cx[1], (double)ob.cy[1], (double)ob.cx[2], (double)ob.cy[2], (double)ob.cx[3], (double)ob.cy[3],
+                        (double)pb.cx[0], (double)pb.cy[0], (double)pb.cx[1], (double)pb.cy[1], (double)pb.cx[2], (double)pb.cy[2], (double)pb.cx[3], (double)pb.cy[3], (int)hit);
+    }
     if (g_keyObs) {
         g_rotAsk.asks[site].fetch_add(1, std::memory_order_relaxed);
         if (!hit) g_rotAsk.miss[site].fetch_add(1, std::memory_order_relaxed);
@@ -2223,7 +2237,7 @@ inline void collisionCheckObjects(Ctx& c, float dt, const std::vector<GObj*>& ca
         if (o->type != 0x19 && objRotatedBox(*o) && o->radius <= 0.0f) {      // the portal / pad / orb is a rotated box: the oriented boxes must overlap as well (both ways)
             if (!rotAskOverlap(0, P, *o)) continue;
         }
-        if (byCall && !rectStale) { callKey = callKeyOf(*o); rectStale = true; }   if (o->type == 0x19) {
+        if (g_objChanGate && c.L.chan != 0 && o->chan != 0 && o->chan != c.L.chan) continue; if (byCall && !rectStale) { callKey = callKeyOf(*o); rectStale = true; }   if (o->type == 0x19) {
             collidedWithSlope(c, dt, o, false);
             playerRect(P, px, py, pw, ph);
         } else {
@@ -2599,7 +2613,7 @@ inline void playerRotateGameplay(Ctx& c, const GObj& o) {
     if (!c.rotSpent) return;
     for (int u : c.rotFired) if (u == o.uid) return;
     for (int u : *c.rotSpent) if (u == o.uid) return;
-    c.rotFired.push_back(o.uid);
+    c.rotFired.push_back(o.uid); if (g_objChanGate && o.rotSwch >= 0) c.L.chan = o.rotSwch;   // rotateGameplay 0x31f980: layer+0x33c := the trigger's target channel (only a trigger with Change Channel set)
     const bool plat = P.u8(po::Platformer) != 0;
     const double vy0 = P.f64(po::Vy);
     const double spd = plat ? P.f64(0xb00) : (double)P.f32(0x9fc) * P.f64(0x7c0);

@@ -5,6 +5,7 @@
 #include "mod/window_guard.hpp"
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/EndLevelLayer.hpp>
+#include <Geode/modify/GameObject.hpp>
 
 using namespace p1;
 
@@ -114,6 +115,17 @@ class $modify(PlayLayer) {
         if (solver::ckpttrace::g_on) noteCkpt("create", m_player1, (void*)ck, -1);
         return ck;
     }
+    // The death markers the attempts left (the game's list of where it died) are written into the level's k140 (+0x798, and the pending-upload flag k141) when the level is left, paused or
+    // completed (Win 2.2091 0x51e9b0, which Broma names dtFlushCells; called from onQuit, onExit, pauseGame and levelComplete). That is a record of the bot's deaths reaching the level,
+    // after the death-data watch (takeover_solve.hpp) has looked, so while the bot holds the records (config.hpp, recordsHeld) the write is not made. A person's attempts write them as usual.
+    void dtFlushCells() {
+        if (recordsHeld()) {
+            static int s_said = 0;
+            if (s_said++ < 5) writeResult("held: death markers (k140) write skipped (PlayLayer 0x51e9b0)");
+            return;
+        }
+        PlayLayer::dtFlushCells();
+    }
     // Record how far the clear visual effects got (stopping after a clear is normal, so
     // whether the results screen was reached is the only evidence)
     void showCompleteEffect() {
@@ -129,6 +141,10 @@ class $modify(PlayLayer) {
         PlayLayer::showEndLayer();
     }
     void updateVisibility(float dt) {
+        // A layer that is being replaced runs one more frame after PlayLayer::scene() has made its successor (replaceScene switches at the next frame), and by then
+        // PlayLayer::get() is the successor: the visibility pass of the old layer activates ITS objects and adds their sprites to the SUCCESSOR's batch nodes, where they
+        // stay -- the black squares left on a takeover's screen (T284). Only the layer in play has a visibility pass to run.
+        if (PlayLayer::get() && static_cast<PlayLayer*>(this) != PlayLayer::get()) return;
         // During fast mode + render skip, the visibility pass is skipped entirely.
         // (1) Performance: its cost is proportional to the total object count
         // (2) Stability: during the fast loop object state changes massively and it trips
@@ -188,6 +204,8 @@ class $modify(PlayLayer) {
 #endif
     }
     bool init(GJGameLevel* level, bool dontCreateObjects) {
+        audio::g_practiceSong = false;   // a new layer starts the level's own song (T290)
+        ++g_plInits;   // T291 (switch_overlay.hpp frame())
         gate::memaudit::runPending();   // a session-end / leave audit still waiting for the player to calm down: it speaks for the session that ended, before any level is played (record_gate.hpp)
         g_botAttempt = false;   // a new layer, a new attempt (config.hpp, recordsHeld)
         {   // the game's physics rate for this level (tickrate_read.hpp); the Geode log says so when it is not the 240 the project was measured at
@@ -218,6 +236,7 @@ class $modify(PlayLayer) {
         // one of the level the session was started on.
         if (levelslice::g_swapInit) {
             levelslice::g_swapInit = false;
+            levelslice::g_swapQueued = false;   // the new layer is here: its first reset builds its own table
         } else {
             g_progressLevel = level;
             g_progressAtStart = sampleProgress(level);
@@ -279,7 +298,10 @@ class $modify(PlayLayer) {
             g_swapTiming = false;
             return ok;
         }
-        return PlayLayer::init(level, dontCreateObjects);
+        t285Mark("PlayLayer::init starts");
+        const bool okInit = PlayLayer::init(level, dontCreateObjects);
+        t285Mark("PlayLayer::init done (the level's objects are built)");
+        return okInit;
     }
 
     // A copy of the level slice, in a run that takes coins, builds its objects under the type of
@@ -306,6 +328,9 @@ class $modify(PlayLayer) {
             levelslice::g_heldType = -1;
         }
         PlayLayer::createObjectsFromSetupFinished();
+        // cfg slicedrop: the copy (or a stage piece of it) is built; its uids against the level's, as for any copy (a stage piece never went through
+        // maybeSliceOnly, where the check is otherwise made).
+        if (m_objects && levelslice::g_dropArmed && levelslice::inDropCopyBuild() && levelslice::g_uidCheckPending) levelslice::checkCopyUids(this);
         if (!levelslice::buildsAsLevel(m_level) || !m_objects) return;
         long long coins = 0;
         for (auto* o : CCArrayExt<GameObject*>(m_objects))
@@ -328,6 +353,7 @@ class $modify(PlayLayer) {
     }
 
     void onQuit() {
+        switchoverlay::hide();   // T292: the way out of a level (F9, the menu) ends a section search's window; a level replaced by the takeover / slice swap does not come through here
         // Whether a driven session's level is being left, asked BEFORE the cleanup: it tears the
         // session down (g_started false, g_cfg back to its defaults), and GD's own leave-the-level
         // code, which runs after it, is what writes the platformer save and commits the play time.
@@ -354,7 +380,7 @@ class $modify(PlayLayer) {
         lap.lap("memaudit");
     }
 
-#if GEODE_COMP_GD_VERSION >= 22090 && defined(GEODE_IS_WINDOWS)
+#if GEODE_COMP_GD_VERSION >= 22090   // (Windows and Android: PlayTimeRecord209 reads the fields by offset on one and by name on the other)
     // 2.209 keeps the time spent on a level in its record: the first- and last-played timestamps and two
     // play-time counters (save keys k138, k139, k142, k143, with k133 marking them valid), written by one
     // function that destroyPlayer, levelComplete, pauseGame and onQuit all call, and that no test-mode
@@ -496,6 +522,7 @@ class $modify(PlayLayer) {
             portalseed::reset();
             touchseed::reset();
             touchfire::reset();
+            effectfire::reset();
             itermap::onAttemptStart();   // ...and so is the seek bar's tick -> x record
             seekcp::onAttemptBegin(this);   // a head run, unless a seek's restore says otherwise after it
             // The HUD's best coin count, before the attempt that got them is cleared.
@@ -547,13 +574,17 @@ class $modify(PlayLayer) {
             if (cpflight::g_controlStarting) cpflight::startControl();
             if ((g_cfg.stopDump || (g_cfg.shadowOn())) && g_started && !g_sessionOver) solver::writeStopDump(this);   // cfg stopdump=1 (or trigshadow=1, whose shadow reads it): stopdump.txt (observation only)
             if (g_cfg.shadowOn() && g_started && !g_sessionOver) writeLevelStr(m_level, this);   // cfg trigshadow=1: levelstr.lvl, what --trigshadowopts all,cammodel=...,scale=@DATA@/levelstr.lvl reads
+            if (g_started && !g_sessionOver && std::find(g_cfg.dpArgs.begin(), g_cfg.dpArgs.end(), std::string("--keyframes")) != g_cfg.dpArgs.end()) solver::writeKeyframes(this);   // the run's dp arguments hold --keyframes: keyframes.txt, the Keyframe Animate tables the game builds
             if ((g_cfg.trigExt || (g_cfg.shadowOn())) && g_started && !g_sessionOver) solver::writeTrigExt(this, std::find(g_cfg.dpArgs.begin(), g_cfg.dpArgs.end(), std::string("--collevent")) != g_cfg.dpArgs.end());   // cfg trigext=1 (or trigshadow=1): trigext.txt (observation only)
             if ((g_cfg.areaDump || (g_cfg.shadowOn())) && g_started && !g_sessionOver) solver::writeAreaTargets(this);   // cfg areadump=1 (or trigshadow=1): areatargets.txt (observation only; the per-call areadump.csv stays on areadump=1 alone)
             // Required for coinMode / clearance: a plain replay never runs buildPois, and
             // with g_coins / g_solids empty neither pickup detection nor sample collection
             // ever runs
+            // ...except for a layer the session is leaving (levelslice::g_swapQueued): its table would be the end of the attempt it just flew, and the new layer builds its own at its first reset
+            if (levelslice::g_swapQueued && !solver::g_poisBuilt && g_started && !g_sessionOver)
+                writeResult("slice: a reset of the outgoing layer builds no table and starts no solve (a swap is queued)");
             if ((g_cfg.coinMode || clearance::g_on || g_cfg.dpSelfTest || g_cfg.dpSolve)
-                && !solver::g_poisBuilt) {
+                && !solver::g_poisBuilt && !levelslice::g_swapQueued) {
                 solver::buildPois(this, g_cfg.obbNoLatch, g_cfg.areaDump || (g_cfg.shadowOn()));
                 solver::g_poisBuilt = true;
                 // cfg routeprereq: what each coin needs entered first (solver/route.hpp), read off
@@ -837,6 +868,15 @@ class $modify(PlayLayer) {
         if (!this->getParent()) {
             writeResult("pause: refused - the layer has no scene to put the pause menu in");
             log::warn("pause: refused - the layer has no scene to put the pause menu in");
+            return;
+        }
+        // T292: Escape during a section search is kept as one request and answered at the next layer boundary (fxcensus.hpp g_secPauseReq); presses until then are ignored.
+        if (!unfocused && g_started && !g_sessionOver && secsolve::inFlight() && !takeover::personDriving() && !g_secPauseBypass) {
+            if (!g_secPauseReq && !g_secUserPause) {
+                g_secPauseReq = true;
+                switchoverlay::g_pausing = true;
+                log::info("pause: Escape during a section search - kept as a request, the pause menu opens at the next layer boundary");
+            }
             return;
         }
         // (Not while a person plays a takeover: then the game pauses as it would for anyone.)
@@ -1410,7 +1450,8 @@ class $modify(PlayLayer) {
         // death, and keeps the level: GD's own completion (results screen, music) is not run, for the
         // reason above -- the next rerun rebuilds the level underneath it.
         const bool serveRearmed = g_started && g_serveMode && g_serveRearm && !g_cfg.dpSolve;
-        const bool takeOver = (g_started && dpsolve::takesOverClear()) || serveRearmed;
+        const bool takeOver = (g_started && dpsolve::takesOverClear()) || serveRearmed
+                              || (g_started && takeover::personDriving() && takeover::g_fromSolve && g_takeClearHook);   // a person's clear in a takeover from a Solve: no results screen (takeClear files the solution and enters its replay)
         if (!takeOver) {
             // Everything levelComplete would record -- percentage, best score, completion,
             // orbs, diamonds, the secret key, coin achievements -- is skipped by GD itself
@@ -1465,7 +1506,11 @@ class $modify(PlayLayer) {
             logAttemptEnd(g_attempt, "cleared the level", (long long)g_tick, cx, m_player1 ? m_player1->getPositionY() : 0.f, "");
             // A person's clear ends the takeover (mod/takeover.hpp); the session then ends below
             // the way a replay's clear does.
-            if (takeover::personDriving()) takeover::cleared(g_tick, cx);
+            if (takeover::personDriving()) {
+                const bool fromSolve = takeover::g_fromSolve;
+                takeover::cleared(g_tick, cx);
+                if (fromSolve && g_takeClearHook) { g_takeClearHook(); return; }
+            }
             // Serve re-arm: stop here, as the death branch does, and let the next rerun reset.
             // NOT endSession -- that is what made every clear cost a relaunch.
             if (serveRearmed) {
@@ -1610,7 +1655,24 @@ class $modify(PlayLayer) {
                                          : "%s/solution_lv%d_dp.txt",
                          DATA_DIR, g_cfg.levelId);
                 if (resumestore::g_active) resumestore::discard(g_cfg.levelId);   // a cleared level has no partial to go on from
-                if (writeInputsFile(name, g_cfg.inputs)) {
+                // A solve that went on with attemptprelude (the level's first attempt dies at once and leaves the kept items the later ones need) flew every
+                // flight as the second attempt of a session whose first attempt was empty. The plain plan alone is not a solution of that level: a fresh game
+                // dies on the first tick of every attempt. So it is filed as the attempt sequence the reader already takes (plan_io.hpp: an empty first attempt,
+                // `until=1`, then the clearing plan), and the Replay and F7 play it in one layer with the game's own attempts and its kept items.
+                const bool asSequence = g_attemptPrelude > 0 && g_preludeHave;
+                std::string keptNote;
+                for (const auto& kv : g_preludeKept) keptNote += (keptNote.empty() ? "" : " ") + std::to_string(kv.first) + "=" + std::to_string(kv.second);
+                bool filed;
+                if (asSequence) {
+                    std::vector<PreludeAttempt> pre(1);
+                    pre[0].until = 1;
+                    filed = writeAttemptSequence(name, pre, g_cfg.inputs, "", "attemptprelude: an empty first attempt leaves the kept items " + keptNote);
+                    if (filed) writeResult("dpsolve: the solution is filed as an attempt sequence (an empty first attempt, then the clearing plan; the first attempt leaves the kept items " + keptNote + ")");
+                } else {
+                    filed = writeInputsFile(name, g_cfg.inputs);
+            if (filed) appendHumanLine(name, g_humanRanges);   // a takeover in this solve: the ticks a person played are marked
+                }
+                if (filed) {
                     // ...and which version solved it, for the play menu (solvedWithPath).
                     writeSolvedWith(name, Mod::get()->getVersion().toVString());
                     writeResult(std::string("dpsolve: solution saved -> ") + name);
@@ -1660,3 +1722,52 @@ class $modify(EndLevelLayer) {
         EndLevelLayer::goEdit();
     }
 };
+
+// cfg slicedrop: the game's uid counter is set before each object a slice copy builds (level_slice.hpp dropBefore / dropAfter, mod/slice_uid.hpp). The
+// call is on GameObject::objectFromVector (0x19d1e0 on 2.2081), which PlayLayer::processCreateObjectsFromSetup makes once per string object, in string
+// order; the companions the game builds behind an object come after it, in addObject. With the option off the hook does nothing but call through.
+namespace {
+template <class Orig>
+GameObject* sliceDropBuild(std::vector<std::string>& propValues, std::vector<void*>& propIsPresent, GJBaseGameLayer* gameLayer, bool lowDetail, Orig orig) {
+    int* ctr = nullptr;
+    std::uint32_t* sd = nullptr;
+    int mode = 0;
+    if (g_cfg.sliceDrop && propValues.size() > 1 && propIsPresent.size() > 1 && propIsPresent[1]) {
+        ctr = sliceuid::counter();
+        sd = sliceuid::seed();
+        if (ctr) mode = levelslice::dropBefore(gameLayer, atoi(propValues[1].c_str()), ctr, sd);
+    }
+    GameObject* r = orig(propValues, propIsPresent, gameLayer, lowDetail);
+    if (ctr) levelslice::dropAfter(ctr, sd, mode);
+    return r;
+}
+}  // namespace
+
+#ifdef GEODE_IS_WINDOWS
+class $modify(SliceUidObject, GameObject) {
+    GDSOLVER_HOOK_GUARD()
+    static GameObject* objectFromVector(std::vector<std::string>& propValues, std::vector<void*>& propIsPresent, GJBaseGameLayer* gameLayer, bool lowDetail) {
+        return sliceDropBuild(propValues, propIsPresent, gameLayer, lowDetail, [](auto& v, auto& p, auto* l, bool d) { return GameObject::objectFromVector(v, p, l, d); });
+    }
+};
+#elif defined(GEODE_IS_ANDROID64)
+// android64: the bindings have no address for objectFromVector, so the hook is made by the address found in libcocos2dcpp.so (gd_offsets.hpp), and only when the
+// library's code is the one the addresses were found in (sliceuid::androidCodeOk, which logs why when it is not). The original is the function itself, called
+// through the same address (Geode's Mod::hook: no trampoline).
+namespace {
+using OfvFn = GameObject* (*)(std::vector<std::string>&, std::vector<void*>&, GJBaseGameLayer*, bool);
+GameObject* sliceUidObjectFromVectorAndroid(std::vector<std::string>& propValues, std::vector<void*>& propIsPresent, GJBaseGameLayer* gameLayer, bool lowDetail) {
+    auto orig = reinterpret_cast<OfvFn>(geode::base::get() + gdoff::kAndObjectFromVectorRva);
+    return sliceDropBuild(propValues, propIsPresent, gameLayer, lowDetail, orig);
+}
+}  // namespace
+$execute {
+    if (!sliceuid::androidCodeOk()) return;
+    auto res = Mod::get()->hook(reinterpret_cast<void*>(geode::base::get() + gdoff::kAndObjectFromVectorRva), &sliceUidObjectFromVectorAndroid,
+                                "GameObject::objectFromVector (slicedrop)");
+    if (res.isErr()) {
+        sliceuid::androidOff();
+        log::warn("slicedrop: hooking GameObject::objectFromVector failed: {} (the slice keeps its placeholders)", res.unwrapErr());
+    }
+}
+#endif

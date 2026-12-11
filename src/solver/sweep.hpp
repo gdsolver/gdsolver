@@ -55,6 +55,13 @@ inline int g_p2 = 0;                           // calls for the second player, c
 inline int g_calls = 0;                        // a denominator for a zero -- see touchseed::g_calls
 inline void reset() { g_first.clear(); g_p2 = 0; g_calls = 0; }
 }
+// cfg touchenteredeffect (off): the first tick GD's EffectGameObject::triggerObject ran for each trigger uid in the attempt (p1's attempt, the hook of trigfire.csv). touchfire's date is
+// the first playerTouchedTrigger call, the tick the player's rect overlapped the box; the trigger's EFFECT can start later (a custom level: two touch Moves, touchfire 29102 / 29144, triggerObject
+// 29150 / 29152 -- the group they move starts to move at 29150), and an anchor that is told the earlier date starts the Move ahead of the game. Recorded only with the cfg.
+namespace effectfire {
+inline std::unordered_map<int, int> g_first;   // trigger uid -> tick of the first triggerObject call
+inline void reset() { g_first.clear(); }
+}
 // ...and the same question for GRAVITY PORTALS, which have the same hole:
 // State::portalLatch accumulates over the run, so a state handed to dp's
 // --start begins with an empty mask and believes every portal the run has

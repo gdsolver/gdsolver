@@ -181,7 +181,7 @@ inline void updateBars(cocos2d::CCNode* parent, bool show, float& y) {
         return;
     s_last = now;
     float len = 0.f;
-    if (auto* pl = PlayLayer::get()) len = pl->m_levelLength;
+    if (auto* pl = PlayLayer::get()) len = levelslice::displayLength(pl);   // the original level's length while a piece is flown (level_slice.hpp)
     const double lvl = (len > 1.f) ? (double)len : 0.0;
     const double lf = lvl > 0.0 ? (double)g_hudVerifiedX / lvl : 0.0;
     // the model's deepest plan, past the verified point: the part of the level that is planned and not yet confirmed

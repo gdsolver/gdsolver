@@ -2,6 +2,7 @@
 // Per-session state reset, plan_in.txt input loader, inject=/stopat= extras.
 #include "mod/speedgate.hpp"
 #include "mod/plan_edges.hpp"
+#include "mod/human_veto.hpp"
 
 namespace p1 {
 
@@ -114,6 +115,7 @@ inline void resetSessionState() {
     // is the same shape as the recording leak that hid under a green 22/22.
     touchseed::reset();
     touchfire::reset();
+    effectfire::reset();
     portalseed::reset();
     padseed::reset();
     ringseed::reset();
@@ -215,14 +217,32 @@ inline std::string currentPlatform() {
     return "other";
 #endif
 }
-inline std::string currentPlanHeader() { return planHeader(currentPlatform(), std::to_string((long long)GEODE_COMP_GD_VERSION), Mod::get()->getVersion().toVString()); }
+// A plan solved with a person's veto boxes in force says so (`humanveto=<calls>`): it is not a cold result, and every reader of a plan skips the words it does not know.
+inline std::string currentPlanHeader() {
+    return planHeader(currentPlatform(), std::to_string((long long)GEODE_COMP_GD_VERSION), Mod::get()->getVersion().toVString())
+           + (humanveto::calls > 0 ? " humanveto=" + std::to_string(humanveto::calls) : std::string());
+}
 // initialMask: the buttons held at the first line of the file. A solver's tail is the buttons held from each tick, starting from the state the anchor left, so
 // its first line is read against that state: a tail that begins by releasing player 2's button, which the anchor holds, is a release only if the reader knows the button
 // is down. Read against 0 the release was no edge, and the tail's later press became a press of a button still held.
+// `# human=<from>..<to>[,<from>..<to>...]`: the ticks of a plan a person played (a takeover that went back to the solver, takeover_solve.hpp). A comment to every older reader. The last file
+// read says so here; a Replay warns about it (uiConfigureSession).
+inline std::vector<std::pair<long long, long long>> g_planHuman;
+inline long long g_planHumanVeto = 0;   // the `humanveto=<calls>` word of the last plan file's header (currentPlanHeader): solved with a person's veto boxes in force
+inline void appendHumanLine(const std::string& path, const std::vector<std::pair<long long, long long>>& ranges) {
+    if (ranges.empty()) return;
+    std::ofstream f(path, std::ios::app);
+    if (!f) return;
+    f << "# human=";
+    for (size_t i = 0; i < ranges.size(); ++i) f << (i ? "," : "") << ranges[i].first << ".." << ranges[i].second;
+    f << "\n";
+}
 inline bool loadInputsFile(const std::string& path, std::vector<InputCmd>& out, bool keepPrelude = false, int initialMask = 0) {
     std::ifstream f(path);
     if (!f) return false;
     out.clear();
+    g_planHuman.clear();
+    g_planHumanVeto = 0;
     std::vector<PreludeAttempt> blocks;   // only when the file has attempt= lines
     std::string line;
     bool first = true;
@@ -238,9 +258,22 @@ inline bool loadInputsFile(const std::string& path, std::vector<InputCmd>& out, 
                 line.erase(0, 3);
         }
         if (line.rfind("# platform=", 0) == 0) {   // where the plan was solved: another platform draws other rand() numbers (the camera shake), so say so once and replay it anyway
+            const size_t hv = line.find(" humanveto=");
+            if (hv != std::string::npos) g_planHumanVeto = atoll(line.c_str() + hv + 11);
             std::string pl, gdv, mv;
             if (parsePlanHeader(line, pl, gdv, mv) && pl != currentPlatform())
                 warnPlan("plan: " + path + " was solved on " + pl + " (gd=" + gdv + ", mod=" + mv + ") and this is " + currentPlatform() + ": the camera shake and anything else that draws from the C library's rand() differ, so the replay may leave the line it was solved on (replayed anyway)");
+            continue;
+        }
+        if (line.rfind("# human=", 0) == 0) {
+            const char* q = line.c_str() + 8;
+            long long a = 0, b = 0;
+            int n = 0;
+            while (sscanf(q, "%lld..%lld%n", &a, &b, &n) == 2) {
+                g_planHuman.push_back({a, b});
+                q += n;
+                if (*q == ',') ++q;
+            }
             continue;
         }
         if (line.rfind("attempt=", 0) == 0) {
@@ -294,10 +327,11 @@ inline bool writeInputsFile(const std::string& path, const std::vector<InputCmd>
 // An attempt sequence out: the prelude blocks, then the clearing one, each as `attempt=<N>`, an optional
 // `until=<tick>`, and its inputs. `lineage` is written as a comment next to each block (the start state's id).
 inline bool writeAttemptSequence(const std::string& path, const std::vector<PreludeAttempt>& prelude,
-                                 const std::vector<InputCmd>& clearing, const std::string& lineage = "") {
+                                 const std::vector<InputCmd>& clearing, const std::string& lineage = "", const std::string& note = "") {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return false;
     f << currentPlanHeader() << "\n";
+    if (!note.empty()) f << "# " << note << "\n";
     int n = 0;
     auto block = [&](const std::vector<InputCmd>& in, long long until) {
         f << "attempt=" << ++n << "\n";

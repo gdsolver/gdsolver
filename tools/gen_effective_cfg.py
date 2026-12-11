@@ -46,6 +46,7 @@ UNRESOLVED = {
     "regionbox": "four floats into itermap::g_regionBox (print only, cfg regionat)",
     "batchlog": "two ticks into itermap::g_batchFrom / g_batchTo (print only)",
     "objwatch": "a uid list into itermap::g_objWatch (print only)",
+    "testtakeover": "turns on the mod setting takeover-in-solve (a test hook, takeover_solve.hpp): nothing in g_cfg",
     "planfile": "a plan file (plan_io.hpp loadInputsFile): its last block into g_cfg.inputs, the earlier blocks into g_prelude",
 }
 # Keys that share one branch with others (`key == "a" || key == "b"`, the parser is at MSVC's
@@ -61,6 +62,7 @@ SHARED = {
     "histseed2": ["g_cfg.histSeed2"],
     "dparg": ["g_cfg.dpArgs"],
     "trigshadow": ["g_cfg.trigShadow"],
+    "dpkeyframes": ["g_cfg.dpKeyframes"],
     "histslope2": ["g_cfg.histSlope2"],
     "histctrl": ["g_cfg.histCtrl"],
     "everpayload": ["g_cfg.everPayload"],
@@ -75,7 +77,6 @@ SHARED = {
     "dppin": ["g_cfg.dpPin"],
     "dptap": ["g_cfg.dpTap"],
     "dpswitch": ["g_cfg.dpSwitch"],
-    "dpincanchor": ["g_cfg.dpIncAnchor"],
     "dprlbound": ["g_cfg.dpRlBound"],
     "dprlspread0": ["g_cfg.dpRlSpread0"],
     "dpstatecross": ["g_cfg.dpStateCross"],

@@ -1032,11 +1032,23 @@ struct FrameIn {
     long long t = 0;                              // the tick on screen
     long long a = 0, z = 0;                       // the stretch the bar spans
     float W = 0.f, H = 0.f;                       // the panel's size
+    // cfg humanveto: the person's view and boxes. zoom 1 is the panel's own width of 640 world units; `freeView` takes the camera off the
+    // player and puts the world point (freeCx, freeCy) in the middle of the panel.
+    float zoom = 1.f;
+    bool freeView = false;
+    float freeCx = 0.f, freeCy = 0.f;
+    struct VBox { float x0, x1, y0, y1; };
+    const std::vector<VBox>* humanBoxes = nullptr;    // the boxes the person put down (red)
+    const std::vector<VBox>* phantomBoxes = nullptr;  // the loop's own vetoes (orange), never edited here
+    bool dragBox = false;                             // a box being drawn: its corners in panel units
+    float dragX0 = 0.f, dragY0 = 0.f, dragX1 = 0.f, dragY1 = 0.f;
 };
 
 struct Camera {
     float y = 0.f;                                // eased toward the player's y
     bool on = false;
+    View view;                                    // the view the last frame was drawn with (the mouse turns a pointer into a world point with it)
+    bool viewValid = false;
 };
 
 // The panel for one tick: backdrop, level, moving parts, GD's path, the corrections, the player, the bar. Returns the
@@ -1060,7 +1072,7 @@ inline std::string buildFrame(Scene& S, const FrameIn& in, Camera& cam) {
     const Box clip{0.f, 0.f, W, H};
 
     // the camera: x on the player (a third of the way in, so the road ahead shows), y eased to it
-    const float scale = W / 640.f;
+    const float scale = (W / 640.f) * std::max(0.05f, in.zoom);
     View v;
     v.scale = scale;
     v.px = W * 0.34f;
@@ -1073,6 +1085,14 @@ inline std::string buildFrame(Scene& S, const FrameIn& in, Camera& cam) {
         cam.y = std::max(f->y - lim, std::min(f->y + lim, cam.y));
     }
     v.cy = cam.y;
+    if (in.freeView) {                                // the person's own view: a world point in the middle, the player left where he is
+        v.px = W * 0.5f;
+        v.py = H * 0.5f;
+        v.cx = in.freeCx;
+        v.cy = in.freeCy;
+    }
+    cam.view = v;
+    cam.viewValid = true;
 
     // the level, then the moving parts
     const bool haveMovers = in.movers && in.moverOf && in.moverOf->size() == L.objs.size();
@@ -1091,6 +1111,23 @@ inline std::string buildFrame(Scene& S, const FrameIn& in, Camera& cam) {
         }
     }
 
+    // the vetoes: the loop's own (orange) and the person's (red), as boxes of the world; a box with no y bound runs the whole height
+    {
+        auto clampW = [](float a) { return std::max(-1.0e6f, std::min(1.0e6f, a)); };
+        auto drawBoxes = [&](const std::vector<FrameIn::VBox>* bx, Color fill, Color line) {
+            if (!bx) return;
+            for (const FrameIn::VBox& b : *bx) {
+                const float x0 = v.X(clampW(b.x0)), x1 = v.X(clampW(b.x1)), y0 = v.Y(clampW(b.y0)), y1 = v.Y(clampW(b.y1));
+                if (x1 < 0.f || x0 > W || y1 < 0.f || y0 > H) continue;
+                S.rect(x0, y0, x1, y1, fill);
+                S.seg(x0, y0, x1, y0, 0.4f, line); S.seg(x1, y0, x1, y1, 0.4f, line);
+                S.seg(x1, y1, x0, y1, 0.4f, line); S.seg(x0, y1, x0, y0, 0.4f, line);
+            }
+        };
+        drawBoxes(in.phantomBoxes, Color{1.f, 0.62f, 0.12f, 0.20f}, Color{1.f, 0.62f, 0.12f, 0.85f});
+        drawBoxes(in.humanBoxes, Color{1.f, 0.2f, 0.2f, 0.30f}, Color{1.f, 0.3f, 0.3f, 0.95f});
+    }
+
     // GD's path and, ringed as it passes, the points where the model was wrong
     drawPath(S, v, tr, in.t);
     if (in.ghosts) drawGhosts(S, v, *in.ghosts, in.focus, in.t);
@@ -1106,6 +1143,13 @@ inline std::string buildFrame(Scene& S, const FrameIn& in, Camera& cam) {
             S.circle(v.X(k.x), v.Y(k.y), 14.f * scale + 2.f, Color{}, 0.5f, k.kill ? pal::killMark(a01) : pal::mark(a01));
         }
     drawPlayer(S, v, *f, tr.at(in.t - 1), tr.at(in.t + 1), f->model ? pal::model() : pal::gd(), true);
+    if (in.dragBox) {                                  // the box being drawn
+        const float x0 = std::min(in.dragX0, in.dragX1), x1 = std::max(in.dragX0, in.dragX1);
+        const float y0 = std::min(in.dragY0, in.dragY1), y1 = std::max(in.dragY0, in.dragY1);
+        const Color c{1.f, 1.f, 1.f, 0.9f};
+        S.rect(x0, y0, x1, y1, Color{1.f, 1.f, 1.f, 0.12f});
+        S.seg(x0, y0, x1, y0, 0.4f, c); S.seg(x1, y0, x1, y1, 0.4f, c); S.seg(x1, y1, x0, y1, 0.4f, c); S.seg(x0, y1, x0, y0, 0.4f, c);
+    }
 
     // the bar along the bottom: where in the stretch, and where the corrections are
     {

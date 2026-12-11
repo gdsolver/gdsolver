@@ -346,7 +346,7 @@ inline void cleared(long long tick, float x) {
 
 // The end key. Outside a takeover session the key is not polled.
 inline void endByKey() {
-    if (g_done || !g_started || g_sessionOver) return;
+    if (g_done || !g_started || g_sessionOver) { log::info("takeover: the end key does nothing: done={} started={} sessionOver={}", g_done, g_started, g_sessionOver); return; }
     if (g_live) {
         auto* pl = PlayLayer::get();
         const float x = (pl && pl->m_player1) ? pl->m_player1->getPositionX() : -1.f;
@@ -366,11 +366,13 @@ inline void endByKey() {
 // update calls, as at a fixed point. Only before the mode has begun, in a plain replay.
 inline void takeNow(const char* by) {
     if (!keyOnly() || !g_started || g_sessionOver || g_live || g_done) {
+        log::info("takeover: {} ignored: keyOnly={} started={} sessionOver={} live={} done={}", by, keyOnly(), g_started, g_sessionOver, g_live, g_done);
         writeResult(std::string("takeover: ") + by + " ignored - only an armed replay (cfg takeoverkey) "
                     "that has not been taken over yet can be");
         return;
     }
     if (g_cfg.dpSolve || g_serveMode) {
+        log::info("takeover: {} ignored: a solve owns the level (dpSolve={} serveMode={})", by, g_cfg.dpSolve, g_serveMode);
         writeResult(std::string("takeover: ") + by + " ignored - a solve owns the level");
         return;
     }
@@ -384,6 +386,18 @@ inline void takeNow(const char* by) {
 // is put back whole and practice mode is switched off -- leaving it restarts the level -- so the
 // replay plays from the start and the takeover key takes the input over again, anywhere. Returns
 // true when it did. At a fixed point the key stays off (the point is the checkpoint).
+// GD answers a reset with a restore of the newest checkpoint it holds, and the takeover puts its own in GD's array (a person's start point is one). A reset that has to start the replay over
+// (F7) must therefore find the array empty: left in, the replay of a takeover begun late flew from that point with the plan's tick 0 (it died at tick 33 on the old spot, and the death effects of
+// the person's run were drawn over it).
+inline void dropGdCheckpoints(PlayLayer* pl) {
+    // ...and the reset itself must be a real one: the takeover's restore counts as the layer's last reset (cfg singlereset), so an F7 in the wait that follows a restore (a person's death, then F7 at once) was
+    // skipped as "no physics since the last one" and the replay started over from the restored point (measured: it died at tick 33-41 on the person's death spot).
+    g_resetMarkLayer = nullptr;
+    if (!pl || !pl->m_checkpointArray) return;
+    int n = 0;
+    while (pl->m_checkpointArray->count() > 0 && n < 10000) { pl->removeCheckpoint(false); ++n; }
+    if (n) line("the checkpoints the takeover put in GD's array are dropped for a restart from the start (" + std::to_string(n) + ")");
+}
 inline bool resetByReplayKey() {
     if (!keyOnly() || !g_live || g_done || !g_started || g_sessionOver) return false;
     auto* pl = PlayLayer::get();
@@ -409,6 +423,7 @@ inline bool resetByReplayKey() {
     g_dir.clear();
     g_written = false;
     g_endWhy.clear();
+    dropGdCheckpoints(pl);
     if (pl->m_isPracticeMode) pl->togglePracticeMode(false);
     return true;
 }
@@ -417,6 +432,7 @@ inline bool resetByReplayKey() {
 // input here; once a person plays (or at a fixed point's mode) it is the end key, as it was.
 inline void keyPressed() {
     if (keyOnly() && !g_live && !g_done) takeNow("the key");
+    else if (g_live && g_fromSolve && g_takeToSolverHook) g_takeToSolverHook(true);   // a takeover that came from a Solve: the key hands the plan so far back to the solver
     else endByKey();
 }
 
@@ -439,12 +455,13 @@ inline std::string hudText() {
         char miss[48] = "";
         if (g_missed) snprintf(miss, sizeof(miss), "\nRESTORE MISSED %d time(s) - see summary", g_missed);
         const long long at = g_cps.empty() ? g_T : g_cps.back().tick;
+        const std::string endTxt = g_fromSolve ? std::string("   hands the plan so far back to the solver   F7 replay   F9 abandon") : std::string("   end the takeover");
         snprintf(b, sizeof(b),
                  "HUMAN INPUT from t=%lld   attempt %d   deaths %d%s\n"
                  "checkpoints %zu (strict; back to t=%lld)   Z place   X remove (the start stays)\n"
-                 "%s   end the takeover   -   nothing is recorded%s",
+                 "%s%s   -   nothing is recorded%s",
                  g_T, g_attemptNo, g_deaths, wait, g_cps.size(), at,
-                 keyName(Key::TakeoverEnd).c_str(), miss);
+                 keyName(Key::TakeoverEnd).c_str(), endTxt.c_str(), miss);
     } else if (g_done) {
         snprintf(b, sizeof(b), "TAKEOVER over (%s)", g_endWhy.c_str());
     } else if (g_cfg.takeoverAt >= 0) {

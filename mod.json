@@ -6,7 +6,7 @@
 	},
 	"id": "gdsolver.solver",
 	"name": "GD Solver",
-	"version": "v0.9.0",
+	"version": "v0.10.0-beta.10",
 	"developers": ["gdsolver"],
 	"description": "Automatically finds an input sequence that clears a level, with the game itself as the verifier.",
 	"tags": ["gameplay", "utility", "offline", "cheat"],
@@ -44,11 +44,37 @@
 			"default": "DP",
 			"one-of": ["DP", "Beam", "Monte Carlo"]
 		},
+		"solve-veto-boxes": {
+			"type": "bool",
+			"name": "Veto boxes (debugging, Windows)",
+			"description": "On: during a Solve the replay panel lets you put down boxes the search keeps out of (hold the veto key and drag in the panel; hold it and click inside a box to take it away). The boxes are kept in a file next to the solver's data and a run that used one is marked as not a cold result. Off (default): no boxes, the panel is only watched; zooming and moving the picture (wheel, drag) works either way.",
+			"default": false,
+			"platforms": ["win"]
+		},
 		"replay-fixed-step": {
 			"type": "bool",
 			"name": "Fixed replay step",
 			"description": "On: a Replay is advanced in fixed steps of 1/60 s, so it no longer depends on the length of the frames; on a monitor faster than 60 Hz the motion looks like 60 fps. Off (default): the replay runs on the game's own frame time, as it does without the mod.",
 			"default": false
+		},
+		"check-updates": {
+			"type": "bool",
+			"name": "Check for updates",
+			"description": "On (default): when the game starts, ask GitHub once whether a newer release exists; the play menu then offers an Update button. Nothing is downloaded or replaced without pressing it. Off: nothing is sent.",
+			"default": true
+		},
+		"test-channel": {
+			"type": "bool",
+			"name": "Receive test builds",
+			"description": "Off (default): updates come from the latest full release only. On: the update check reads the project's fixed test pre-release instead, and offers its file whenever it differs from the one in use. For people trying a build before it is released.",
+			"default": false
+		},
+		"update-flip": {
+			"type": "bool",
+			"name": "Update installed (leave as is)",
+			"description": "Flipped by the updater after it has put a new version in place, so that Geode shows its own restart notice. There is nothing to set here.",
+			"default": false,
+			"requires-restart": true
 		},
 		"key-overlay": {
 			"type": "keybind",
@@ -102,12 +128,14 @@
 		"key-faster": {
 			"type": "keybind",
 			"name": "Spectating speed up",
-			"default": "Up"
+			"description": "One notch faster (0.1x ... 16x). Works while you play a takeover too: only the pace of the frames changes, never the physics tick. PageUp: the Up arrow is the jump key of the game.",
+			"default": "PageUp"
 		},
 		"key-slower": {
 			"type": "keybind",
 			"name": "Spectating speed down",
-			"default": "Down"
+			"description": "One notch slower (down to 0.1x).",
+			"default": "PageDown"
 		},
 		"key-seek-back": {
 			"type": "keybind",
@@ -127,11 +155,29 @@
 			"description": "Debugging: ends a takeover session started with cfg takeover= and closes its records.",
 			"default": "F8"
 		},
+		"takeover-in-solve": {
+			"type": "bool",
+			"name": "Take over a running solve",
+			"description": "Off by default. With it on, the takeover key (F8, setting key-takeover-end) pressed while a solve started from the play menu is running leaves the solve and replays the plan it has verified, on the real level. The key then takes the input over wherever you want it. Nothing is recorded while you play.",
+			"default": false
+		},
 		"key-replaypanel": {
 			"type": "keybind",
 			"name": "The replay panel",
 			"description": "Shows GD's own record of the deepest verified attempt in the free corner of the screen, on and off.",
 			"default": "Tab"
+		},
+		"key-veto": {
+			"type": "keybind",
+			"name": "Veto (replay panel)",
+			"description": "With cfg humanveto on: hold this key and drag in the replay panel to put down a box the search keeps out of; hold it and click inside a box to take it away. Windows only.",
+			"default": "V"
+		},
+		"key-panelfollow": {
+			"type": "keybind",
+			"name": "Replay panel: follow the player",
+			"description": "Puts the replay panel back on the player at its normal zoom after it was zoomed or moved with the mouse.",
+			"default": "F"
 		}
 	}
 }

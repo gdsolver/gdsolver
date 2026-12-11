@@ -351,8 +351,6 @@ inline double g_startP2dx = 0.0;
 // frame). --no-tppush is the off arm, where only lv22's gravity-switching 747 gets its exit vy
 // (the fixed +18 in the portal pass).
 inline bool g_tpPush = true;
-// --moverextendvel (default off): the FALLBACK hypothesis of the same tail, terminal velocity with no cap and no Move data behind it. --moverextend is the Move-data form: it needs one of the object's own linear Moves with exactly that step and goes on only for the Move's remaining duration.
-inline bool g_moverExtendVel = false;
 inline constexpr int kRecEndExtendTicks = 2;
 // --touchoff: a touch-triggered trigger does not fire while an x-crossing Toggle has switched off
 // a group it sits in (step.hpp markTouched, TouchTrig::ownTog). GD (2.2081): toggleGroup
@@ -363,7 +361,7 @@ inline constexpr int kRecEndExtendTicks = 2;
 // on at x=2,535, so the player crosses them on the way right without effect and sets them off on
 // the way back. On by default; --no-touchoff is the off arm.
 inline bool g_touchOwnOff = true;
-// --tapdisarm (default on since 2026-10): an x-crossing trigger that a box's chain has switched off before the player crosses
+// --tapdisarm (always on, folded; on since 2026-10): an x-crossing trigger that a box's chain has switched off before the player crosses
 // it does not fire (dynamics.hpp autoDisarmed), and a Toggle's target group is not walked for the triggers it
 // holds (triggers.hpp, the box chain). GD (2.2081): checkSpawnObjects (0x21a8f0) walks the x-sorted triggers
 // with a cursor and calls triggerObject only for an object whose +0x28e (toggleGroup's "switched off") is
@@ -372,7 +370,6 @@ inline bool g_touchOwnOff = true;
 // through toggleGroupTriggered, which spawns the group as well. A custom level: a press past the Tap at x
 // 37,200 spawns a Toggle that switches off the group holding the rig's 60-degree Rotate and the Toggle that
 // brings its spikes in, and GD's cube passes where the model's met the spikes.
-inline bool g_tapDisarm = true;
 // --touchvisited (off): loadTouchTriggers' spawn-chain walk skips an item whose whole state (group, offset, duration, lock, remap, ...) it has already walked, so a group that holds
 // the trigger that targets it ends the walk instead of running it to the 4096-step bound (guardHit: lv22 uid 1192 / group 36 cycles between two states). Off = the bound as it was.
 inline bool g_touchVisited = false;
@@ -398,8 +395,6 @@ inline bool g_worldMergeCheck = false;
 // --prevown (off): prepareGroup builds the previous place of a group's movers (the pass at t-1) for every group, also one whose key is the one the Dynamics placed last, so that what a group's tick
 // is does not hang on which group was placed before it (model.hpp; the step before preparing groups in parallel). A tick that is not the Dynamics' own or the next one keeps the old carry.
 inline bool g_prevOwn = false;
-// --lockxtick (off): a lock's held x written on a tick is read by that same group build only; another build of the tick reads the value before the tick (dynamics.hpp AutoTrig::lockRead)
-inline bool g_lockXTick = false;
 // --replaykeep (on by default since 2026-12-01, T221; --no-replaykeep is the other arm): the parentless timeline replayed for a ladder's first search is kept for the later searches of the same ladder, which run the same inputs (trigshadow_live.hpp freshTimeline).
 // --replaykeepcheck: replay anyway at such a reuse and compare with the kept one. g_ladderSerial names the ladder in progress (0: none); it is no setting and no reset clears it.
 inline bool g_replayKeep = true, g_replayKeepCheck = false;
@@ -407,6 +402,38 @@ inline long long g_ladderSerial = 0, g_ladderSerials = 0;
 // --supview (off): each group's turn in the search installs a view of its own timeline for its reads (trigshadow_live.hpp ViewScope): the same values by another road
 inline bool g_supView = false;
 inline bool g_groupPar = true;
+// --padrotsup (default off, T276): a pad that the level loaded unturned (Obj::oriented 0, rot 0) and that a supplied group's Rotate turns is a turned box in the shadow's world, at the timeline's angle (as an
+// oriented pad already is), with its own halves as the unturned box. Without it the supply writes the angle only for a pad that was oriented as loaded, so the pad of a custom level (turned 1.5-2.3 degrees by
+// Rotates of its group) stayed a flat 25 x 4 rect while the game's rect is 25.15 x 5.05 at t4450 (measured with the mod's watchuid hook): its top 0.36 px higher, the tick the cube touches it one earlier.
+inline bool g_padRotSup = false;
+// --portalrotsup (default off, T273): the same for a PORTAL that the level loaded at a right-angle turn (rot -90, so Obj::oriented 0 and the bound 75 x 25 is the turned 25 x 75 box) and that a supplied group's Rotate turns off the right angle. The game's
+// rect of such a gravity portal (uid of a custom level, Rotate 1346 from t=4,080: bound 76.8 x 31.0, 78.0 x 36.7, 78.8 x 42.2 ... at rot -94.7, -99.3, -103.8) grows while the model's stayed the 75 x 25 bound, so the body's overlap came a tick late (t=4,083, GD t=4,082).
+// The box is the sprite's own halves (the objrects w0 / h0 times the scales) at the timeline's angle, placed as --padrotsup places a pad.
+inline bool g_portalRotSup = false;
+// --rotspawntouch (default off, T273): a spawn-triggered Rotate Gameplay (2899 / 2900) that only TOUCH-triggered Spawn triggers target is not on the crossing queue: GD fires it when a Spawn box is touched, never at its x. A custom level's
+// channel-4 Rotate (x 7,275, four touch Spawn boxes spawn its group) stays untouched by this flight: GD's active channel stays 0 and its Teleport trigger of channel 0 fires at x 9,630, while the model turned the channel at the crossing and the
+// Teleport never fired (t=7,322; the model fell on to its death at t=7,504). With the flag such an entry is left off the crossing walk and fires on the touch of one of those boxes, as an entry only a Toggle Orb spawns does (rotSpawnOnly).
+inline bool g_rotSpawnTouch = false;
+// --orbrotsup (default off, T267): a ring the recording turns (Obj::rotTurned) and the shadow places is a box at the TIMELINE's angle in the shadow's world: its bound is the unturned box (ohw / ohh) at that angle, not
+// the recording's bound. A ring that a click of the recording's flight turns (Event -> Spawn -> Rotate) stays its loaded size in a plan that does not click it; the recording's rows hold the bound of the turned one (a
+// custom level: 36 x 36 as loaded, 50.9 x 50.9 turned 44 degrees), so the model fired it from 45.7 px away where the game's ring, unturned, does not fire.
+inline bool g_orbRotSup = false;
+// --supplyrings (default off): a toggle ring (id 1594) that a plain Move / Rotate trigger moves through its group is a mover of the trigger shadow's world, placed by the supply. The model keeps such rings as touch
+// boxes (followed by the moved object next to them), not as dynamic objects, so without the flag the shadow body's ring stands where the level loaded it: the body never presses a ring that the game moved into its
+// way, the touch never reaches the shadow, and the chain that ring starts (a group's Rotate or Move) is never run.
+inline bool g_supplyRings = false;
+// --reccollchain (default off): an object that an x-crossing controller moves AND that a chain started by a Collision trigger (id 1815) also moves is read from its recording rows, not from the closed form that
+// the loader builds from the x-crossing controller alone. The shadow does not run a Collision trigger without --collevent (and its collblocks.txt), so neither the closed form nor the supply knows the chain's moves;
+// the recording holds them. Without the flag the closed form keeps the object (a recording's re-timing can put an object a few px off), and it stands where the chain would have left it only by luck.
+inline bool g_recCollChain = false;
+// --orbchainonrec (default off): the objects that a chain started by a toggle ring (1594) switches (the ring's group -> a spawn-triggered Toggle -> its target group) take the trigger shadow's on / off when the ring is one the
+// shadow places (--supplyrings: a plain Move / Rotate moves it), as the objects of any other Toggle do. Without the flag every object of a group a toggle ring reaches keeps the recording's on / off (loadToggleControlled): the recording
+// is the one flight's, and it holds the ring's click only if that flight clicked it, so a plan that takes another way is judged with the other flight's switches.
+inline bool g_orbChainOnRec = false;
+// --behindorb (default off): a toggle ring (1594) whose box lies behind the anchor is decided by the call's --touchseed (the boxes the flight had entered by then, each with its tick): in the seed = entered (the shadow takes the click
+// as its Event, as the seed gives it), not in the seed = not entered. Without the flag a toggle ring behind the anchor is never decidable (it is pressed, not touched), so a group its chain moves is dropped from the supply
+// (trigsupply: 'a touch trigger behind the anchor gates the trigger that moves it') and the model keeps the group where the level loaded it, though the game has it turned or moved.
+inline bool g_behindOrb = false;
 inline bool g_groupParCheck = false;
 inline bool g_groupParBreak = false;
 // DP_WMNOCAM (env, a test only: --worldmergecheck's positive control): the memo does not compare the parents' camera states.
@@ -432,8 +459,7 @@ inline bool g_noColStatic = true;
 // (property 585) is set. No 2900 in official level 22 sets 585. On by default since 2026-10-06;
 // --no-rotboost is the off arm.
 inline bool g_rotBoost = true;
-// --obbscale (on by default; --no-obbscale is the off arm): a portal or speed portal that is placed turned (oriented) and then SCALED by a Scale trigger is tested with its box scaled too. turnedBox redrew only the angle of an oriented box and kept the loaded halves (ohw / ohh), so a shrinking portal fired on the box it was placed with. a custom level t=24379: the robot portal uid 42639 (id 745, 34 x 86, rot 45) is shrunk by a Scale trigger from 84.9 to 75.7 (the bound's side, recorded by the rows); GD's oriented box (obb.txt corners scaled about the centre by the rect size over the loaded one) first meets the 10 x 10 wave at 24384 (depth 18.2), the loaded box at 24379 (0.55), and the model fired it at 24379, five ticks early.
-inline bool g_obbScale = true;
+// --obbscale (always on, folded): a portal or speed portal that is placed turned (oriented) and then SCALED by a Scale trigger is tested with its box scaled too. turnedBox redrew only the angle of an oriented box and kept the loaded halves (ohw / ohh), so a shrinking portal fired on the box it was placed with. a custom level t=24379: the robot portal uid 42639 (id 745, 34 x 86, rot 45) is shrunk by a Scale trigger from 84.9 to 75.7 (the bound's side, recorded by the rows); GD's oriented box (obb.txt corners scaled about the centre by the rect size over the loaded one) first meets the 10 x 10 wave at 24384 (depth 18.2), the loaded box at 24379 (0.55), and the model fired it at 24379, five ticks early.
 // --capholdclass (default off): the frontier cap's per-class stride (search_dp.hpp classOf) also splits on the new model's holding bits (ShadowLite::hold,
 // GD's m_holdingButtons[1..3]; 0 for a state the shadow did not step). Under --shadowstep the key keeps a parent's pressed and released children apart
 // (slKeyBits) even where the press changed nothing visible yet, and the layer lists them as pairs (kid 0, kid 1) in parent order; a stride of about 2 over
@@ -441,6 +467,12 @@ inline bool g_obbScale = true;
 // as wide (alive 68 against 34), and at cap 2000 the one line that survives later was thinned out at t=12448 (refwatch gate=cap); cap 8000 or
 // --no-shadowmini (removed) solved it. The two children are never merged or pruned here: they only take their own share of the cap.
 inline bool g_capHoldClass = false;
+// --capboxclass: the frontier cap's water-fill also separates states by WHICH off-switching touch boxes (TouchTrig::offSwitch with a non-empty offUids: a box that switches a group of trigger rows off) they have touched (g_touchOffMask). Without it a lineage that pressed an orb and stepped on both toggles is a small minority of one class, and the cap's stride thins it geometrically until none is left (a custom level: 126 such states at t4255 were 0 at t4291 while one of them lay on the human's own route to 0.00 px).
+inline bool g_capBoxClass = false;
+// --ringchainhop: the toggle-ring chain one hop further (triggers.hpp ringHopArmed). An x-crossing Toggle whose group an earlier x-crossing Toggle switches ON, where that earlier Toggle is itself switched off and armed only by a touch box, is armed only by that box too: the game does not fire it unless the box was touched. Without the flag only the first Toggle starts disarmed, and the one behind it fires at its crossing in every state (a custom level: Toggle X switches a hazard group on at x 18315 only for a lineage that touched the box at x 18105 -- the model fired it for all, and a lineage that never touched the box died on the hazard where the human's flight lives).
+inline bool g_ringChainHop = false;
+// --tprotkeepx: an x-crossing Teleport trigger that has a Rotate Gameplay (2900) at the same x keeps the player's x, whatever its Ignore-X says. A custom level pairs each teleport to a side room with a rotation at the same x; the one with Ignore-X off (target x 795, trigger x 21435) leaves GD's x continuous (the dump's x runs on to 21437.2 where the model set it to 795), where the four that have it on (and a lone one with it off and no rotation beside it: x moved 5,519) do as the flag says. One case: the rule is a candidate until a second one is measured.
+inline bool g_tpRotKeepX = false;
 // --capholdpair (default off): the frontier cap (search_dp.hpp) samples the released and the pressed child of one parent as ONE cell while the press has not
 // changed the body yet (same parent, y, vy, grounded, mode, size, flip, dual), and keeps or drops the two together, the way --heldcellcap does for the old
 // model's button; a layer can then hold up to twice the cap. Under --shadowstep about 98% of a capped air layer is such pairs (lv20 from the anchor at
@@ -460,9 +492,8 @@ inline bool g_shadowSupply = true;
 // shadowPlaceMovers), not the recording's held last row.
 inline bool g_supSizePastRec = false;
 inline std::atomic<long long> g_supSizePastRecPlaced{0};   // printed only
-// --dashringrot (off): a dash ring (type 37 / 38) the recording's rows turn takes the row's angle as its dash angle (Obj::rot) even where its recorded rect is not square (dynamics.hpp turnedBox
+// --dashringrot (always on, folded): a dash ring (type 37 / 38) the recording's rows turn takes the row's angle as its dash angle (Obj::rot) even where its recorded rect is not square (dynamics.hpp turnedBox
 // returns before it writes the angle for a non-square ORB). Only within the recording (a row at or before the tick); past its end the loaded angle stays.
-inline bool g_dashRingRot = true;   // --no-dashringrot is the off arm
 // --bigsecframe (off): the section test that decides whether a --bigsection collider (or a Follow Player Y group member) is out of the player's reach (step_shared.hpp followPassPlan, farCell) is made in the
 // game's own frame. In a turned frame (State::frame 1..3: the 2899 / 2900 rotate-gameplay sections) the player's place (K.x, s.y) and the objects' (cx, cy) are the model's turned frame while the filed y of a
 // collider (FollowRef::y0) is the level's own: the two were compared as if they were one frame, every big collider read as far and was parked (a custom level at t=21343, a saw of radius 128 the model flew through).
@@ -563,6 +594,20 @@ inline bool g_touchReArm = true;
 // --tracehold (default off, a diagnostic): the replay trace gains the columns jb, ps, rh, hd -- State::jumpBuf, pressSpent, ringHold, holdDead after the
 // step -- which the press / hold comparison against the game's own bytes (mod cfg hstrace=1) reads. Not an input to anything.
 inline bool g_traceHold = false;
+// --sametickedge (off; replay only, needs --sametick, which is on): a plan tick that releases and presses again while the button is held (a "refresh") hands the shadow's button phase both edges, the release and then
+// the press, as GD's handleButton does (btraw shows the two calls). Without the flag the shadow's head takes the level only, sees no edge, and a press that GD serves at once (pushButton's
+// updateJump(0) jump on a body that has just landed) is served a step later by the held button.
+inline bool g_sameTickEdge = false;
+// --taptrialshring (default off): --sametick's trial tick (cli.hpp, the shadow step of a copy of the state) decides whether a tap acts at all by the model's own marks of a fired ring (State::usedOrb / ringHold). A ring the model leaves out of its
+// ring memory (a spawn orb whose group spawns no Toggle, with Claim Touch) fires in the shadow all the same and is latched there (activatedByPlayer), so the tap was dropped and the orb stayed live: a custom level t=12,476, the tap fired GD's orb,
+// the press at 12,491 met no orb and jumped; the model dropped the tap, met the orb again at 12,491 and let it eat the press. With the flag a ring the trial's shadow block fired (the newest of its fired list) keeps the tap.
+inline bool g_tapTrialShRing = false;
+// --slopeofflag (default off): a recorded OFF row of a SLOPE (a Toggle's group, a Touch box) takes effect the tick after its row, as a recorded ON does for a solid / pad / portal (dynamics.hpp seek): the row is
+// written after the tick's trigger pass, which comes after the collisions, so the slope is still there for tick t's pass. A custom level t=12,253: a UFO slides on a ceiling slope, a touch Toggle's box reached in that
+// tick switches its group off, the row says off at 12,253 and GD's pass still held the body on the slope (vy -2.602, next tick -3.152); the model let go one tick early (vy -3.152).
+inline bool g_slopeOffLag = false;
+// the replay loop sets it for the one step whose effect tick is such a refresh (and clears it after); the shadow's head reads it. Not an input to the search.
+inline thread_local bool t_sameTickRefreshNow = false;
 // --hsshadow (default on since the jumpgate flip, --no-hsshadow for the off arm; an observer by itself): State::gdHS keeps GD's own press bytes -- H (m_jumpBuffered), S (m_stateRingJump), their mirrors Hm / Sm, the ring slots and
 // RF -- written ONLY by the table's writers (notes/pushbutton-state-table-2091-1027.md: a press, a release, a ring by its type, the jump arms, the ball's tap, the
 // UFO's flap, a spider's teleport, a dash stop) and read by nothing the physics does. With --tracehold it adds the columns gh, gs, ghm, gsm, gslot (after the step)
@@ -652,10 +697,12 @@ inline bool g_seedSlope2 = false;
 inline bool g_shadowDashAge = false;
 // --noplaceformula (on; --no-noplaceformula off; E9): for an object the trigger shadow places (formulaGoneFor, dynamics.hpp: a supply slot and no camera reader), the model places nothing from the old trigger formulas -- an object on the touch formula
 // (Dynamics::formula, 1 and --boxparts' 2) takes the recording's row at t (the --formularec read), and an autonomously controlled object outside the recording-driven branch (the closed form, and one with no recorded fire) keeps what seek() read from
-// the recording at t. Every other object keeps the formulas, and so does a whole level with a 2900 that turns the gameplay frame (cli.hpp) when --no-noplaceturned. The old chain's on / off (togEv) are as before.
+// the recording at t. Every other object keeps the formulas, a level whose 2900 turns the gameplay frame included (the supply places in the turned frame too: search_dp.hpp supplyPlaceMovers; the switch --noplaceturned of that is folded, removed_flags.txt). The old chain's on / off (togEv) are as before.
 inline bool g_noPlaceFormula = true;
-// --noplaceturned (on; --no-noplaceturned off; E9): --noplaceformula also on a level whose gameplay frame can turn (a 2900 with a frame of its own): the supply places the objects in the turned frame too (search_dp.hpp supplyPlaceMovers) and the level keeps the flag (cli.hpp). --no-noplaceturned: as before, the formulas stay on such a level.
-inline bool g_noPlaceTurned = true;
+// --xlockcover (on; --no-xlockcover is the off arm; E9 R4): a group a Move locked to the player's X acts on (supplyBoundary bnd 3) counts as covered by the supply in the --noplaceformula gate (trigshadow_live.hpp: covers()), like any other supplied group. With --no-xlockcover its uids are kept out (camBoundUids) and the formulas place them. Measured on 3 custom levels: the player's path and the objects' places are the same with and without it.
+inline bool g_xlockCover = true;
+// --camboundcover (off; E9 R4): the groups a camera X reader (a Move locked to the camera X, a screen Area Move along x) acts on count as covered by the supply -- the formula comes off -- when the camera model is certain for the whole level (unknownMinX none) and no Move locked to the camera Y acts on them (the model never knows the camera Y). A step whose camera is certain leaves them as the game does; a step it is not (a way back, a teleport, a touch) blinds them, which the section comparison counts.
+inline bool g_camBoundCover = false;
 // --p2gravboth (on by default since 2026-12-03; --no-p2gravboth is the off arm): a gravity trigger (id 2066) that names no player (objrects gpl 0: none of m_targetPlayer1 / m_targetPlayer2 / m_followCPP) writes BOTH bodies' m_gravityMod. [R] EffectGameObject::triggerObject (0x4a5f30, case 0x4a6e1c): with m_followCPP clear, +0x6a5 (player 2 only) clear writes player 1 and +0x6a4 (player 1 only) clear writes player 2, so both clear writes both. The loader queued only gpl&2 triggers for the shadow's second body, so after such a trigger player 2 kept the anchor's factor (a custom level: a dual mini cube 0.92 -> 1 at x=15735; player 2's vy step stayed 0.198 against GD's 0.215, its y apart by up to 2 px, a fixup on every transition).
 inline bool g_p2GravBoth = true;
 // --dualgravtouch (off): a Gravity trigger set off by TOUCH (id 2066, touch=1) is tested against player 1's body also while a dual is running, and its value reaches player 2's factor (+0xb8c) too, when --p2gravboth says the trigger writes both bodies.
@@ -664,6 +711,10 @@ inline bool g_p2GravBoth = true;
 inline bool g_dualGravTouch = false;
 // --dynposdump T[,T...] (observation only, default none; model.hpp dynPosDump): the ticks of a walk at which the moving objects of the group's windows are printed as the placement leaves them.
 inline std::vector<long long> g_dynPosDumpT;
+// --obbdump X0,X1 (observation only, default off; collide.hpp rotAskOverlap): while the player's x is in [X0, X1], every oriented-box question a rotated hazard is asked prints one `obbdump` line: the object's uid, the angle / bw / bh the box is built from, whether GD's own corners are held, the rect, and the corners of both boxes and the answer. It decides nothing.
+inline double g_obbDumpLo = 0.0, g_obbDumpHi = -1.0;
+// --scaledobb (default off; collide.hpp objObb): a rotated hazard's oriented box is solved from the rect and angle of the tick when the rect is well conditioned (|cos^2 - sin^2| > 0.05), instead of the size it was loaded at. A group's Scale shrinks (or grows) the hazard and the recording's rect follows it, the loaded size does not: in a custom level a hazard loaded at 56.9 x 250.1 and scaled to about 0.49 is asked as a 56.9 x 250.1 box turned 49 degrees and the model dies two ticks before the game, which asks the 27.9 x 121 box the rect solves to.
+inline bool g_scaledObb = false;
 // --ringlivesize (ON; --no-ringlivesize is the off arm): the shadow's world places a toggle ring (1594) a trigger moves at the recording's centre for the tick but at its LOAD-TIME size. The recording's rows carry the ring's own rect
 // (scaled by the group's Scale, 36 -> 37.2 on a custom level), and GD's hit test uses that: a held button entering the ring was fired by GD one tick before the load-size box reached the player (0.07 px of overlap), and the
 // ring never fired in the model. With the flag the ring is placed with its recorded half sizes.
@@ -672,9 +723,8 @@ inline bool g_ringLiveSize = true;
 // GD tests a turned object by its rect (the bound, as recorded) AND the two oriented boxes (collisionCheckObjects); the world kept the load angle (a right angle), so the second test never ran and the ring fired as soon as the bound
 // met the player (a custom level, rings turned -7 / 150 degrees by a Rotate: GD fires 5.2 px further in than the bound does, rig: 675 units, 63 -> 10 off).
 inline bool g_shadowRingObb = false;
-// --incuevents (ON; --no-incuevents is the off arm; speed only): a K1 slot whose controllers have not fired is active at the ticks around its recording's rows and across the gaps the seek interpolates, not across the whole stretch from
+// --incuevents (always on, folded; speed only): a K1 slot whose controllers have not fired is active at the ticks around its recording's rows and across the gaps the seek interpolates, not across the whole stretch from
 // its second row to its last (incAddSlot's u0 / u1). Between two rows far apart an unfired object holds its row's bytes, so a placement there writes what is already written.
-inline bool g_incUEvents = true;
 // --shadowareaxy0 (off): an Area Move with XY mode off runs in the shadow although its XY values are not 0. [R] 22091 GJBaseGameLayer::processAreaMoveGroupAction (base+0x22a4d0): with the Area's XY byte (+0x7c4) clear it reads only the distance and its
 // variance (instance +0x34 / +0x38), the angle or the centre -> object line (+0x788, faded under +0x78c): moveX / moveY and their variances (+0x44 .. +0x50) are read on the other branch only. (A custom level: an Area Move with moveY 60 and XY mode off kept its group on the recording.)
 inline bool g_shadowAreaXy0 = false;
@@ -686,6 +736,8 @@ inline bool g_shadowFollowTrig = true;
 // stream from 0 after it. That is the game under the mod's cfg rngearly / rngfix (both on by default); with either off the draws do not match. Not run on a level whose string has a draw the shadow does not make
 // (trigshadow_load.hpp countOtherDraws). Without it a Random's groups count as started by something the shadow does not run, and what they move is not covered.
 inline bool g_shadowRandom = false;
+// --shadowparticlenodraw (default off; only with --shadowrandom): a Spawn Particle (3608) whose centre group is one the game's tryGetObject answers without a draw does not make the trigger-LCG draw order uncovered. 22091 EffectGameObject::triggerObject case 0xe18 calls GJBaseGameLayer::tryGetObject (0x32c2b0) on its centre group (+0x5cc) when that is above 0; tryGetObject draws one number of the trigger LCG only when the group has no registered parent (the dictionary at +0xf80, FUN_14032c200) and not exactly one member (and is not empty). The 4 libc rand() calls are a separate stream. A particle that would draw still leaves the order uncovered.
+inline bool g_shadowParticleNoDraw = false;
 // --shadowringrefire (default on, --no-shadowringrefire is the off arm): the game events of a ring that fired in a pass are taken from the calls the pass made, not from a change of the head of the body's fired-ring record: a ring that fires again while it is
 // still the head (a multi-activate ring pressed again, nothing else fired between) leaves the record as it was and raised nothing. [R] 22091 PlayerObject::ringJump: every activation that passes the press's used-ring set
 // calls GJBaseGameLayer::gameEventTriggered (OrbActivated, then the ring type's event); gameEventTriggered 0x33ac80 spawns a listener once a step for each (event, key).
@@ -705,10 +757,14 @@ inline bool g_supplyOnRec = true;
 // entered a turned box up to 9 px early (Grief's box: the game fires on trigfire tick 16373; half 3..6 gives that tick, half 9 one tick before it, the old axis-aligned 2.0 four after). Rig files: lab tmp/gd04/rig_obb.
 // NOT MEASURED: an un-turned box for a wave (the AABB of the game's player rect), and a cube or other mode against a turned box (they keep the axis-aligned half, the cube's measured to 1 px on un-turned boxes only).
 inline bool g_touchPlayerObb = true;
-// --togquiet (on by default; --no-togquiet is the off arm; no effect on what is placed, only on which objects a group's walks pass by): an object a Toggle controls with recorded rows, that an autonomous trigger
+// --tptouchobb (default off; --no-tptouchobb is the off arm): a touch-triggered Teleport box that is a TURNED object (obb.txt has its uid) is met by its oriented box, not by the
+// axis-aligned rect around it. A custom level: a touch Spawn turned -45 deg (a 30x30 square, rect 42.4 x 42.4) whose chain fires a Teleport; a mini wave 39.9 px from its centre in
+// |dx|+|dy| (the square's half-diagonal is 21.2) is inside the rect and outside the square: the model teleported the body at t=5853, GD did not (the same plan's death at t=5859 reproduces
+// in GD, and with the box removed the model follows GD to 0.00 px). Same oriented-box test as a turned touch box (--touchobb, step_shared.hpp squareMeetsTurnedBox).
+inline bool g_tpTouchObb = false;
+// Quiet recording-driven Toggle objects (was --togquiet, folded into the default 2026-12; no effect on what is placed, only on which objects a group's walks pass by): an object a Toggle controls with recorded rows, that an autonomous trigger
 // anchors and that the recording drives (Dynamics::sqQClass), is a quiet object of the K1 rule (dynamics.hpp sq) whose mark holds through the groups of one tick: --trigsupplyonrec made such objects
 // non-pure (their on / off is the supply's for the group being placed), so every group's walks placed all of them again (3,335 objects, 1.77e9 visits in one search of a custom level).
-inline bool g_togQuiet = true;
 // --tapnarrowgate (off): the objects a Count switches, where the Count reads an item a NARROW Tap feeds (a Pickup in its group), take no on / off from the trigger shadow: a narrow Tap hands the timeline no calls
 // (trigshadow_live.hpp), so the shadow's Count never fires and its "off" overrode the model's own gate (State::tapsX, --worldgates), which counts the presses per state. [M] Grief: a spike a Count turns on
 // at the sixth press stayed off in the model under the supply, and the game died on it.

@@ -55,6 +55,12 @@ inline std::vector<std::array<double, 3>> g_tpEx;
 
 namespace dp {
 
+// --tptouchobb: does a body of half size ph at (x, y) meet this touch-teleport box -- the rect around it, or (a turned object) its oriented box past the rect test (collisionCheckObjects tests the rect first)
+inline bool tpTouchMeets(const TpTouchBox& b, double x, double y, double ph) {
+    if (!(std::fabs(x - b.cx) <= b.hw + ph && std::fabs(y - b.cy) <= b.hh + ph)) return false;
+    return !b.turned || squareMeetsTurnedBox(x, y, ph, b.cx, b.cy, b.thw, b.thh, b.trot);
+}
+
 // (g_shadowStepModes is declared in constants.hpp)
 inline std::string g_shadowSeedFile;            // --shadowseedfile: the game's image at the anchor (a btraw head row) for the first tick of a replay / search
 inline thread_local float t_shDt = 0.25f;           // --shadowwarp (removed): this tick's step dt in 1/60 s
@@ -84,6 +90,7 @@ inline uint32_t shadowModesOf(const char* s) {
 // as it does the rollout hooks).
 inline const std::vector<int>& (*g_tpEventsHook)(long long) = nullptr;
 inline bool (*g_tpEventsSupplyOnHook)() = nullptr;
+inline bool (*g_pcSpawnUidHook)(int) = nullptr;   // --pcspawn: is this uid a Player Control the shadow runs (search_dp.hpp)
 inline bool g_tpEventsSupplyOn() { return g_tpEventsSupplyOnHook && g_tpEventsSupplyOnHook(); }
 inline bool (*g_supBoxPlaceHook)(int uid, double& x, double& y, bool& on) = nullptr;   // search_dp.hpp supBoxPlace: where the trigger shadow's supply has the object this tick, and its on / off (false: supply off, or not a supplied uid)
 inline bool (*g_tpEventsModelledHook)(int) = nullptr;   // does the trigger shadow run this trigger (TrigShadow::modelled)
@@ -276,9 +283,10 @@ inline bool shadowLoadObjectsFrom(std::istream& f, const std::string& fbPath, st
         o.flipY = num(v, "flipy") != 0;
         o.multiAct = num(v, "multiact") != 0;
         o.claim = num(v, "claim") != 0;   // (a dump that predates the column has none: no ring claims the touch)
-        o.touchTrig = num(v, "touch") != 0;
+        o.touchTrig = num(v, "touch") != 0; o.chan = (int)num(v, "chan");
         if (o.objectId == 2900) {   // Rotate Gameplay: what the layer hands the player's rotateGameplay (--shadowrotapply)
             o.rotMv = (int)num(v, "mvdir"); o.rotGnd = (int)num(v, "gnddir");
+            for (const RotQEntry& qe : g_rotQ) if (qe.uid == o.uid && qe.id == 2900) { o.rotSwch = (qe.swarm && qe.swch >= 0 && qe.swch <= 15) ? qe.swch : -1; break; }   // --objchangate
             o.rotEdit = num(v, "editvel") != 0; o.rotOvr = num(v, "ovrvel") != 0; o.rotDont = num(v, "dontslide") != 0;
             o.rotVmx = (float)num(v, "vmodx"); o.rotVmy = (float)num(v, "vmody");
         }
@@ -295,6 +303,13 @@ inline bool shadowLoadObjectsFrom(std::istream& f, const std::string& fbPath, st
         o.tpAng = (float)num(v, "tpang"); o.tpRmod = (float)num(v, "tprmod"); o.tpRmin = (float)num(v, "tprmin"); o.tpRmax = (float)num(v, "tprmax");
         portalFree[o.uid] = {num(v, "free") != 0, (float)cy};
         objs.push_back(o);
+    }
+    if (g_tpRotKeepX) {   // --tprotkeepx (constants.hpp): the shadow's Teleport trigger keeps x as the loader's does
+        for (GObj& o : objs) {
+            if (o.objectId != 3022 || o.tpKeepX) continue;
+            for (const GObj& r : objs)
+                if (r.objectId == 2900 && std::fabs((double)r.cx - (double)o.cx) < 0.5) { o.tpKeepX = true; break; }
+        }
     }
     {
         std::ifstream fb(fbPath);
@@ -820,6 +835,19 @@ inline void shadowPlaceMovers(ShadowThread& T, const StepCtx& K, int fr = 0) {
                     G.bw *= o->sclX; G.bh *= o->sclY;
                 }
                 G.hasGc = false;   // (--shadowobbcorners: the corners were taken at the load angle, the mover stands at this tick's)
+                if (g_portalRotSup && fr == 0 && o->rotT == (long long)K.t && (o->type == 3 || o->type == 4 || o->type == 5 || o->type == 6 || o->type == 16 || o->type == 17 || o->type == 18 || o->type == 19 || o->type == 26 || o->type == 27 || o->type == 33 || o->type == 41 || o->type == 42)) {   // --portalrotsup (constants.hpp): a turned portal the supply turns and scales -- its box at this tick's angle and size, and the bound of that box (the loaded bound is the one at the load angle)
+                    if (o->sclT == (long long)K.t && o->sclX > 0.0f && o->sclY > 0.0f) { G.bw *= o->sclX; G.bh *= o->sclY; }
+                    const double thp = (double)G.rot * 3.14159265358979 / 180.0, ccp = std::fabs(std::cos(thp)), ssp = std::fabs(std::sin(thp));
+                    const double ahwp = 0.5 * ((double)G.bw * ccp + (double)G.bh * ssp), ahhp = 0.5 * ((double)G.bw * ssp + (double)G.bh * ccp);
+                    G.rw = (float)(2.0 * ahwp); G.rh = (float)(2.0 * ahhp); G.rx = G.cx - (float)ahwp; G.ry = G.cy - (float)ahhp;
+                }
+                if (g_orbRotSup && fr == 0 && o->rotTurned && o->rotT == (long long)K.t && o->ohw > 0.0 && o->ohh > 0.0) {   // --orbrotsup (constants.hpp): a ring the recording turns, at the timeline's angle: the bound is the unturned box (ohw / ohh) at that angle, not the recording's bound
+                    const double th = o->rotSup * 3.14159265358979 / 180.0, cc = std::fabs(std::cos(th)), ss = std::fabs(std::sin(th));
+                    const double ahw = o->ohw * cc + o->ohh * ss, ahh = o->ohw * ss + o->ohh * cc;
+                    const double om = std::fabs(std::fmod(o->rotSup, 90.0));
+                    G.oriented = om > 0.5 && om < 89.5;
+                    G.rw = (float)(2.0 * ahw); G.rh = (float)(2.0 * ahh); G.rx = G.cx - (float)ahw; G.ry = G.cy - (float)ahh;
+                }
             } else if (o->obbOk && o->radius <= 0.0) {   // a moving box Dynamics::seek keeps the axis (bc, bs) of
                 double wbc = o->bc, wbs = o->bs;
                 if (fr) fromFrame(fr, o->bc, o->bs, wbc, wbs);   // (the axis is a direction: the frame's turn, no shift)
@@ -827,6 +855,16 @@ inline void shadowPlaceMovers(ShadowThread& T, const StepCtx& K, int fr = 0) {
                 G.oriented = true;
                 G.bw = (float)(2.0 * o->bhw); G.bh = (float)(2.0 * o->bhh);
                 G.hasGc = false;
+            } else if (g_portalRotSup && fr == 0 && o->uhw > 0.0f && o->rotT == (long long)K.t && std::fabs(o->rotSup) > 0.01) {   // --portalrotsup (constants.hpp): a portal loaded at a right-angle turn and turned off it by the supply's Rotate: its unturned box at the timeline's angle
+                const double th = o->rotSup * 3.14159265358979 / 180.0, cc = std::fabs(std::cos(th)), ss = std::fabs(std::sin(th));
+                const double ahw = (double)o->uhw * cc + (double)o->uhh * ss, ahh = (double)o->uhw * ss + (double)o->uhh * cc;
+                G.rot = (float)o->rotSup; G.oriented = true; G.bw = (float)(2.0 * o->uhw); G.bh = (float)(2.0 * o->uhh); G.hasGc = false;
+                G.rw = (float)(2.0 * ahw); G.rh = (float)(2.0 * ahh); G.rx = G.cx - (float)ahw; G.ry = G.cy - (float)ahh;
+            } else if (g_padRotSup && fr == 0 && o->rotT == (long long)K.t && std::fabs(o->rotSup) > 0.01 && std::fabs(o->rot) < 1e-9 && (o->type == 8 || o->type == 9 || o->type == 10 || o->type == 0x22)) {   // --padrotsup (constants.hpp): a pad loaded unturned and turned by the supply's Rotate: the unturned box (its own halves) at the timeline's angle
+                const double th = o->rotSup * 3.14159265358979 / 180.0, cc = std::fabs(std::cos(th)), ss = std::fabs(std::sin(th));
+                const double ahw = whw * cc + whh * ss, ahh = whw * ss + whh * cc;
+                G.rot = (float)o->rotSup; G.oriented = true; G.bw = (float)(2.0 * whw); G.bh = (float)(2.0 * whh); G.hasGc = false;
+                G.rw = (float)(2.0 * ahw); G.rh = (float)(2.0 * ahh); G.rx = G.cx - (float)ahw; G.ry = G.cy - (float)ahh;
             } else {   // not turned in this group: the object as the level has it. Left alone, the angle (and the oriented box) of whichever group this thread placed it in last stayed on it -- a later
                        // tick's turned angle on the object of a group before the turn -- and what the player met depended on the order the thread had stepped its states in.
                 const gdcol::GObj& B0 = B.objs[i];
@@ -1189,6 +1227,9 @@ inline float shadowZoomAt(const State& s, long long t, float& target) {
 struct ShadowLayerObs { long long t = -1; float mn = 0.f, mx = 0.f; };
 inline thread_local ShadowLayerObs g_shadowLayerObs;
 
+// --tptrigjumpnext (default off): see shadowStep's tpJumpNow.
+inline bool g_tpTrigJumpNext = false;
+
 // The layer words a step reads, from the state's ShadowLayer and the model's band.
 inline gdcol::Layer shadowLayerFor(const gdcol::ShadowLayer& own, const State& s, long long t) {
     gdcol::Layer L;
@@ -1200,7 +1241,7 @@ inline gdcol::Layer shadowLayerFor(const gdcol::ShadowLayer& own, const State& s
     L.f1cf = g_fixRadiusCollision != 0;
     L.dynHeight = g_dynamicLevelHeight != 0;
     L.freeMode = own.freeMode;
-    L.dual = own.dual;
+    L.dual = own.dual; L.chan = (int)s.rotChan;
     L.flipAmt = own.flipKnown ? own.flipAmt : 0.0f;
     float mn = 0.f, mx = 0.f;
     if (own.band(zoom, 0.0f, false, mn, mx)) { L.minPortalY = mn; L.maxPortalY = mx; }
@@ -1614,7 +1655,7 @@ inline void shadowSeedFromModel(ShadowThread& T, const State& s, long long t, gd
         if (best > 0.0f) best = std::min(best, slPlayerLeft(sh.img));   // (left of the body as well: the old rule's x test, cut off at the turn)
         sh.seedTurnX = best;
     }
-    sh.seedMemory((g_seedHistT0 >= 0 && t == g_seedHistT0 && s.spiderJumpT == 0 && !second) || ((s.tpSkip & 8) != 0 && !second) || (movedAfterPass && !second));   // (--seedtporb: a Teleport Orb moved the body after the last pass)   // --seedspiderpass (constants.hpp)
+    sh.seedChan = sh.L.chan; sh.seedMemory((g_seedHistT0 >= 0 && t == g_seedHistT0 && s.spiderJumpT == 0 && !second) || ((s.tpSkip & 8) != 0 && !second) || (movedAfterPass && !second));   // (--seedtporb: a Teleport Orb moved the body after the last pass)   // --seedspiderpass (constants.hpp)
     // A run's first tick has seen nothing: GD starts an attempt with an empty once-per-contact map, so a portal the player starts inside (a Teleport or a mode portal at
     // x = 0) is fresh at tick 1. seedMemory's \ever\ (what is behind or under the player) is for a seed mid-level.
     const bool levelStart = t <= 1;
@@ -1920,7 +1961,7 @@ inline bool shDebugAt(long long t) {
 // pre-queue selection turns the body and records no channel), so a level holding a Rotate Gameplay that can reverse a channel (ground direction 2 or 3) leaves the question to the body's own heading, as
 // before; on a level with none, no channel is ever reversed.
 inline bool tpWalkReversed(uint16_t rotRev, int chan) {
-    if (g_rotQueue && !g_rotQ.empty()) return ((rotRev >> (chan & 15)) & 1u) != 0;
+    if (g_rotQueue && !g_rotQ.empty()) { const int sl = g_rotChanWide ? rotSlotOf(chan) : (chan & 15); return sl >= 0 && ((rotRev >> sl) & 1u) != 0; }
     for (const RotTrig& r : g_rotTrig)
         if (r.gndDir == 2 || r.gndDir == 3) return true;
     return false;
@@ -2106,7 +2147,9 @@ inline State shadowAdvanceImpl(const State& s, int input, const StepCtx& K, bool
             if (wave && ctrlOffNowAt(K.t, half2, K.x)) { in = 0; g = true; }
             uint8_t ctrlTNow = s.ctrlT;   // as step.hpp's -- a wave reads the flag as this tick's move leaves it (frames.hpp ctrlChanCrossed)
             if (wave && !half2 && !g_rotTrig.empty() && s.frame == 0 && !s.dual) { const int cr = ctrlChanCrossed(K.xPrev, K.x, (int)s.rotChan, s.rev != 0); if (cr >= 0) ctrlTNow = (uint8_t)cr; }
+            if (g_ctrlWinRelease && ctrlTNow && !half2 && !s.dual && g_seedHistT0 >= 0 && (long long)K.t <= g_ctrlTrigFrom && ctrlWinReleasedAt((long long)K.t, g_seedHistT0)) { ctrlTNow = 0; g_ctrlWinReleasedN.fetch_add(1, std::memory_order_relaxed); }   // --ctrlwinrelease (frames.hpp)
             if (ctrlTNow && !half2) { in = 0; g = true; }
+            if (g_ctrlCrossDual && half2 && s.ctrlT2) { in = 0; g = true; }   // --ctrlcrossdual: the second body's own flag
             return in;
         };
         bool g1 = false, g2 = false;
@@ -2434,7 +2477,22 @@ inline State shadowAdvanceImpl(const State& s, int input, const StepCtx& K, bool
     if (revMismatch && !s.dual) {   // --shadowrevseed (constants.hpp): no old tick to decide this tick: the body is seeded from the State (the model's turn) and stepped, as an inexact block is
         // a frame turn (Sideways / Upside differ) moved the body after the block's pass; a bare direction flip (Leftward alone: a Reverse trigger) did not move it
         const bool frameTurned = (sh.img.u8(po::Sideways) ? 1 : 0) != (fr ? 1 : 0) || (sh.img.u8(po::Upside) ? 1 : 0) != gdUp(s.flip);
+        const gdcol::ShadowLite carried = sl;   // --shadowrevkeepever
         shadowSeedFromModel(T, s, K.t - 1, sl, false, frameTurned);
+        if (gdcol::g_shadowRevKeepEver && !frameTurned && (carried.flags & gdcol::kSlValid) && !(carried.flags & (gdcol::kSlOverflow | gdcol::kSlAmbiguous))) {
+            // the carried block's memory (rule part and explicit list), plus what the seed found overlapped now
+            std::vector<int32_t> merged(carried.ever, carried.ever + carried.nEver);
+            for (int i = 0; i < sl.nEver; ++i) if (std::find(merged.begin(), merged.end(), sl.ever[i]) == merged.end()) merged.push_back(sl.ever[i]);
+            if ((int)merged.size() <= gdcol::kSlEverMax) {
+                for (size_t i = 0; i < merged.size(); ++i) sl.ever[i] = merged[i];
+                sl.nEver = (uint8_t)merged.size();
+                sl.everW = carried.everW; sl.everWr = carried.everWr;
+                sl.flags2 = (uint8_t)((sl.flags2 & ~(gdcol::kSlEverW | gdcol::kSlSeedMovers)) | (carried.flags2 & (gdcol::kSlEverW | gdcol::kSlSeedMovers)));
+                sl.flags3 = (uint8_t)((sl.flags3 & ~gdcol::kSl3EverRev) | (carried.flags3 & gdcol::kSl3EverRev));
+                sl.seedId0 = carried.seedId0; sl.seedId1 = carried.seedId1;
+                sl.everDropId0 = carried.everDropId0; sl.everDropId1 = carried.everDropId1;
+            }
+        }
         seededM = true; exact = false;
         slUnpack(sl, g_shBase.tmpl, T.W, sh, (float)s.xAbs - 600.0f);
         t_evPreFire.assign(sh.fireOrder.begin(), sh.fireOrder.end());
@@ -2477,6 +2535,10 @@ inline State shadowAdvanceImpl(const State& s, int input, const StepCtx& K, bool
         sh.stepHead(inP, outP);
         if (inT.recordGameEvents) { appendGameEvents(outP); if (dualOn) appendGameEvents(T.outs2[0]); }
     }
+    // --pcspawn (modifiers.hpp): a Stop Jump Player Control for player 1 that a Spawn chain started (the timeline ran it in this step, or an event the previous pass raised made it run: told after that step had run, as
+    // -(uid) - 1) acts before this tick's update, as the game's spawn phase runs before the player's: the button latch is cleared, a dash is over, and a held button is refused until it is let go (State::pcRel)
+    if (g_pcSpawn && !s.dual && !cDual && !fr && g_tpEventsHook && g_tpEventsSupplyOn())
+        for (const int u : g_tpEventsHook((long long)K.t)) { if (g_pcSpawnUidHook && g_pcSpawnUidHook(u < 0 ? -u - 1 : u)) { sh.pcStopJump(); c.pcRel = 1; g_pcSpawnFiredN.fetch_add(1, std::memory_order_relaxed); break; } }
     if (tapAfterHead) {
         shadowRestoreTapMovers(T, tapBeforeHead);
         shadowApplyTapGates(T, s, input);
@@ -2503,6 +2565,7 @@ inline State shadowAdvanceImpl(const State& s, int input, const StepCtx& K, bool
     // The model's Teleport triggers (x-crossing, step.hpp's rule: the crossing from where the state stood to where the pass left it), run the shadow's way:
     // GJBaseGameLayer::teleportPlayer at the end of the pass (checkSpawnObjects follows it), so the next step's previous position is the exit.
     bool tpAfterExit = false;   // --tpexittouch (removed): a Teleport trigger / touch box moved the body after the pass
+    bool tpJumpNow = false; double tpJumpFrom = 0.0;   // --tptrigjumpnext: a crossing Teleport trigger moved x forward this tick, from tpJumpFrom
     if (!fr && !outT.died && g_teleportTrig && !g_tpTrigs.empty()) {   // (a turned frame: the old step does not cross them either, and their x is not the State's travel coordinate)
         const uint8_t back0 = g_tpBack ? s.tpBack : 0;
         const double xp = crossXOf(crossBaseX(s), back0), xn = crossXOf((double)sh.atExit.f32(po::PosX), back0);
@@ -2520,8 +2583,10 @@ inline State shadowAdvanceImpl(const State& s, int input, const StepCtx& K, bool
             if (tpSpawnedByShadow(tt)) continue;
             if (!g_rotQ.empty() && (int)cRotChan != tt.chan) continue;
             if (sh.worldIndexOf(tt.uid) < 0) continue;
+            const float tpX0 = sh.img.f32(po::PosX);
             sh.doTeleport(tt.uid, false, outT);
             tpAfterExit = true;
+            if (g_tpTrigJumpNext && !tpJumpNow && sh.img.f32(po::PosX) > tpX0 + 1.0f) { tpJumpNow = true; tpJumpFrom = (double)tpX0; }
             sh.img.f32(0xa00, sh.img.f32(po::PosX));   // (the stores the step made after the pass take the exit)
             sh.img.f32(0xa04, sh.img.f32(po::PosY));
             if (inT.tick % sh.frameLen == sh.frameEndMod) { sh.img.f32(0xa98, sh.img.f32(po::PosX)); sh.img.f32(0xa9c, sh.img.f32(po::PosY)); }
@@ -2532,6 +2597,7 @@ inline State shadowAdvanceImpl(const State& s, int input, const StepCtx& K, bool
     // do -- GJBaseGameLayer::teleportPlayer at the end of the pass (the timeline's crossing loop runs after the player's update, and the game's row of the tick already holds the exit). The trigger must be in the shadow's world.
     if (!fr && !outT.died && g_teleportTrig && g_tpEventsHook && g_tpEventsSupplyOn()) {
         for (const int tuid : g_tpEventsHook((long long)K.t)) {
+            if (g_pcSpawn && (tuid < 0 || (g_pcSpawnUidHook && g_pcSpawnUidHook(tuid)))) continue;   // --pcspawn: a Player Control fire is the head of the pass (shadowAdvanceImpl), not a teleport
             bool onQueue = false;   // an x-crossing Teleport is on the model's queue and was applied above
             for (const TpTrig& tt : g_tpTrigs) onQueue = onQueue || (tt.uid == tuid && !tpSpawnedByShadow(tt));
             if (onQueue) continue;
@@ -2581,7 +2647,7 @@ inline State shadowAdvanceImpl(const State& s, int input, const StepCtx& K, bool
         const double ph = (bm == 4 && bmini) ? kWaveContactHalfMini : playerHalf(bm, bmini);
         for (size_t i = 0; i < g_tpTouchBoxes.size(); ++i) {
             const TpTouchBox& b = g_tpTouchBoxes[i];
-            if (!b.event && i + 1 != (size_t)s.tpTouch && std::fabs(bx - b.cx) <= b.hw + ph && std::fabs(byFree - b.cy) <= b.hh + ph && sh.worldIndexOf(b.t.uid) >= 0) { tpTouchIdx = i + 1; break; }
+            if (!b.event && i + 1 != (size_t)s.tpTouch && tpTouchMeets(b, bx, byFree, ph) && sh.worldIndexOf(b.t.uid) >= 0) { tpTouchIdx = i + 1; break; }
         }
         if (!tpTouchIdx && t_tpEvent && t_tpEvent <= g_tpTouchBoxes.size() && sh.worldIndexOf(g_tpTouchBoxes[t_tpEvent - 1].t.uid) >= 0) tpTouchIdx = t_tpEvent;   // an Event trigger's (the old tick's listeners)
         if (tpTouchIdx) {
@@ -2802,6 +2868,7 @@ inline State shadowAdvanceImpl(const State& s, int input, const StepCtx& K, bool
         inH.recordGameEvents = inT.recordGameEvents;
         inH.press1 = (btn && !last) ? 1 : 0;
         inH.release1 = (!btn && last) ? 1 : 0;
+        if (t_sameTickRefreshNow && btn && last) { inH.release1 = 1; inH.press1 = 1; }   // --sametickedge: a refresh, the release and then the press of one plan tick (constants.hpp)
         if (ctrlAny) {
             // The touched Options state this head hands on: the parent's (State::ctrlT), or what THIS tick's pass touched. The game's pass calls the trigger where the body overlaps it, the trigger
             // switches the controls there (the button is let go at once), and the next update already runs without it. Read from the parent alone, the switch came a tick late: a custom level uid 198025,
@@ -3309,7 +3376,7 @@ inline State shadowAdvanceImpl(const State& s, int input, const StepCtx& K, bool
     }
     // (frames.hpp ctrlChanCrossed) as step.hpp's -- the old tick that does this is not run (idempotent when it ran)
     ctrlCrossedApply(c, s, dead);
-    if (c.frame != 0) c.ctrlT = 0;   // (step.hpp's: no raised flag past a turn into another frame)
+    if (c.frame != 0) { c.ctrlT = 0; c.ctrlT2 = 0; }   // (step.hpp's: no raised flag past a turn into another frame)
     if (tpTouchIdx) c.tpTouch = (uint8_t)tpTouchIdx;
     if (supGrav) {
         const uint8_t hit = gravBoxAt((double)c.xAbs, sh.ptEntry.ok ? (double)sh.ptEntry.posY : (double)c.y, c.mode, c.mini != 0, gravTrig);
@@ -3463,6 +3530,10 @@ inline State shadowAdvanceImpl(const State& s, int input, const StepCtx& K, bool
         if (s.dual && c.dual && T.ds.active && T.ds.two.img.b.size() >= 0xc80) { collisionEventsDerive2(s, c, T.ds.two.img, dd); c.rideLanded2 = dd.rideLanded2; }
     }
     c.tpSkip = (uint8_t)((c.tpSkip & ~8) | (tpOrbMoved ? 8 : 0));   // --shadowtporbbit (constants.hpp)
+    if (g_tpTrigJumpNext) {   // a forward teleport leaves the crossings it passed to the next tick (step_shared.hpp crossBaseX): the next tick starts from where this one left, and a trigger standing on the landing is that tick's
+        c.tpSkip = (uint8_t)(c.tpSkip & ~4);
+        if (tpJumpNow && c.frame == 0 && !c.dual && !c.rev) { c.tpSkip |= 4; c.tpFromX = (float)tpJumpFrom; }
+    }
     c.bandAnim = bandTimerDerive(s, own);   // --shadowband: the band tween clock from the shadow layer's portal event   // --shadowportal2: armT / fgArm / portalLatch from the shadow body   // --shadowportal: the clocks from the shadow's flip / mode
     {   // env P9DUMPF=file (gd-04, 11-10): per tick the objects the shadow's pass fired (uid:type), for the check that a pad cannot fire twice in one contact
         static std::FILE* const ff = [] { const char* e = std::getenv("P9DUMPF"); return e && e[0] ? std::fopen(e, "w") : nullptr; }();
@@ -4005,6 +4076,8 @@ inline void shadowStepPrint() {
         // call, capHits 496, PARTIAL at x=4536 while the old model's search goes on)
         std::printf("shadowstep: model-only deaths by kind: physics %lld rule %lld prune %lld%s\n", S.modelOnlyByKind[0].load(), S.modelOnlyByKind[1].load(), S.modelOnlyByKind[2].load(),
                     "");
+        if (g_ctrlWinRelease) std::printf("ctrlwinrelease: the carried controls flag was let go on %lld state step(s) of this call\n", g_ctrlWinReleasedN.load());
+        if (g_pcSpawn) std::printf("pcspawn: %lld fire(s) made by the timeline (the last at step %lld), %lld reached a body in this call\n", (long long)gdtrig::g_pcSpawnShadowFiredN.load(), (long long)gdtrig::g_pcSpawnShadowFiredT.load(), g_pcSpawnFiredN.load());
         if (gdtrig::g_touchOwnOff) std::printf("touchownoff: %lld touch call(s) of a trigger whose own group is off were passed over\n", gdtrig::g_touchOwnOffSkipped.load());
         if (g_shadowSupply) {
             std::printf("shadowsupply: touch boxes run again %lld ticks, differ from the model's %lld; follow objects placed %lld sent away %lld not movers %lld slopes %lld moved %lld; tpBack rerun %lld differ %lld; gravTouch rerun %lld differ %lld gate refused %lld ctrlT rerun %lld differ %lld touch teleports %lld fixup deltas %lld kills %lld; model changed tpBack %lld gravTouch %lld tpTouch %lld pcRel %lld pcTouch %lld ctrlT %lld\n", S.supTouchRan.load(), S.supTouchDiff.load(), S.supFolPlaced.load(), S.supFolFar.load(), S.supFolNonMover.load(), S.supFolSlope.load(), S.supFolMoved.load(), S.supTpBackRan.load(), S.supTpBackDiff.load(), S.supGravRan.load(), S.supGravDiff.load(), S.supGateRefused.load(), S.supCtrlRan.load(), S.supCtrlDiff.load(), S.supTpTouch.load(), S.supFixDelta.load(), S.supFixKill.load(), S.seenTpBack.load(), S.seenGravTouch.load(), S.seenTpTouch.load(), S.seenPcRel.load(), S.seenPcTouch.load(), S.seenCtrlT.load());

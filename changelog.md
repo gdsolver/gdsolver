@@ -1,3 +1,68 @@
+# v0.10.0
+
+ * **The mod can update itself, on Windows and on Android.** When the game starts it asks GitHub whether a newer release exists (setting *Check for updates*, on by default; off sends nothing). The play menu shows a small refresh
+   icon beside the settings gear: press it to check now, and the line in the menu's bottom-left corner says the answer ("up to date", "a newer version is available", or why it could not tell). When a newer one is known an
+   **Update** button downloads it and **Restart** finishes the job. Nothing is downloaded or replaced without that press.
+ * **Nothing is installed unchecked.** The download must match the release's SHA-256, be this mod, carry this platform's binary (the Windows `.dll` or the Android `.so`) and list this platform, and the game and Geode versions it
+   asks for must be the ones in use. A file that fails any of these is refused with a plain reason and nothing is replaced; the old file is kept beside the new one as `gdsolver.solver.geode.bak`. The check reads three small files from
+   the release's download URLs instead of the GitHub API (whose hourly limit is shared on a mobile network), and a temporary network failure is tried again up to three times, with the reason said in words.
+   v0.9.0 and earlier have no in-game update, so they install this release by hand.
+ * **Test builds (setting *Receive test builds*, off by default).** With it on, the check reads the project's one test pre-release and offers its file whenever it differs from the one in use; switching it off again offers the final release
+   as the way back.
+ * **Which build is this?** The first 8 hex digits of the SHA-256 of the installed `.geode` are shown after the version in the menu line and the HUD badge, and in one line of the log at the start.
+
+### Play menu, loading and the takeover
+
+ * **A loading screen while the game is busy replacing a level.** Switching to a takeover or between the pieces of a large level builds the next level on the game's main thread, which used to freeze the window on its last picture
+   (and, on Windows, grey it out as "not responding" after a few seconds). A black window with a spinner and the time now stands over the game while that happens. On Windows it is owned by the game's window, so it is above the game and
+   below every other application, follows the window when it moves or is resized, and hides when the game is minimised; on Android it is a view on the game's activity. It never takes a click or the focus (cfg `switchoverlay=0` turns it off).
+ * **The section search shows it for its whole length**, from the first slice to the last, without blinking, and says which layer the search is at ("Section search - layer 52/900 (2 s)").
+ * **Escape during a section search opens the pause menu.** The search cannot be stopped in the middle of a layer, so the press is kept as one request, the loading screen says it is waiting for the layer to end, and the game's own pause
+   menu opens at the next layer boundary. Resume goes on with the search; Exit leaves the level cleanly. On Android the Back button reaches the same request.
+ * **A takeover key press is no longer lost.** F8 was read once per frame, so a tap that came and went between two reads did nothing, and on some machines the key then seemed dead. Every press is now latched for two seconds, and a press that
+   cannot be acted on says why in the log.
+ * **The takeover from a Solve.** With the setting *Take over a running solve* (off by default: a person's hand in the run is not a solver's result), the takeover key (F8) pressed in a Solve from the play menu leaves the solve and replays the
+   plan it has verified, on the real level; pressed again it hands the input to you wherever you want it. F8 hands the plan so far back to the solver, F7 replays from the start (checkpoints dropped, a real reset) and F9 abandons the takeover.
+   A clear in a takeover files the solution and plays its replay; the part you played is marked in the file and the next replay says so ("Human-assisted" under the bot badge). Nothing is recorded while you play, and every screen says so.
+   A solve that cannot get past a stretch stops and offers the key.
+ * **On-screen Takeover buttons (touch screens, and the mouse on Windows).** A **Takeover** button on the right edge of the screen does what F8 does; during a takeover the same place offers **Replay** (F7), **Hand back** (F8; **End** outside
+   a Solve) and, in a takeover that came from a Solve, **Abandon** (F9: what you played is dropped and the solver goes on from the plan it had verified; it sits apart and takes two taps). A tap anywhere else is still the game's jump.
+ * **The speed keys** are PageUp / PageDown by default (they were Up / Down, and the Up arrow is the game's jump), work in a takeover, and go down to 0.1x.
+ * **The fixed replay step stays on at every speed.** Fast-forward and slow motion are made by the number of 1/60 s steps a frame runs, so the *Fixed replay step* setting no longer switches off above 1x. The new cfg `fps` sets the game's Unlock FPS variable.
+ * **The HUD and the progress bars show the percentage of the original level** while a slice or a stage piece of a large level is flown.
+ * **Human veto boxes (Windows, setting *Veto boxes*, off by default).** The replay panel draws boxes you put down (hold V and drag) for the search to keep out of, and takes them away (V, click). A box put down on ground the flown path
+   already crossed makes the solver go back to before it, and the section search keeps out of the boxes too. A solution found with boxes in force says so in its header and is never reported as a cold solve.
+ * **The replay panel** zooms with the wheel and moves by dragging with or without the veto setting, keeps following the player when zoomed (only a drag detaches the view; F puts it back), and its seek strip is the bottom 8% of the panel (it was 25%).
+
+### Large levels
+
+ * **A slice's copy leaves out the decorations the run never reads (cfg `slicedrop`, on by default).** A large level is first searched on a smaller copy. The copy used to put a placeholder, which does nothing but take the same numbers, where
+   it left an object out. Now a decoration whose groups the game never reads as a position and never counts the members of is not built at all; the game's object counter and random seed are set before each object the copy does build, so every
+   object that remains has the level's own numbers, as with the placeholders. A group a trigger acts on keeps one built decoration (a member that is a gameplay object does not count), a level whose uid manifest cannot be trusted keeps the placeholders, and the automatic stage cuts weigh the objects that are not built. It works on Windows and on Android (the Android
+   build checks the code of the game's library against the one it was measured on and keeps the placeholders if it differs), and it is off for a level whose numbering cannot be shown to match. `slicedrop=0` brings the placeholders back.
+ * **A hazard inside another unmoving hazard can be cut (cfg `slicecoveredhaz`, off by default).** The game kills on a hazard when the player's box meets the hazard's rectangle, so a hazard whose rectangle lies wholly inside another hazard's adds nothing: whatever touches it touches the other one on the same tick. The slice's copy then leaves the inner one out (its placeholder keeps the numbering). Only hazards that no trigger names, moves or toggles are cut, and the covering one must not be high detail.
+
+### Android
+
+ * **The loading screen, the update path and the Takeover buttons work on a phone** (see above). The loading screen is a view made on Android's UI thread, so it keeps turning while the game thread builds the level; if the game's activity
+   cannot be found it says so in the log and the game runs without it.
+ * **Sending the game to the background no longer crashes it on Android.** Two of the mod's hooks on the game's focus functions overwrote the start of the function behind them (one is only 4 bytes long on Android), so going to the
+   background ran garbage; those hooks, which only a Windows test worker needs, are now Windows only, as is a debugging hook on another 4-byte function.
+ * **On Android, the level's record is no longer written while the bot drives.** Earlier Android builds let the level's play time and death data through while the bot was in use; this version holds them, as the Windows build does. Checked on a phone with v0.10.0-beta.8: after a bot session and a hand play, the level's records were unchanged by the bot.
+
+### The model and the search
+
+ * **On by default now** (each has a `--no-...` arm, or a cfg value of 0, that turns it off): a Rotate Gameplay that fires on touch is a box of its own in the trigger shadow's latch (`--touchrotgp`); a bootstrap pass the poll ends early
+   is closed at the tick it reached and read like one that ended by itself (cfg `bootclose`); a Solve that goes on from a takeover does not repeat a bootstrap pass that was discarded last time (cfg `bootskip`); trigger shadow timelines
+   share one page for pages of the same bytes and share a spawn history with their copies (`--pagededup`, `--spawnlogshare`: less memory on large levels); a Spawn-started Player Control and the flag a controls window lets go of follow the
+   game (`--pcspawn`, `--ctrlwinrelease`); a group only a Move locked to the player's X acts on counts as covered (`--xlockcover`); a group behind a dated trigger that could not be one of the frontier that fired it keeps its date in
+   levels that turn the player round (`--crossbehindturn`); a touch box is dated by the tick its effect started (cfg `touchenteredeffect`).
+ * **Fifteen switches that were on in every run are folded into their defaults** and four that never did anything are removed; their `--no-...` spellings are refused by name, and a cfg that still names one is told so.
+ * **Memory and speed:** the trigger shadow's page table is two levels; a search's memory budget can count the shadow timelines (`--memguardshadow`, off); a ring's reach is looked up through a grid on x.
+ * **More of the game is matched, behind switches that stay off by default for now:** Keyframe Animate tables (`dpkeyframes`), teleports a late event fires, turned portals, pads and rings, hazards drawn at a scale, dual controls, a
+   deepest-first ranking by x (`dpdeepestbyx`), and several others.
+ * **A solve that went on with the attempt prelude files its solution as an attempt sequence**, so Replay and F7 of that solution no longer die at the first tick.
+
 # v0.9.0
 
  * **A stopped Solve keeps its work.** When a Solve ends before it clears (you leave the level, close the game or stop

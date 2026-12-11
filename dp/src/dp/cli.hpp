@@ -101,6 +101,8 @@ inline void memStageMark(const char* what) {
 #endif
 }
 
+inline const bool g_memMarkInit = (g_memMark = std::getenv("DP_MEMSTAGE") ? &memStageMark : nullptr, true);   // search_dp.hpp's per-layer marks (only with DP_MEMSTAGE: no hook, no formatting otherwise)
+
 // ---- parse caches for the in-process loop ----
 // The mod calls cliMain hundreds of times a level -- the ladder's rungs, the fixup recorder's
 // replays -- and every call parsed the same level text twice more (the object type and position
@@ -572,7 +574,7 @@ inline void levelHashDyn(LevelHash& H, const Dynamics& d) {
     lvh(H, d.areaBaseRot);
     lvh(H, d.areaArmed);
     lvh(H, d.areaAdd);
-    if (g_tapDisarm) {                          // the same
+    {                                           // the same
         lvh(H, d.disarmEv);
         lvh(H, d.disarmInit);
     }
@@ -599,7 +601,7 @@ inline void levelHashDyn(LevelHash& H, const Dynamics& d) {
     // x=29,010 that toggles the floor's group off. The model kept the block at its first row, x=23,981, and the
     // robot fell past the step GD lands it on at t=12,993.
     lvh(H, d.touchLeads);
-    if (g_touchRetimeCause) lvh(H, d.recOwnMove);   // only while it is on: --no-touchretimecause hashes as before the flag
+    lvh(H, d.recOwnMove);
     lvh(H, d.autoReach);
     lvh(H, d.autoDx);
     lvh(H, d.autoDy);
@@ -777,7 +779,6 @@ struct IncReport {
                         g_sqStats.anchored.load(), g_sqStats.syncs.load(), g_sqStats.flips.load(), g_sqStats.gated.load(), g_sqStats.todoA.load(), g_sqStats.selMade.load(), g_sqStats.selReused.load(), g_sqStats.selChecked.load());
         if (g_phaseProf)
             std::printf("quiet time: head %.2f s (gate %.2f, of which the supply sync %.2f), after-walks %.2f, seek list %.2f; collect (all six buckets) %.2f, supply hits %.2f\n", g_sqStats.nsHead.load() * 1e-9, g_sqStats.nsGate.load() * 1e-9, g_sqStats.nsSync.load() * 1e-9, g_sqStats.nsAfter.load() * 1e-9, g_sqStats.nsProc.load() * 1e-9, g_sqStats.nsCollect.load() * 1e-9, g_sqStats.nsHits.load() * 1e-9);
-        if (g_incAnchor)
             std::printf("incanchor: slots/tick=%.0f placed/tick=%.0f (%.2f%%) over %lld ticks; wake calls %lld, %lld objects woken; %lld slots hold switches past the recording's end, a list took one for a switch's tick %lld times (counted under --phaseprof); the lists took %lld objects the supply had written\n",
                         s.pTicks ? (double)s.pSlots / (double)s.pTicks : 0.0, s.pTicks ? (double)s.pPlaced / (double)s.pTicks : 0.0,
                         s.pSlots ? 100.0 * (double)s.pPlaced / (double)s.pSlots : 0.0, s.pTicks, s.pWakes, s.pWokeObjs, s.pSwSlots, s.pSwListed, s.wListed);
@@ -814,6 +815,64 @@ inline void readLevelFlags(const char* path) {
     if (const int v = own >= 0 ? own : level; v >= 0) g_spawnBySource = v;
 }
 
+// --e9census (e9census.hpp, observation only): for every object a formula can still place (Dynamics::formula / autoAnchor), whether the shadow's supply covers it and, if not, why. One line per
+// (class, reason, activator ids): `E9C tag=<E9CENSUS_TAG> class=<c> why=<w> act=<ids> fd=<objects a formula can place> hit=<of them: type not 7 / 20>` appended to E9CENSUS_FILE. Classes: covered (the formula
+// is gone), R4 (a slot, but a camera X reader or a Move locked to the player X acts on the group), R2 (the shadow does not cover the object: a trigger it does not run acts on it), R3 (no supply for its group:
+// the reason code of the load loop in trigshadow_live.hpp), nocand (no group of it is a candidate), noshadowobj (the shadow does not have the object).
+inline void e9Census(const Level& L) {
+    if (!g_e9cOn || !g_trigLive.on) return;
+    g_trigLive.ensure();
+    const char* path = std::getenv("E9CENSUS_FILE");
+    if (!path || !g_trigLive.base) return;
+    const char* tag = std::getenv("E9CENSUS_TAG");
+    const auto& S = *g_trigLive.base;
+    const Dynamics& D = L.dyn;
+    static const char* const prio[] = {"ylock", "playerlock", "camreader", "camx-nocam", "touchbox", "partial-notok", "uncovered-whole"};
+    std::map<std::tuple<std::string, std::string, std::string>, std::pair<long long, long long>> cnt;
+    for (size_t i = 0; i < D.objs.size(); ++i) {
+        const bool fd = (i < D.formula.size() && D.formula[i]) || (i < D.autoAnchor.size() && D.autoAnchor[i] >= 0);
+        if (!fd) continue;
+        const int uid = D.objs[i].uid;
+        const bool hit = D.objs[i].type != 7 && D.objs[i].type != 20;
+        std::string cls, why, act;
+        if (g_trigLive.covers(uid)) cls = "covered";
+        else if (g_trigLive.hasSlot(uid)) { cls = "R4"; why = "camx-or-lock-bound"; }
+        else {
+            const auto bi = S.byUid.find(uid);
+            if (bi == S.byUid.end()) cls = "noshadowobj";
+            else {
+                const size_t ix = (size_t)bi->second;
+                if (!S.coveredObject(ix)) {
+                    cls = "R2";
+                    const std::string wu = S.whyUncovered(ix);
+                    why = wu.find("area-array") != std::string::npos ? "area-array" : "group";
+                    std::set<int> ids;
+                    size_t p = 0;
+                    while ((p = wu.find("group ", p)) != std::string::npos) { p += 6; const int g = std::atoi(wu.c_str() + p); const auto it = g_e9cUnrunIds.find(g); if (it != g_e9cUnrunIds.end()) ids.insert(it->second.begin(), it->second.end()); }
+                    for (int id : ids) act += (act.empty() ? "" : "+") + std::to_string(id);
+                    if (act.empty()) act = "-";
+                } else {
+                    std::string best; int bestRank = 99;
+                    for (int g : S.objs[ix].groups) {
+                        const auto it = g_e9cGroupWhy.find(g);
+                        if (it == g_e9cGroupWhy.end() || it->second.compare(0, 8, "supplied") == 0) continue;
+                        for (int r = 0; r < 7; ++r) if (it->second == prio[r] && r < bestRank) { bestRank = r; best = it->second; }
+                    }
+                    if (best.empty()) { cls = "nocand"; }
+                    else { cls = (best == "uncovered-whole") ? "R2g" : "R3"; why = best; }
+                }
+            }
+        }
+        auto& c = cnt[std::make_tuple(cls, why, act)];
+        ++c.first; if (hit) ++c.second;
+        g_e9cObj.push_back(E9cObj{uid, i < D.formula.size() && D.formula[i] != 0, i < D.autoAnchor.size() && D.autoAnchor[i] >= 0, hit, cls, why, act});
+    }
+    if (std::FILE* f = std::fopen(path, "a")) {
+        for (const auto& kv : cnt)
+            std::fprintf(f, "E9C tag=%s class=%s why=%s act=%s fd=%lld hit=%lld\n", tag ? tag : "-", std::get<0>(kv.first).c_str(), std::get<1>(kv.first).empty() ? "-" : std::get<1>(kv.first).c_str(), std::get<2>(kv.first).empty() ? "-" : std::get<2>(kv.first).c_str(), kv.second.first, kv.second.second);
+        std::fclose(f);
+    }
+}
 inline int cliMainOnce(int argc, char** argv) {
     // --phaseprof's `prep=`: from here to the first layer -- reading the level and every input
     // file and building the tables -- which a call pays whether or not it then searches at all.
@@ -843,14 +902,13 @@ inline int cliMainOnce(int argc, char** argv) {
     g_csvRowsCheck = false;
     g_rotFitCheck = false;       // --rotfitcheck likewise (level_loader.hpp)
     g_rotFitChecked = g_rotFitMismatch = 0;
-    g_incPlace = true;           // --no-incplace / --incplacecheck likewise (dynamics.hpp)
     g_incCheck = false;
-    g_incAnchor = true;          // --no-incanchor is the off arm (dynamics.hpp)
     g_stateCross = true;        // --no-statecross is the off arm (search_key.hpp)
     g_crossMinLag = 3;
     g_crossLagUnit = 1;          // --crosslagunit 4 is the old arm (search_key.hpp)
     g_crossCxHeads = false;
     g_crossBehind = true;
+    g_crossBehindTurn = true;
     g_crossNoted = 0;
     g_crossOver = 0;
     g_incStats = IncStats{};
@@ -1061,8 +1119,6 @@ inline int cliMainOnce(int argc, char** argv) {
         // value-less, so in this loop and not the argc-1 one below: passed LAST (the mod appends cfg dparg flags last) a flag there is never seen
         if (!std::strcmp(argv[i], "--bootauto")) g_bootAuto = true;   // groups.hpp
         if (!std::strcmp(argv[i], "--supsizepastrec")) g_supSizePastRec = true;   // constants.hpp (value-less: here, not in the i + 1 < argc loop below, where a flag passed last is never seen)
-        if (!std::strcmp(argv[i], "--dashringrot")) g_dashRingRot = true;   // constants.hpp (same)
-        if (!std::strcmp(argv[i], "--no-dashringrot")) g_dashRingRot = false;   // the off arm (default on)
         if (!std::strcmp(argv[i], "--bigsecframe")) g_bigSecFrame = true;   // constants.hpp (same)
         if (!std::strcmp(argv[i], "--tapmoveron")) g_tapMoverOn = true;   // constants.hpp (same)
         if (!std::strcmp(argv[i], "--no-tapmoveron")) g_tapMoverOn = false;   // the off arm
@@ -1080,8 +1136,7 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--no-recleadsmove")) g_recLeadsMove = false;   // the off arm (default on)
         if (!std::strcmp(argv[i], "--no-bootauto")) g_bootAuto = false;
         if (!std::strcmp(argv[i], "--needtrig-unseen")) g_needUnseen = true;   // (moved here from the argc-1 loop: value-less)
-        if (!std::strcmp(argv[i], "--autotrigframe")) g_autoTrigFrame = true;   // dynamics.hpp
-        if (!std::strcmp(argv[i], "--no-autotrigframe")) g_autoTrigFrame = false;
+        if (!std::strcmp(argv[i], "--needtrigdroppassed")) g_needDropPassed = true;   // triggers.hpp
         if (!std::strcmp(argv[i], "--spawnremap")) g_spawnRemap = true;
         if (!std::strcmp(argv[i], "--no-spawnremap")) g_spawnRemap = false;
         // --touchvisual: a Pulse or an Alpha ends a chain walk (triggers.hpp)
@@ -1093,20 +1148,35 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--gravtoggle")) g_gravToggle = true;
         if (!std::strcmp(argv[i], "--touchoff")) g_touchOwnOff = true;
         if (!std::strcmp(argv[i], "--no-touchoff")) g_touchOwnOff = false;
-        if (!std::strcmp(argv[i], "--tapdisarm")) g_tapDisarm = true;
-        if (!std::strcmp(argv[i], "--no-tapdisarm")) g_tapDisarm = false;
         if (!std::strcmp(argv[i], "--touchvisited")) g_touchVisited = true;
         if (!std::strcmp(argv[i], "--nostepmemo")) g_noStepMemo = true;
         if (!std::strcmp(argv[i], "--stepmemo")) g_noStepMemo = false;
         if (!std::strcmp(argv[i], "--supview")) g_supView = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-supview")) g_supView = false;
-        if (!std::strcmp(argv[i], "--lockxtick")) g_lockXTick = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--replaykeep")) g_replayKeep = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-replaykeep")) g_replayKeep = false;
         if (!std::strcmp(argv[i], "--replaykeepcheck")) g_replayKeep = g_replayKeepCheck = true;
-        if (!std::strcmp(argv[i], "--no-lockxtick")) g_lockXTick = false;
         if (!std::strcmp(argv[i], "--prevown")) g_prevOwn = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-prevown")) g_prevOwn = false;
+        if (!std::strcmp(argv[i], "--fed3640")) g_fed3640 = true;   // trigshadow.hpp
+        if (!std::strcmp(argv[i], "--portalrotsup")) g_portalRotSup = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--no-portalrotsup")) g_portalRotSup = false;
+        if (!std::strcmp(argv[i], "--rotspawntouch")) g_rotSpawnTouch = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--no-rotspawntouch")) g_rotSpawnTouch = false;
+        if (!std::strcmp(argv[i], "--padrotsup")) g_padRotSup = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--supplyrings")) g_supplyRings = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--orbrotsup")) g_orbRotSup = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--reccollchain")) g_recCollChain = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--orbchainonrec")) g_orbChainOnRec = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--behindorb")) g_behindOrb = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--atdiag")) g_atDiag = true;   // dynamics.hpp: observation only
+        if (!std::strcmp(argv[i], "--memguardshadow")) g_memGuardShadow = true;   // thread_pool.hpp
+        if (!std::strcmp(argv[i], "--unreaddiag")) g_unreadDiag = true;   // dynamics.hpp
+        if (!std::strcmp(argv[i], "--spawnlogshare")) g_spawnLogShare = true;   // shared_const.hpp
+        if (!std::strcmp(argv[i], "--no-spawnlogshare")) g_spawnLogShare = false;
+        if (!std::strcmp(argv[i], "--pagededup")) g_pageDedup = true;   // thread_pool.hpp
+        if (!std::strcmp(argv[i], "--no-pagededup")) g_pageDedup = false;
+        if (!std::strcmp(argv[i], "--scaledobb")) g_scaledObb = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--grouppar")) g_groupPar = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-grouppar")) g_groupPar = false;
         if (!std::strcmp(argv[i], "--groupparcheck")) g_groupPar = g_groupParCheck = true;
@@ -1123,10 +1193,6 @@ inline int cliMainOnce(int argc, char** argv) {
         // --ctrltouch: a touch-triggered Options trigger's controls switch is fired by the state (modifiers.hpp)
         if (!std::strcmp(argv[i], "--ctrlwinlag")) g_ctrlWinLag = true;
         if (!std::strcmp(argv[i], "--no-ctrlwinlag")) g_ctrlWinLag = false;
-        if (!std::strcmp(argv[i], "--recinterpsize")) g_recInterpSize = true;
-        if (!std::strcmp(argv[i], "--no-recinterpsize")) g_recInterpSize = false;
-        if (!std::strcmp(argv[i], "--recinterpslow")) g_recInterpSlow = true;
-        if (!std::strcmp(argv[i], "--no-recinterpslow")) g_recInterpSlow = false;
         // --spdsameonce: a second speed portal of one speed on a tick is not marked (speed.hpp)
         if (!std::strcmp(argv[i], "--partialbyx")) g_partialByX = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-partialbyx")) g_partialByX = false;
@@ -1148,17 +1214,19 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--no-shadowdashage")) g_shadowDashAge = false;
         if (!std::strcmp(argv[i], "--shadowareaxy0")) g_shadowAreaXy0 = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-shadowareaxy0")) g_shadowAreaXy0 = false;
+        if (!std::strcmp(argv[i], "--e9census")) g_e9cOn = true;   // e9census.hpp (observation only)
+        if (!std::strcmp(argv[i], "--reachcount")) g_reachOn = true;   // reach.hpp (observation only: counts how often the default-on switches' paths run)
         if (!std::strcmp(argv[i], "--noplaceformula")) g_noPlaceFormula = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-noplaceformula")) g_noPlaceFormula = false;
-        if (!std::strcmp(argv[i], "--noplaceturned")) g_noPlaceTurned = true;   // constants.hpp
-        if (!std::strcmp(argv[i], "--no-noplaceturned")) g_noPlaceTurned = false;
+        if (!std::strcmp(argv[i], "--xlockcover")) g_xlockCover = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--no-xlockcover")) g_xlockCover = false;
+        if (!std::strcmp(argv[i], "--camboundcover")) g_camBoundCover = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--no-camboundcover")) g_camBoundCover = false;
         if (!std::strcmp(argv[i], "--p2gravboth")) g_p2GravBoth = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--ringlivesize")) g_ringLiveSize = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-ringlivesize")) g_ringLiveSize = false;
         if (!std::strcmp(argv[i], "--shadowringobb")) g_shadowRingObb = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-shadowringobb")) g_shadowRingObb = false;
-        if (!std::strcmp(argv[i], "--incuevents")) g_incUEvents = true;   // constants.hpp
-        if (!std::strcmp(argv[i], "--no-incuevents")) g_incUEvents = false;
         if (!std::strcmp(argv[i], "--no-p2gravboth")) g_p2GravBoth = false;
         if (!std::strcmp(argv[i], "--dualgravtouch")) g_dualGravTouch = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-dualgravtouch")) g_dualGravTouch = false;
@@ -1168,18 +1236,31 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--no-shadowfollowtrig")) g_shadowFollowTrig = false;
         if (!std::strcmp(argv[i], "--shadowrandom")) g_shadowRandom = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-shadowrandom")) g_shadowRandom = false;
+        if (!std::strcmp(argv[i], "--shadowparticlenodraw")) g_shadowParticleNoDraw = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--shadowringrefire")) g_shadowRingRefire = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-shadowringrefire")) g_shadowRingRefire = false;
         if (!std::strcmp(argv[i], "--tapnarrowgate")) g_tapNarrowGate = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-tapnarrowgate")) g_tapNarrowGate = false;
         if (!std::strcmp(argv[i], "--trigsupplyonrec")) g_supplyOnRec = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-trigsupplyonrec")) g_supplyOnRec = false;
+        if (!std::strcmp(argv[i], "--tptouchobb")) g_tpTouchObb = true;   // constants.hpp (value-less: this loop is i < argc)
+        if (!std::strcmp(argv[i], "--no-tptouchobb")) g_tpTouchObb = false;
         if (!std::strcmp(argv[i], "--touchplayerobb")) g_touchPlayerObb = true;   // constants.hpp (value-less: this loop is i < argc)
         if (!std::strcmp(argv[i], "--no-touchplayerobb")) g_touchPlayerObb = false;
-        if (!std::strcmp(argv[i], "--togquiet")) g_togQuiet = true;   // constants.hpp
-        if (!std::strcmp(argv[i], "--no-togquiet")) g_togQuiet = false;
         if (!std::strcmp(argv[i], "--touchquiet")) g_touchQuiet = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-touchquiet")) g_touchQuiet = false;
+        if (!std::strcmp(argv[i], "--sametickedge")) g_sameTickEdge = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--no-sametickedge")) g_sameTickEdge = false;
+            if (!std::strcmp(argv[i], "--gravrevturn")) g_gravRevTurn = true;   // modifiers.hpp
+            if (!std::strcmp(argv[i], "--no-gravrevturn")) g_gravRevTurn = false;
+            if (!std::strcmp(argv[i], "--shadowrgord")) gdtrig::g_shadowRgOrd = true;   // trigshadow.hpp
+            if (!std::strcmp(argv[i], "--no-shadowrgord")) gdtrig::g_shadowRgOrd = false;
+            if (!std::strcmp(argv[i], "--shadowrevkeepever")) gdcol::g_shadowRevKeepEver = true;   // shadow_lite.hpp
+            if (!std::strcmp(argv[i], "--no-shadowrevkeepever")) gdcol::g_shadowRevKeepEver = false;
+            if (!std::strcmp(argv[i], "--slopeofflag")) g_slopeOffLag = true;   // constants.hpp
+            if (!std::strcmp(argv[i], "--no-slopeofflag")) g_slopeOffLag = false;
+            if (!std::strcmp(argv[i], "--taptrialshring")) g_tapTrialShRing = true;   // constants.hpp
+            if (!std::strcmp(argv[i], "--no-taptrialshring")) g_tapTrialShRing = false;
         if (!std::strcmp(argv[i], "--trigsupplycentre")) g_supplyCentre = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-trigsupplycentre")) g_supplyCentre = false;
         if (!std::strcmp(argv[i], "--shadowtimecover")) g_shadowTimeCover = true;   // constants.hpp
@@ -1192,6 +1273,8 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--no-camfloorfresh")) dp::gdcam::g_camFloorFresh = false;
         if (!std::strcmp(argv[i], "--camtpvoid")) dp::gdcam::g_camTpVoid = true;   // cam_model.hpp
         if (!std::strcmp(argv[i], "--no-camtpvoid")) dp::gdcam::g_camTpVoid = false;
+        if (!std::strcmp(argv[i], "--camexitaxis")) dp::gdcam::g_camExitAxis = true;   // cam_model.hpp
+        if (!std::strcmp(argv[i], "--no-camexitaxis")) dp::gdcam::g_camExitAxis = false;
         if (!std::strcmp(argv[i], "--areacentrecover")) gdtrig::g_areaCentreCover = true;   // trigshadow.hpp
         if (!std::strcmp(argv[i], "--no-areacentrecover")) gdtrig::g_areaCentreCover = false;
         if (!std::strcmp(argv[i], "--touchownoff")) gdtrig::g_touchOwnOff = true;   // trigshadow.hpp
@@ -1254,8 +1337,6 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--no-seamkeepon")) g_seamKeepOn = false;
         if (!std::strcmp(argv[i], "--sametick")) g_sameTick = true;
         if (!std::strcmp(argv[i], "--no-sametick")) g_sameTick = false;
-        if (!std::strcmp(argv[i], "--offafter")) g_offAfter = true;
-        if (!std::strcmp(argv[i], "--no-offafter")) g_offAfter = false;
         if (!std::strcmp(argv[i], "--waveslopeminik") && i + 1 < argc)
             std::sscanf(argv[i + 1], "%lf,%lf,%lf", &g_wsMiniR, &g_wsMiniL, &g_wsMiniY);
         if (!std::strcmp(argv[i], "--no-waveslopeminik")) g_wsMiniR = g_wsMiniL = g_wsMiniY = -1.0;
@@ -1284,8 +1365,6 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--startp2left") && i + 1 < argc) g_startP2Left = std::atoi(argv[i + 1]);   // constants.hpp (--shadowp2dir)
         if (!std::strcmp(argv[i], "--startrhover2") && i + 1 < argc) g_startRHover2 = std::atoi(argv[i + 1]);   // constants.hpp
         // --dualendrot: a wave that ends the dual as the second body hands over its angle (constants.hpp)
-        if (!std::strcmp(argv[i], "--autostop")) g_autoStop = true;
-        if (!std::strcmp(argv[i], "--no-autostop")) g_autoStop = false;
         // --rotnospawn: a Rotate's walk does not enter its triggers' targets (dynamics.hpp)
         // --formularec: a formula-driven object reads its recording while its boxes agree (dynamics.hpp)
         // --recprov rec,anchor,reach: whose attempt the recording and the anchor's rows are (dynamics.hpp)
@@ -1298,8 +1377,6 @@ inline int cliMainOnce(int argc, char** argv) {
                 g_recProvReach = c;
             }
         }
-        if (!std::strcmp(argv[i], "--dynobbrot")) g_dynObbRot = true;
-        if (!std::strcmp(argv[i], "--no-dynobbrot")) g_dynObbRot = false;
         // --gravchain (removed) / --tptrigspawn (removed): a spawned gravity / teleport trigger at the x its chain fires it (modifiers.hpp)
         // --sdelaychains: the old chain walks read the Spawn delays (triggers.hpp chainDelayS)
         // --gravtouch: a touch-triggered gravity trigger fired by the touching state; --startgmod V seeds it
@@ -1318,13 +1395,15 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--tpexitrot")) g_tpExitRot = true;
         if (!std::strcmp(argv[i], "--no-tpexitrot")) g_tpExitRot = false;
         if (!std::strcmp(argv[i], "--tpexitmove")) g_tpExitMove = true;
+        if (!std::strcmp(argv[i], "--pcspawn")) g_pcSpawn = true;   // (modifiers.hpp) on by default
+        if (!std::strcmp(argv[i], "--no-pcspawn")) g_pcSpawn = false;   // the off arm
+        if (!std::strcmp(argv[i], "--ctrlwinrelease")) g_ctrlWinRelease = true;   // (frames.hpp) on by default
+        if (!std::strcmp(argv[i], "--no-ctrlwinrelease")) g_ctrlWinRelease = false;   // the off arm
         if (!std::strcmp(argv[i], "--no-tpexitmove")) g_tpExitMove = false;
         if (!std::strcmp(argv[i], "--nocolone")) g_noColOneWay = true;
         if (!std::strcmp(argv[i], "--no-nocolone")) g_noColOneWay = false;
         if (!std::strcmp(argv[i], "--nocolstatic")) g_noColStatic = true;
         if (!std::strcmp(argv[i], "--no-nocolstatic")) g_noColStatic = false;
-        if (!std::strcmp(argv[i], "--touchretimecause")) g_touchRetimeCause = true;   // dynamics.hpp
-        if (!std::strcmp(argv[i], "--no-touchretimecause")) g_touchRetimeCause = false;
         if (!std::strcmp(argv[i], "--touchretimemixed")) g_touchRetimeMixed = true;   // dynamics.hpp (off by default)
         // --slambox: a slam step is skipped by the recorded attempt's own box (constants.hpp)
         // --rectouch uid:tick,... ("-" = none): the boxes GD fired in the recorded attempt (dynamics.hpp)
@@ -1343,7 +1422,6 @@ inline int cliMainOnce(int argc, char** argv) {
                 p = q + 1;
             }
         }
-        if (!std::strcmp(argv[i], "--moverextendvel")) g_moverExtendVel = true;
         // --ghostlevels <file> / --swapbodies / --bodybit <1|2>: one body of a two-player level against the other's plan (frames.hpp g_ghostOn)
         if (!std::strcmp(argv[i], "--ghostlevels") && i + 1 < argc) {
             std::ifstream gf(argv[i + 1]);
@@ -1414,13 +1492,15 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--trigshadowuid") && i + 1 < argc) { std::stringstream us(argv[i + 1]); std::string tk; while (std::getline(us, tk, ',')) if (!tk.empty()) g_trigLive.watch[std::atoi(tk.c_str())] = {}; }   // U[,U...]: report these uids one by one (trigshadow_live.hpp, observation only)
         if (!std::strcmp(argv[i], "--trigshadowrandlog") && i + 1 < argc) gdtrig::g_randLogFile = argv[i + 1];   // FILE (observation only, default off): the draws of a Random / Advanced Random in the replay of a parentless timeline (trigshadow.hpp g_randLogFile)
         if (!std::strcmp(argv[i], "--trigshadowtable") && i + 1 < argc) g_trigLive.tableFile = argv[i + 1];   // FILE (observation only): with --trigshadowlive, write one row per trigger of the shadow (modelled / fed / reason) after the load (trigshadow_live.hpp writeTable)
-        if (!std::strcmp(argv[i], "--trigshadowgd") && i + 1 < argc) g_trigLive.gdDir = argv[i + 1];   // DIR with dump.csv and grouptrace_last.txt: with --trigshadowcheck, the compared movers are also held against the game's rows (trigshadow_live.hpp)
+        if (!std::strcmp(argv[i], "--trigshadowgd") && i + 1 < argc) g_trigLive.gdDir = argv[i + 1], g_trigLive.gdReset();   // DIR with dump.csv and grouptrace_last.txt: with --trigshadowcheck, the compared movers are also held against the game's rows (trigshadow_live.hpp)
         if (!std::strcmp(argv[i], "--trigshadowevshift") && i + 1 < argc) g_trigLive.evShift = std::atoi(argv[i + 1]);   // the step an Event is applied at, relative to the call tick (default 1)
         if (!std::strcmp(argv[i], "--trigshadowopts") && i + 1 < argc) g_trigLive.optList = argv[i + 1];   // remap,editwide,angle,radial,areascale,items,screen,multi,scale=LVL | all (trigshadow_live.hpp ensure(), observation only)
         if (!std::strcmp(argv[i], "--trigshadowreportfull")) g_trigLive.reportFull = true;   // (print only) every repeated report of the live shadow carries its long tables, one line a supplied uid and a worlds bucket, as each did before 2026-11-18; default: the last report only (trigshadow_live.hpp reportFull)
         if (!std::strcmp(argv[i], "--trigshadowxcont")) g_trigLive.xcont = true;   // a parentless timeline's replay goes on past the end of --xtrack along the x the call's earlier layers had (trigshadow_live.hpp replayInto), one tick at a time
         if (!std::strcmp(argv[i], "--trigsupplycam")) g_trigLive.supplyCam = true;   // with --trigsupply-group and --trigshadowopts camlock,cammodel=LEVEL (add `screen` for the screen-type Areas to run on the model, as cammodel= alone did before 11-15): a group a Move locked to the camera X acts on is supplied from the camera model (default off)
         if (!std::strcmp(argv[i], "--trigshadowworld")) g_trigLive.supplyWorld = true;   // the live shadow steps with the world x and y (an --xtrack with y / gframe columns; a turned frame's progress axis): a vertical channel's crossing triggers are read (default off; trigshadow_live.hpp)
+        if (!std::strcmp(argv[i], "--no-touchrotgp")) g_touchRotGp = false;   // the off arm (default on)
+        if (!std::strcmp(argv[i], "--touchrotgp")) g_touchRotGp = true;   // triggers.hpp (T286): a touch Rotate Gameplay is a box of the touch latch
         if (!std::strcmp(argv[i], "--trigsupplyarea")) g_trigLive.supplyArea = true;   // with --trigsupply-all: the objects an Area Move / Scale acts on are supply movers (an Area's displacement reaches the model's collision)
         if (!std::strcmp(argv[i], "--trigsupplydeco")) g_trigLive.supplyDeco = true;   // with --trigshadowlive --trigsupply-all: a decoration (type 7) member nothing reads does not keep its group from being supplied (default off; trigshadow_live.hpp buildDecoInert)
         if (!std::strcmp(argv[i], "--trigsupply-all")) g_trigLive.supplyAll = true;   // with --trigshadowlive: every group a Move / Rotate / Scale the shadow runs targets is a candidate for the supply; the load tests (coverage, camera reader, moved touch box, touch behind the anchor) drop the ones that cannot be (default off)
@@ -1474,13 +1554,19 @@ inline int cliMainOnce(int argc, char** argv) {
         // the portal pass (constants.hpp)
         if (!std::strcmp(argv[i], "--portalobb")) g_portalObb = true;
         if (!std::strcmp(argv[i], "--no-portalobb")) g_portalObb = false;
-        if (!std::strcmp(argv[i], "--obbscale")) g_obbScale = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--capholdclass")) g_capHoldClass = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-capholdclass")) g_capHoldClass = false;
+        if (!std::strcmp(argv[i], "--capboxclass")) g_capBoxClass = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--no-capboxclass")) g_capBoxClass = false;
+        if (!std::strcmp(argv[i], "--ringchainhop")) g_ringChainHop = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--no-ringchainhop")) g_ringChainHop = false;
+        if (!std::strcmp(argv[i], "--tprotkeepx")) g_tpRotKeepX = true;   // constants.hpp
+        if (!std::strcmp(argv[i], "--no-tprotkeepx")) g_tpRotKeepX = false;
+        if (!std::strcmp(argv[i], "--tplate")) gdtrig::g_tpLate = true;   // trigshadow.hpp
+        if (!std::strcmp(argv[i], "--no-tplate")) gdtrig::g_tpLate = false;
         if (!std::strcmp(argv[i], "--capholdpair")) g_capHoldPair = true;   // constants.hpp
         if (!std::strcmp(argv[i], "--no-capholdpair")) g_capHoldPair = false;
         if (!std::strcmp(argv[i], "--shadowsupply")) g_shadowSupply = true;   // constants.hpp
-        if (!std::strcmp(argv[i], "--xtrackworld")) g_xTrackWorld = true;   // dynamics.hpp: keep --xtrack's y / gframe columns (g_xTrackW) for --autotrigframe's turned-frame anchors (default off: the columns are dropped; --trigshadowworld keeps them too)
         if (!std::strcmp(argv[i], "--xtrackchan")) g_xTrackChan = true;   // dynamics.hpp: a channelled auto trigger behind the anchor is dated from the first --xtrack row in its channel (the file's rotch column)
         if (!std::strcmp(argv[i], "--shadowspiderjump")) g_shadowSpiderJump = true;   // constants.hpp: the spider jump grace clock from the body's stamp and the phase bit
         if (!std::strcmp(argv[i], "--no-shadowsupply")) g_shadowSupply = false;
@@ -1488,7 +1574,6 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--no-shadowdual")) g_shadowDual = false;
         if (!std::strcmp(argv[i], "--forceboxon")) g_forceBoxOn = true;   // modifiers.hpp
         if (!std::strcmp(argv[i], "--no-forceboxon")) g_forceBoxOn = false;
-        if (!std::strcmp(argv[i], "--no-obbscale")) g_obbScale = false;
         if (!std::strcmp(argv[i], "--portalobbmode")) g_portalObbMode = true;
         if (!std::strcmp(argv[i], "--no-portalobbmode")) g_portalObbMode = false;
         if (!std::strcmp(argv[i], "--portalobbinv")) g_portalObbInv = true;   // speed.hpp
@@ -1581,8 +1666,6 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--no-csvrows")) g_csvRows = false;               // LevelTextCache::rows, on by default
         if (!std::strcmp(argv[i], "--csvrowscheck")) g_csvRowsCheck = true;         // debug, level_loader.hpp CsvRows
         if (!std::strcmp(argv[i], "--rotfitcheck")) g_rotFitCheck = true;           // debug, level_loader.hpp stage 1''
-        if (!std::strcmp(argv[i], "--incplace")) g_incPlace = true;                 // dynamics.hpp, on by default
-        if (!std::strcmp(argv[i], "--no-incplace")) g_incPlace = false;
         if (!std::strcmp(argv[i], "--incplacecheck")) g_incCheck = true;            // debug: also place the plain way, compare
         if (!std::strcmp(argv[i], "--statecross")) g_stateCross = true;   // search_key.hpp, on by default
         if (!std::strcmp(argv[i], "--no-statecross")) g_stateCross = false;
@@ -1590,10 +1673,10 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--no-crosscx")) g_crossCxHeads = false;
         if (!std::strcmp(argv[i], "--crossbehind")) g_crossBehind = true;   // search_key.hpp
         if (!std::strcmp(argv[i], "--no-crossbehind")) g_crossBehind = false;
+        if (!std::strcmp(argv[i], "--crossbehindturn")) g_crossBehindTurn = true;   // dynamics.hpp
+        if (!std::strcmp(argv[i], "--no-crossbehindturn")) g_crossBehindTurn = false;
         if (!std::strcmp(argv[i], "--crossminlag") && i + 1 < argc) g_crossMinLag = std::max(1, std::atoi(argv[i + 1]));
         if (!std::strcmp(argv[i], "--crosslagunit") && i + 1 < argc) g_crossLagUnit = std::max(1, std::atoi(argv[i + 1]));
-        if (!std::strcmp(argv[i], "--incanchor")) g_incAnchor = true;               // dynamics.hpp, on by default
-        if (!std::strcmp(argv[i], "--no-incanchor")) g_incAnchor = false;
         // --firebcheck: count violations of fireB's invariant (a set bit with no
         // tick, or a tick with no bit) and print the totals at the end.
         if (!std::strcmp(argv[i], "--firebcheck")) g_fireBCheck = true;
@@ -1686,6 +1769,57 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--touchseed") && i + 1 < argc) g_touchSeedArg = argv[i + 1];
         // --xtrackwalk <trace.csv>: the model walk's own x for the ticks between the end of --xtrack and the anchor (see where it is read, before the autonomous triggers are dated).
         if (!std::strcmp(argv[i], "--xtrackwalk") && i + 1 < argc) g_xTrackWalkPath = argv[i + 1];
+        // --keyframes <file> (T267, default off): the segment tables of the Keyframe Animate triggers (kfsegs.csv: attempt,tick,trig,idx,n,duration,easing,rate,refOnly,spawnGroup,spawnDelay,proximity,spawned,curve,curveLength,
+        // refRunDuration,timeMode,keyframeObject,pdx,pdy,px,py,scaleX,scaleY,rotation,...), the first table of each trigger uid in the file. The trigger shadow then runs those triggers (trigshadow.hpp KfTrig).
+        if (!std::strcmp(argv[i], "--keyframes") && i + 1 < argc) {
+            gdtrig::g_kfTable.clear();
+            std::ifstream kf(argv[i + 1]);
+            std::string ln; std::map<std::string, int> col; bool hdr = true;
+            std::map<std::pair<int, int>, std::pair<long long, long long>> first;   // (uid, animation) -> (attempt, tick) of the table taken
+            while (std::getline(kf, ln)) {
+                if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                std::vector<std::string> f; size_t q = 0;
+                while (true) { const size_t r = ln.find(',', q); f.push_back(ln.substr(q, r == std::string::npos ? std::string::npos : r - q)); if (r == std::string::npos) break; q = r + 1; }
+                if (hdr) { for (size_t k = 0; k < f.size(); ++k) col[f[k]] = (int)k; hdr = false; continue; }
+                auto num = [&](const char* name) -> double { const auto it = col.find(name); return it == col.end() || (size_t)it->second >= f.size() ? 0.0 : std::atof(f[(size_t)it->second].c_str()); };
+                const int uid = (int)num("trig");
+                const std::pair<long long, long long> key{(long long)num("attempt"), (long long)num("tick")};
+                const int anim = (int)num("anim");
+                const auto fi = first.find({uid, anim});
+                if (fi == first.end()) first[{uid, anim}] = key; else if (fi->second != key) continue;
+                gdtrig::KfEntry e;
+                e.dur = num("duration"); e.ease = (int)num("easing"); e.rate = (float)num("rate"); e.refOnly = num("refOnly") != 0.0; e.spawnGroup = (int)num("spawnGroup");
+                e.proximity = num("proximity") != 0.0; e.curve = num("curve") != 0.0; e.curveLen = num("curveLength"); e.refRun = num("refRunDuration");
+                e.pdx = (float)num("pdx"); e.pdy = (float)num("pdy"); e.sclX = num("scaleX"); e.sclY = num("scaleY"); e.rot = num("rotation"); e.spawnDelay = (float)num("spawnDelay");
+                auto& tabs = gdtrig::g_kfTable[uid];
+                if (num("idx") == 0.0) tabs.emplace_back();
+                if (tabs.empty()) continue;
+                auto& v = tabs.back().e;
+                if ((size_t)num("idx") != v.size()) continue;
+                v.push_back(e);
+            }
+            for (auto& kv : gdtrig::g_kfTable) for (auto& tb : kv.second) tb.finish();
+            gdtrig::g_kfOn = !gdtrig::g_kfTable.empty();
+            std::printf("keyframes: %zu trigger table(s) from %s (%s)\n", gdtrig::g_kfTable.size(), argv[i + 1], gdtrig::g_kfOn ? "on" : "empty");
+            if (const char* kt = std::getenv("KFTEST")) {   // diagnosis only: KFTEST=<uid>,<anim index>,<steps> prints the offset the evaluator gives at each step (the command time as stepCommands adds it) and stops
+                int tu = 0, ta = 0, ts = 0;
+                if (std::sscanf(kt, "%d,%d,%d", &tu, &ta, &ts) == 3) {
+                    const auto fi = gdtrig::g_kfTable.find(tu);
+                    if (fi != gdtrig::g_kfTable.end() && (size_t)ta < fi->second.size()) {
+                        double tm = 0.0; uint64_t sp = 0;
+                        for (int n = 1; n <= ts; ++n) {
+                            tm += (double)(float)(1.0 / 240.0);
+                            double X = 0, Y = 0; std::vector<std::pair<int, double>> fr;
+                            fi->second[(size_t)ta].eval(tm, X, Y, &sp, &fr);
+                            std::printf("kftest: %d %.9f %.9f", n, X, Y);
+                            for (const auto& f : fr) std::printf(" spawn %d delay %.4f", f.first, f.second);
+                            std::printf("\n");
+                        }
+                    }
+                    std::exit(0);
+                }
+            }
+        }
         // --xtrack <file>: GD's x per tick behind the anchor (g_xTrack).
         if (!std::strcmp(argv[i], "--xtrack") && i + 1 < argc) {
             g_xTrack.clear();
@@ -1839,6 +1973,10 @@ inline int cliMainOnce(int argc, char** argv) {
         // Instrumentation only (dp/clearance.hpp). Reads the children after they
         // are stepped and keyed; never feeds anything back into the search.
         if (!std::strcmp(argv[i], "--clearprobe")) g_clearProbe = true;
+        if (!std::strcmp(argv[i], "--tptrigjumpnext")) g_tpTrigJumpNext = true;   // a crossing Teleport trigger that moves x forward leaves its crossings to the next tick, as the orb's does (shadow_step.hpp; default off)
+        if (!std::strcmp(argv[i], "--rotchanwide")) g_rotChanWide = true;   // swarm channels above 15 (frames.hpp rotSlotOf; default off)
+        if (!std::strcmp(argv[i], "--objchangate")) gdcol::g_objChanGate = true;   // an object whose swarm channel (+0x700) differs from the layer's (+0x33c) is not touched (collide.hpp collisionCheckObjects; default off)
+        if (!std::strcmp(argv[i], "--spiderdbg")) gdcol::spider::debugOn() = true;   // spider.hpp (observation only): print each teleport's two world queries -- the strip, the solids and hazards found, in the order the game sorts them
         if (!std::strcmp(argv[i], "--portaudit")) g_portAudit = true;   // port_audit.hpp
         if (!std::strcmp(argv[i], "--capaudit")) g_capAudit = true;   // cap_audit.hpp
         if (!std::strcmp(argv[i], "--capauditevery") && i + 1 < argc) g_capAuditEvery = std::max(1, std::atoi(argv[i + 1]));   // cap_audit.hpp: every N-th capped layer (default 10)
@@ -1875,6 +2013,10 @@ inline int cliMainOnce(int argc, char** argv) {
         // Value-less, so it lives in this loop (see the note just below): the
         // argc-1 loop would drop it silently whenever it is passed last.
         if (!std::strcmp(argv[i], "--rotqtoggle")) g_rotQToggle = true;
+        if (!std::strcmp(argv[i], "--rottouchoff")) g_rotTouchOff = true;
+        if (!std::strcmp(argv[i], "--no-rottouchoff")) g_rotTouchOff = false;
+        if (!std::strcmp(argv[i], "--ctrlcrossdual")) g_ctrlCrossDual = true;
+        if (!std::strcmp(argv[i], "--no-ctrlcrossdual")) g_ctrlCrossDual = false;
         if (!std::strcmp(argv[i], "--touchcensus")) g_touchCensus = true;   // value-less, same reason
         if (!std::strcmp(argv[i], "--lagfit")) g_lagFitDbg = true;   // print only
         // --keycensus: count, per touch box, how often it divided the dedupe
@@ -1946,9 +2088,6 @@ inline int cliMainOnce(int argc, char** argv) {
         // object at load and print the residual. Diagnostic only -- it does not
         // place anything (see RotSpec).
         if (!std::strcmp(argv[i], "--rotcheck")) g_rotCheck = true;
-        // --no-rotcompute: back to the recording (or to standing still) for
-        // every turned object, for A/B against the computed orbit.
-        if (!std::strcmp(argv[i], "--no-rotcompute")) g_rotCompute = false;
         // --no-rotsplit: keep the recording for turned objects instead of the
         // computed orbit (stage 1' A/B).
         // --stripvetoorder (removed): a ramp's strip is vetoed only by the ramps GD's slope map holds (off by
@@ -1966,6 +2105,7 @@ inline int cliMainOnce(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--no-ladderfirsthit")) g_ladderFirstHit = false;
         // --capenvelope: a thinned cap class keeps its lowest and highest state (g_capEnvelope).
         if (!std::strcmp(argv[i], "--capenvelope")) g_capEnvelope = true;
+        if (!std::strcmp(argv[i], "--rotpretaplazy")) g_rotPreTapLazy = true;
         if (!std::strcmp(argv[i], "--gridgroundpress")) g_gridGroundPress = true;   // search_census.hpp (design v4 S2)
         if (!std::strcmp(argv[i], "--gridgroundpresscube")) g_gridGroundPress = g_gridGroundPressCube = true;   // search_census.hpp: the grounded unlock for a cube only
         if (!std::strcmp(argv[i], "--gridringpress")) g_gridRingPress = true;   // search_census.hpp
@@ -2220,6 +2360,7 @@ inline int cliMainOnce(int argc, char** argv) {
         }
         if (!std::strcmp(argv[i], "--dyndbg")) g_dynDbg = std::atoi(argv[i + 1]);
         if (!std::strcmp(argv[i], "--dynposdump")) { g_dynPosDumpT.clear(); for (const char* q = argv[i + 1]; *q;) { char* e = nullptr; const long long v = std::strtoll(q, &e, 10); if (e == q) break; g_dynPosDumpT.push_back(v); q = (*e == ',') ? e + 1 : e; } }   // model.hpp
+        if (!std::strcmp(argv[i], "--obbdump") && std::sscanf(argv[i + 1], "%lf,%lf", &g_obbDumpLo, &g_obbDumpHi) != 2) { g_obbDumpLo = 0.0; g_obbDumpHi = -1.0; }   // constants.hpp
         if (!std::strcmp(argv[i], "--geodump") && i + 4 < argc) {
             if (g_geoDumpF) std::fclose(g_geoDumpF);
             g_geoDumpF = std::fopen(argv[i + 1], "w");
@@ -3009,6 +3150,21 @@ inline int cliMainOnce(int argc, char** argv) {
         g_touch = loadTouchTriggers(trigPath, grpPath, winTouch ? x0 : -1e18,
                                     &objTypes,
                                     &objPos);
+        g_rotTouchBoxes.clear();
+        if (g_touchRotGp) {   // --touchrotgp (T286): the touch Rotate Gameplay triggers are boxes of a latch of their own (State::trig bits kTouchBits + r), not of the 32-bit window of g_touch
+            std::vector<RotTouchBox> rb;
+            if (!g_levelCsv.empty()) { std::istringstream cs(g_levelCsv); rb = loadRotTouchBoxes(cs); }
+            else { std::ifstream fs(argv[1]); if (fs) rb = loadRotTouchBoxes(fs); }
+            size_t behind = 0;
+            for (const RotTouchBox& r : rb) {
+                if (x0 > 0.0 && r.cx < x0 - 100.0) { ++behind; continue; }   // behind the anchor: its channel switch is in the anchor's seed (--startrotq), not in the future
+                g_rotTouchBoxes.push_back(r);
+            }
+            std::stable_sort(g_rotTouchBoxes.begin(), g_rotTouchBoxes.end(), [](const RotTouchBox& p, const RotTouchBox& q) { return p.cx < q.cx; });
+            size_t leftOut = 0;
+            if (g_rotTouchBoxes.size() > 32) { leftOut = g_rotTouchBoxes.size() - 32; g_rotTouchBoxes.resize(32); }   // the mask's spare half is 32 bits wide
+            lprintf("touchrotgp: %zu touch Rotate Gameplay box(es) in the rot latch (State::trig bits %d..%d; %zu behind the anchor, %zu past the 32 the spare half holds); the window g_touch has %zu boxes of %d\n", g_rotTouchBoxes.size(), (int)kTouchBits, (int)kTouchBits + (int)g_rotTouchBoxes.size() - 1, behind, leftOut, g_touch.size(), (int)kTouchBits);
+        }
         if (std::getenv("TSEV_BOXES"))   // diagnosis (env, off): the touch boxes the model loaded (the latch's bits, in order)
             for (size_t b = 0; b < g_touch.size(); ++b) std::printf("touchbox %zu uid %d cx %.1f cy %.1f hw %.1f hh %.1f\n", b, g_touch[b].uid, g_touch[b].cx, g_touch[b].cy, g_touch[b].hw, g_touch[b].hh);
         for (size_t b = 0; b < g_touch.size(); ++b) {
@@ -3055,11 +3211,13 @@ inline int cliMainOnce(int argc, char** argv) {
         // box reads the PARENT's button and so the held parent has to survive the tick before.
         g_pressWin.clear();
         g_actMask = TouchMask{};
+        g_touchOffMask = TouchMask{};
         for (size_t b = 0; b < g_touch.size() && b < (size_t)kTouchBits; ++b) {
             if (g_touch[b].press)
                 g_pressWin.push_back({g_touch[b].cx - g_touch[b].hw - 35.0,
                                       g_touch[b].cx + g_touch[b].hw + 15.0, (int)b});
             if (g_touch[b].activator) g_actMask |= touchBit((int)b);
+            if (g_touch[b].offSwitch && !g_touch[b].offUids.empty()) g_touchOffMask |= touchBit((int)b);
         }
         g_chanSwitch.clear();
         readChanSwitchers(rotQPath.empty() ? rotQPathBeside(argv[1]) : rotQPath);   // --chantog
@@ -3077,6 +3235,11 @@ inline int cliMainOnce(int argc, char** argv) {
         }
         g_autoTrig = loadAutoTriggers(trigPath, grpPath);
         g_supplyMoverUids.clear();
+        g_collChainUids.clear();
+        if (g_recCollChain) {
+            g_collChainUids = loadCollisionChainMovers(trigPath, grpPath);
+            std::printf("reccollchain: %zu object(s) a Collision trigger's chain moves are read from their recording rows (--reccollchain)\n", g_collChainUids.size());
+        }
         gdev::g_supplyEventUids.clear();
         g_supplyOnHook = g_trigLive.supplyAll ? &supplyOnHookFn : nullptr;   // T29: the shadow's on/off for an object with no recording (the hook itself asks supplyOn())
         g_supplyOnSyncHook = g_trigLive.supplyAll ? &supplyOnSync : nullptr;   // (dynamics.hpp sqGateAnchored: the same answers, kept from call to call)
@@ -3084,6 +3247,11 @@ inline int cliMainOnce(int argc, char** argv) {
         if (g_trigLive.supplyAll) {   // --trigsupply-all: the objects a Spawn's chain moves are movers (level_loader.hpp emit()), so the supply has something to place without a recording
             g_supplyMoverUids = loadSpawnReachedMovers(trigPath, grpPath);
             std::printf("trigsupply: %zu object(s) a Spawn's chain moves can be taken in as movers (--trigsupply-all; those with no recording and no other controller)\n", g_supplyMoverUids.size());
+            if (g_supplyRings) {   // --supplyrings: the toggle rings a plain Move / Rotate moves (see loadMovedRings)
+                const std::unordered_set<int> rg = loadMovedRings(trigPath, grpPath);
+                g_supplyMoverUids.insert(rg.begin(), rg.end());
+                std::printf("trigsupply: %zu toggle ring(s) a Move / Rotate moves are movers (--supplyrings)\n", rg.size());
+            }
             if (!g_trigDroppedOrbObjs.empty()) {   // the objects a Toggle Orb past the touch-box window switches: no box of the model's switches them in this call, the shadow's timeline does (the orb's token), so the supply answers for them as for an Event chain's
                 for (const int u : g_trigDroppedOrbObjs) { g_supplyMoverUids.insert(u); gdev::g_supplyEventUids.insert(u); }
                 std::printf("trigsupply: %zu object(s) a Toggle Orb past the touch-box window switches take the shadow's on / off (those with no recording)\n", g_trigDroppedOrbObjs.size());
@@ -3095,8 +3263,8 @@ inline int cliMainOnce(int argc, char** argv) {
             }
         }
         // --autostop: for every entry, the Stop entries that name its root Move.
-        g_autoStopBy.assign(g_autoStop ? g_autoTrig.size() : 0, {});
-        if (g_autoStop) {
+        g_autoStopBy.assign(g_autoTrig.size(), {});
+        {
             std::unordered_map<int, int> autoIdx;
             for (size_t a = 0; a < g_autoTrig.size(); ++a)
                 if (g_autoTrig[a].stopMoves.empty()) autoIdx[g_autoTrig[a].uid] = (int)a;
@@ -3771,12 +3939,33 @@ inline int cliMainOnce(int argc, char** argv) {
                         x0, g_startGmod, cross);
         }
     }
+    // --tptouchobb (constants.hpp): a touch-triggered Teleport box that is a turned object is met by its oriented box
+    if (g_tpTouchObb) {
+        size_t nTp = 0;
+        for (TpTouchBox& b : g_tpTouchBoxes) {
+            b.turned = false;
+            if (b.event) continue;
+            const auto it = g_obb.find(b.boxUid);
+            if (it == g_obb.end()) continue;
+            const double rotDeg = -std::atan2(it->second.s, it->second.c) * 180.0 / 3.14159265358979;
+            // GameObject::updateIsOriented: GD sets the oriented flag only when (int)rotation is not a multiple of 90
+            // (so 90.4 degrees stays an AABB). The small bias keeps float noise off an exact multiple.
+            const int irot = (int)(rotDeg + (rotDeg >= 0 ? 1e-4 : -1e-4));
+            if (irot % 90 == 0) continue;
+            b.turned = true;
+            b.thw = it->second.hw;
+            b.thh = it->second.hh;
+            b.trot = rotDeg;
+            ++nTp;
+        }
+        if (nTp) std::printf("tptouchobb: %zu touch teleport box(es) met by their turned box\n", nTp);
+    }
     // --tptouchseed (constants.hpp): the touch-triggered Teleport box the anchor's body already overlaps is the one this branch fired last
     if (g_tpTouch && g_teleportTrig && init.frame == 0 && !init.dual && !init.rev && init.tpTouch == 0) {
         const double ph = (init.mode == 4 && init.mini) ? kWaveContactHalfMini : playerHalf(init.mode, init.mini != 0);
         for (size_t i = 0; i < g_tpTouchBoxes.size(); ++i) {
             const TpTouchBox& b = g_tpTouchBoxes[i];
-            if (!b.event && std::fabs((double)init.xAbs - b.cx) <= b.hw + ph && std::fabs((double)init.y - b.cy) <= b.hh + ph) {
+            if (!b.event && tpTouchMeets(b, (double)init.xAbs, (double)init.y, ph)) {
                 init.tpTouch = (uint8_t)(i + 1);
                 std::printf("tptouchseed: the anchor at x=%.1f is inside the touch teleport box uid %d (spent)\n", x0, b.t.uid);
                 break;
@@ -3884,6 +4073,7 @@ inline int cliMainOnce(int argc, char** argv) {
             a.rot = col(f, "rot", 0);
             // --areaadd: GD reads the pair the mode names (x / y, or angle / distance), so the other pair's variation is moot
             const bool modeXY = g_areaAdd && a.id == 3006 && a.xy, modeAD = g_areaAdd && a.id == 3006 && !a.xy;
+            if (modeXY || modeAD) reachHit(reachc::areaadd);
             const bool varies = col(f, "lenV", 0) != 0 || col(f, "offV", 0) != 0 || col(f, "offYV", 0) != 0
                                 || (!modeAD && (col(f, "moveXV", 0) != 0 || col(f, "moveYV", 0) != 0))
                                 || (!modeXY && (col(f, "moveDistV", 0) != 0 || col(f, "angleV", 0) != 0))
@@ -5320,6 +5510,16 @@ inline int cliMainOnce(int argc, char** argv) {
                 std::printf("seed: tpmark WARNING %d overlapping fired teleports, only two fit State::tpMarkA/B\n", nOver);
         }
     }
+    // --ctrlcrossdual, a run from the level's head: the Options triggers BEHIND the start x (a level's first optp1 2899 sits at x -75) have fired before the first tick, as in GD (its ctrlOff column is 1 from tick 1 to the
+    // crossing of the next lowering trigger). Nothing seeds State::ctrlT at the head (the seed below reads an anchor's hist), so the model took a press GD refuses: a custom level's cold plan pressed at t=19, the model jumped,
+    // GD did not, and the flight hung at the floor for 40,000 ticks. The state is the last non-gated trigger of the start channel (0) at or behind the start x.
+    if (g_ctrlCrossDual && t0 <= 1 && !g_ownsHist && init.frame == 0 && !init.dual) {
+        int st1 = 0, st2 = 0;
+        for (const CtrlTrig& ct : g_ctrlTrigs) { if (ct.cx > (double)init.xAbs) break; if (!ct.gated && ct.chan == 0) st1 = ct.v == 1 ? 1 : 0; }
+        for (const CtrlTrig2& ct : g_ctrlTrigs2) { if (ct.cx > (double)init.xAbs) break; if (!ct.gated && ct.chan == 0) st2 = ct.v == 1 ? 1 : 0; }
+        init.ctrlT = (uint8_t)st1; init.ctrlT2 = (uint8_t)st2;
+        if (st1 || st2) std::printf("seed: --ctrlcrossdual at the head: State::ctrlT = %d, ctrlT2 = %d (the Options triggers behind x %.1f)\n", st1, st2, (double)init.xAbs);
+    }
     // owns=hist: the per-body history values --start does not carry.
     if (t0 > 0 && g_ownsHist) {
         int ctrlOffSeed = -1, ctrlOff2Seed = -1;   // hist version 12 (frames.hpp histNamesFor)
@@ -5954,7 +6154,7 @@ inline int cliMainOnce(int argc, char** argv) {
                         if ((hasW ? g_xTrackW[k][0] : g_xTrack[k].second) >= A.cx) { ft = (long long)g_xTrack[k].first; break; }
             }
             A.fireT = (int)ft;
-            A.fireX = A.lockLastX = A.cx; A.lockTick = -1;
+            A.fireX = A.lockLastX = A.cx;
             if (g_dynDbg >= 0) std::printf("anchortrig(queue Toggle) uid=%d cx=%.1f world x0=%.2f -> fireT=%d\n", A.uid, A.cx, x0World, A.fireT);
         }
     if (!g_autoTrig.empty() && x0 > 0.0) {
@@ -6051,20 +6251,18 @@ inline int cliMainOnce(int argc, char** argv) {
                 std::printf("xtrack: carried on %zu rows (t %d..%d) from the walk trace %s\n", addX.size(), addX.front().first, addX.back().first, g_xTrackWalkPath.c_str());
             } else std::printf("xtrack: the walk trace %s did not carry the track on to t=%lld (%zu usable rows)\n", g_xTrackWalkPath.c_str(), (long long)t0, addX.size());
         }
-        if (!g_xTrackWorld && !g_trigLive.supplyWorld) g_xTrackW.clear();   // the world columns are read only on request (dynamics.hpp g_xTrackWorld)
-        if (g_autoTrigFrame)
-            std::printf("autotrigframe: on (anchor frame %d, channel %d, %zu x-track rows with y/frame)\n", startFrame, g_startRotChan, g_xTrackW.size());
+        if (!g_trigLive.supplyWorld) g_xTrackW.clear();   // the world columns are read only for --trigshadowworld (dynamics.hpp g_xTrackW)
         for (size_t b = 0; b < g_autoTrig.size(); ++b) {
             AutoTrig& A = g_autoTrig[b];
             // --rotqtoggle: a Toggle kept only for the queue (AutoTrig::rotQOnly) is behind the anchor when the anchor's WORLD x has reached it -- x0 is the travel coordinate of a
             // turned frame, which is no x. Dated by GD's own x track (the world column when it has one), as the crossing is: a custom level:16601, the Toggle uid 32480 at x 22290.
             // Ahead of the anchor it is left to the live crossing (fireT -1).
-            // --autotrigframe (dynamics.hpp): an anchor in a turned frame (x0 is its travel coordinate there) reads a trigger of the anchor's own
+            // (dynamics.hpp, the channel's travel axis) an anchor in a turned frame (x0 is its travel coordinate there) reads a trigger of the anchor's own
             // channel at ITS travel coordinate, and the x track's rows of that frame the same way. acx is what every comparison below calls the
             // trigger's x.
             double acx = A.cx;
             bool acxFrame = false;
-            if (g_autoTrigFrame && startFrame != 0 && A.chan != 0 && A.chan == g_startRotChan) {
+            if (startFrame != 0 && A.chan != 0 && A.chan == g_startRotChan) {
                 double v;
                 toFrame(startFrame, A.cx, A.cy, acx, v);
                 acxFrame = true;
@@ -6106,7 +6304,7 @@ inline int cliMainOnce(int argc, char** argv) {
             if (acx > x0) {
                 if ((g_trigRaw || sharedPast(rf)) && rf >= 0) {
                     A.fireT = rf;
-                    A.fireX = A.lockLastX = acx; A.lockTick = -1;
+                    A.fireX = A.lockLastX = acx;
                     if (g_dynDbg >= 0)
                         std::printf("anchortrig(ahead) uid=%d cx=%.1f rf=%d "
                                     "-> fireT=%d\n", A.uid, A.cx, rf, A.fireT);
@@ -6150,7 +6348,7 @@ inline int cliMainOnce(int argc, char** argv) {
                                 || std::fabs((s.cy - by) - p.dy) > 1.0)
                                 continue;
                             A.fireT = s.t;
-                            A.fireX = A.lockLastX = acx; A.lockTick = -1;
+                            A.fireX = A.lockLastX = acx;
                             ++fromRec;
                             // one line per resolution, always: the count alone
                             // cannot say which trigger took which object's word
@@ -6230,7 +6428,7 @@ inline int cliMainOnce(int argc, char** argv) {
                 }
                 if (byChan && !hit) {   // GD's run was never in this channel at or past it: it has not fired, and the live walk fires it if the plan gets there
                     A.fireT = -1;
-                    A.fireX = A.lockLastX = acx; A.lockTick = -1;
+                    A.fireX = A.lockLastX = acx;
                     if (g_dynDbg >= 0)
                         std::printf("anchortrig uid=%d cx=%.1f chan=%d: no --xtrack row in its channel at or past it -> not fired\n", A.uid, A.cx, A.chan);
                     ++behind;
@@ -6254,7 +6452,7 @@ inline int cliMainOnce(int argc, char** argv) {
             // Behind the anchor the crossing x is not recorded anywhere, but it
             // is the trigger's own cx to within one tick of travel (the
             // crossing is the FIRST x at or past cx).
-            A.fireX = A.lockLastX = acx; A.lockTick = -1;
+            A.fireX = A.lockLastX = acx;
             // --lockanchor [2026-09-19]: ...but for a lockToPlayerX trigger that
             // is not enough. lockLastX only moves while the replay is inside the
             // lock window, so an anchor past the window leaves fireX == lockLastX
@@ -6280,7 +6478,7 @@ inline int cliMainOnce(int argc, char** argv) {
                 // --lockmod (dynamics.hpp): the recorded displacement is the player's step times the Move's multiplier
                 const double lm = lockMod(A);
                 A.fireX = x0 - (lm != 0.0 ? D / lm : D);
-                A.lockLastX = x0; A.lockTick = -1;
+                A.lockLastX = x0;
                 break;
             }
             // --multilock: a lock that is only an EXTRA one of its objects (the --multilock note in dynamics.hpp) counts from the anchor
@@ -6290,7 +6488,7 @@ inline int cliMainOnce(int argc, char** argv) {
                 for (std::vector<std::array<double, 4>>& xs : L.dyn.autoLockExtra)
                     for (std::array<double, 4>& e : xs)
                         if ((int)e[0] == (int)b) { e[3] = x0; extra = true; }
-                if (extra) { A.lockLastX = x0; A.lockTick = -1; }
+                if (extra) { A.lockLastX = x0; }
             }
             if (g_dynDbg >= 0)
                 std::printf("anchortrig uid=%d cx=%.1f rf=%d estT=%d -> fireT=%d "
@@ -6340,7 +6538,7 @@ inline int cliMainOnce(int argc, char** argv) {
                 for (const Dynamics::AutoPart& p : L.dyn.autoParts[i]) {
                     const int f = g_autoTrig[(size_t)p.trig].fireT;
                     if (f < 0 || at->t < f) continue;
-                    const int te = g_autoStop ? std::min(at->t, autoStopT(p.trig)) : at->t;
+                    const int te = std::min(at->t, autoStopT(p.trig));
                     if (te < f) continue;
                     const double e = p.dur > 0.0 ? gdEase(p.ease, p.erate, (double)(te - f) / p.dur)
                                                  : instantE(te, f);
@@ -6402,7 +6600,7 @@ inline int cliMainOnce(int argc, char** argv) {
                 for (const Dynamics::AutoPart& p : D.autoParts[i]) {
                     const int f = g_autoTrig[(size_t)p.trig].fireT;
                     if (f < 0 || sm[r].t < f) continue;
-                    const int te = g_autoStop ? std::min(sm[r].t, autoStopT(p.trig)) : sm[r].t;
+                    const int te = std::min(sm[r].t, autoStopT(p.trig));
                     if (te < f) continue;
                     const double e = p.dur > 0.0 ? gdEase(p.ease, p.erate, (double)(te - f) / p.dur) : instantE(te, f);
                     cx += p.dx * e;
@@ -6559,10 +6757,16 @@ inline int cliMainOnce(int argc, char** argv) {
                 const bool passed = g_touch[b].cx + g_touch[b].hw + 40.0 < x0;
                 const bool skip = (g_needSkip & touchBit(b)).any();
                 std::printf("needtrig: box=%zu cx=%.0f cy=%.0f hw=%.0f "
-                            "passed=%d skipped=%d\n",
+                            "passed=%d skipped=%d uid=%d\n",
                             b, g_touch[b].cx, g_touch[b].cy, g_touch[b].hw,
-                            passed ? 1 : 0, skip ? 1 : 0);
+                            passed ? 1 : 0, skip ? 1 : 0, g_touch[b].uid);
                 if (skip) continue;
+                // --needtrigdroppassed: a box whose x range ends behind the anchor cannot be entered from this anchor (the body scrolls on), so the call does not ask for it --
+                // the empty frontier it would give (the search told to enter a box it has passed) is not the level being impassable. The ladder still goes back to anchors before the box.
+                if (g_needDropPassed && (init.rev ? (g_touch[b].cx - g_touch[b].hw > x0) : (g_touch[b].cx + g_touch[b].hw < x0))) {
+                    std::printf("needtrig: box=%zu uid=%d dropped: its x range ends behind the anchor x=%.0f (--needtrigdroppassed)\n", b, g_touch[b].uid, x0);
+                    continue;
+                }
                 g_needTrig |= touchBit(b);
                 // Same facts, for a caller with no stdout to read (dp/progress.hpp)
                 g_outcome.needTrigMask |= touchBit(b);
@@ -6604,6 +6808,9 @@ inline int cliMainOnce(int argc, char** argv) {
         std::printf("needtrig-uid: uid %d = box %d cx=%.0f cy=%.0f hw=%.0f - required\n", u, bit,
                     T.cx, T.cy, T.hw);
     }
+    if (reachIf(reachc::noplaceturned_level, g_noPlaceFormula && std::any_of(g_rotTrig.begin(), g_rotTrig.end(), [](const RotTrig& r) { return r.frame != 0; }))) {
+        for (const RotTrig& r : g_rotTrig) if (r.frame != 0) { g_npLevelUid = r.uid; g_npLevelX = r.cx; g_npLevelFrame = r.frame; break; }
+    }   // --reachcount: the level has a 2900 that turns the gameplay frame (the folded --no-noplaceturned arm turned --noplaceformula off here)
     // After the level, because the queue joins to g_rotTrig by uid. Defaulted
     // from the objrects path the same way levelsettings is, so the harnesses do
     // not each have to learn a flag.
@@ -6622,14 +6829,6 @@ inline int cliMainOnce(int argc, char** argv) {
     }
     if (!rotQPath.empty() && !g_rotTrig.empty() && !loadRotQueue(rotQPath))
         lprintf("rotq: could not read %s\n", rotQPath.c_str());
-    // --noplaceformula on a level whose gameplay frame can turn (a 2900 with a frame of its own, not just a change of
-    // direction): the formulas stay. The trigger shadow supplies no place in a turned frame (supplyPlaceMovers), so
-    // without them an object with no recorded motion there would stand at its start.
-    if (g_noPlaceFormula && !g_noPlaceTurned
-        && std::any_of(g_rotTrig.begin(), g_rotTrig.end(), [](const RotTrig& r) { return r.frame != 0; })) {
-        g_noPlaceFormula = false;
-        lprintf("noplaceformula: off for this level - a 2900 turns the gameplay frame, where the shadow supplies no place\n");
-    }
     // The cursor is a 32-bit set: State::rotSpent marks a consumed entry by its
     // queue index, and both places that touch it stop at 32 -- step.hpp's
     // `if (idx < 32)` and buildRotQueue's channel mask. Past that an entry is
@@ -6686,6 +6885,12 @@ inline int cliMainOnce(int argc, char** argv) {
                 for (const TrigCtl& ct : g_touch[b].ctl)
                     if (ct.uid == uid) { m |= (uint32_t)touchBit((int)b).word(0); break; }
             }
+            if (g_rotTouchOff && want == 0)   // --rottouchoff: a box that switches its group off (a Toggle Orb / touch Toggle, boxoff) and names the uid
+                for (size_t b = 0; b < g_touch.size() && b < (size_t)kTouchBits; ++b) {
+                    if (!g_touch[b].offSwitch) continue;
+                    for (const auto& te : g_touch[b].togEv)
+                        if (te.uid == uid && te.on == 0) { m |= (uint32_t)touchBit((int)b).word(0); break; }
+                }
             return m;
         };
         for (size_t k = 0; k < g_rotQ.size(); ++k) {
@@ -7549,7 +7754,7 @@ inline int cliMainOnce(int argc, char** argv) {
     // --tapdisarm: a Tap the flag made a box without the gates (triggers.hpp isTapDisarm) is fired by the
     // press below as well, so the gates are plugged in for it alone.
     bool tapDisarmBox = false;
-    if (g_tapDisarm && !gatesOn)
+    if (!gatesOn)
         for (const TouchTrig& T : g_touch)
             if (T.tap) tapDisarmBox = true;
     bool tapSole = tapGive.bit.any() && !itemBits.count(tapGive.item);
@@ -8525,6 +8730,7 @@ inline int cliMainOnce(int argc, char** argv) {
     // documented flaw: it writes trace rows past rdead, and the band clamp is
     // an absorbing fixed point, so a dead lineage can look alive).
     prepMark(4);
+    if (g_e9cOn) e9Census(L);   // --e9census (observation only; before the replay branch, which returns)
     if (!replayPath.empty()) {
         struct Edge { long long press; int v; };
         std::vector<Edge> edges;
@@ -8882,9 +9088,9 @@ inline int cliMainOnce(int argc, char** argv) {
                     // --chanmove (removed): a channelled trigger is judged in the travel direction of the channel it belongs to; a reversed
                     // rider passes it when x falls to cx, not when x reaches it, and is not in the sorted-by-cx scan
                     if ((int)s.rotChan != A.chan) continue;
-                    // --autotrigframe (dynamics.hpp): the trigger along the travel axis of the state's frame
+                    // (dynamics.hpp, the channel's travel axis) the trigger along the travel axis of the state's frame
                     double ucx = A.cx;
-                    if (g_autoTrigFrame && (int)s.frame != 0) { double v; toFrame((int)s.frame, A.cx, A.cy, ucx, v); }
+                    if ((int)s.frame != 0) { double v; toFrame((int)s.frame, A.cx, A.cy, ucx, v); }
                     if (s.rev ? (xPrevR > ucx) : (xPrevR < ucx)) continue;
                 } else {
                     // no rotation queue on this level (a queue of more than 32 entries is refused): the active channel is
@@ -8893,7 +9099,7 @@ inline int cliMainOnce(int argc, char** argv) {
                     if (xPrevR < A.cx) break;   // sorted by cx
                 }
                 A.fireT = (int)(t - 1) + A.delay;
-                A.fireX = A.lockLastX = xPrevR; A.lockTick = -1;
+                A.fireX = A.lockLastX = xPrevR;
                 std::printf("autotrig: uid %d x=%.0f crossed at t=%lld, "
                             "effect t=%d\n", A.uid, A.cx, t - 1, A.fireT);
             }
@@ -9043,7 +9249,9 @@ inline int cliMainOnce(int argc, char** argv) {
                 const bool groundJump = s.grounded && sameTickTapMode(s.mode)
                                         && ((tryC.pressSpent && !s.pressSpent)
                                             || (s.mode == 2 && tryC.flip != s.flip));
-                if (!ring && !groundJump) curIn = 0;
+                bool shRing = false;   // --taptrialshring (constants.hpp)
+                if (g_tapTrialShRing) { const gdcol::ShadowLite* a0 = gdcol::slOf(s.slRef); const gdcol::ShadowLite* b0 = gdcol::slOf(tryC.slRef); shRing = b0 && b0->nFired > 0 && (!a0 || a0->nFired == 0 || a0->fired[0] != b0->fired[0]); }
+                if (!ring && !groundJump && !shRing) curIn = 0;
                 // the trial's diagnostics are not this tick's
                 g_nearOrb = 0;
                 g_clampWhy = "";
@@ -9055,7 +9263,15 @@ inline int cliMainOnce(int argc, char** argv) {
             }
             const uint8_t wgPrev = s.action;
             const uint64_t rotSpentBefore = s.rotSpent;   // --shadowrotapply (shadowRotFinish, below)
+            if (g_gravRevTurn) {   // --gravrevturn (modifiers.hpp): the x this run last turned round at (a replay starts with none: its anchor's own turn is the anchor branch's)
+                static thread_local long long revLastT = -2; static thread_local int revLast = 0;
+                if (t != revLastT + 1) { revLast = (int)s.rev; t_gravRevTurnX = std::nan(""); }
+                else if ((int)s.rev != revLast) { revLast = (int)s.rev; t_gravRevTurnX = (double)s.xAbs; }
+                revLastT = t;
+            }
+            t_sameTickRefreshNow = g_sameTickEdge && g_sameTick && curIn != 0 && refreshEff.count(t) != 0;   // --sametickedge (constants.hpp)
             State c = shadowAdvance(s, curIn, K, rdead, g_twoPlayer ? curIn2 : -1);
+            t_sameTickRefreshNow = false;
             c.action = (uint8_t)curIn;
             static const char* const cyTrace = std::getenv("CYTRACE_FILE");   // (diagnosis, env: c.y after the shadow step / after the rest of the tick, for CYTRACE_T0..T1)
             static const long long cyT0 = std::getenv("CYTRACE_T0") ? std::atoll(std::getenv("CYTRACE_T0")) : -1, cyT1 = std::getenv("CYTRACE_T1") ? std::atoll(std::getenv("CYTRACE_T1")) : -2;
@@ -9470,6 +9686,18 @@ inline int cliMainOnce(int argc, char** argv) {
                 std::fclose(hf);
             }
         }
+        if (g_reachOn) {   // --reachcount: one line, the counters of reach.hpp (+ holdrecbox's own)
+            std::printf("reach:");
+            for (int ri = 0; ri < reachc::N; ++ri) std::printf(" %s=%lld", reachc::kName[ri], g_reachCnt[ri].load());
+            reachPrintFirst();
+            std::printf(" holdrecbox=%lld\n", (long long)g_statHoldRecBoxHits.load());
+            if (const char* rf = std::getenv("GDREACH_FILE")) if (std::FILE* rfh = std::fopen(rf, "a")) {   // quick throws a section's stdout away: the same counters, one line per call, appended to this file
+                std::fprintf(rfh, "%s", outPath.c_str());
+                for (int ri = 0; ri < reachc::N; ++ri) std::fprintf(rfh, " %s=%lld", reachc::kName[ri], g_reachCnt[ri].load());
+                std::fprintf(rfh, " holdrecbox=%lld\n", (long long)g_statHoldRecBoxHits.load());
+                std::fclose(rfh);
+            }
+        }
         if (g_holdRecBox && g_statHoldRecBoxHits.load() > 0)   // the reach of --holdrecbox's site: the (box, tick) pairs it left out of the punch hold (no line = the flag did not touch this replay)
             std::printf("holdrecbox: %lld box-ticks left out of the punch hold\n", g_statHoldRecBoxHits.load());
         if (diedT >= 0) {
@@ -9673,6 +9901,7 @@ inline int cliMainOnce(int argc, char** argv) {
     } postProf;
     auto ppLast = std::chrono::steady_clock::now();
     auto ppMark = [&](int b) {
+        if (g_memMark && g_memMarkWin) { char mb[24]; std::snprintf(mb, sizeof mb, "layer stage %d done", b); g_memMark(mb); }   // DP_MEMSTAGE: the first layers' stage ends
         if (!g_phaseProf) return;
         const auto n = std::chrono::steady_clock::now();
         pp[b] += std::chrono::duration<double>(n - ppLast).count();
@@ -9958,6 +10187,26 @@ inline int cliMainOnce(int argc, char** argv) {
                     g_ppSub[6], g_ppSub[7], g_ppSub[8], g_ppSub[9]);
         ppOut("phaseprof: prepareGroup by its own clock (entry to exit, wall seconds summed over %lld calls and threads): %.2f s -- the prepare= buckets above sum to %.2f s\n", g_ppPrepCalls.load(), (double)g_ppPrepNs.load() * 1e-9, g_ppSub[4] + g_ppSub[5] + g_ppSub[6] + g_ppSub[7] + g_ppSub[8] + g_ppSub[9]);
         ppOut("phaseprof: prepareGroup by part, each from the call's own entry or the part before (wall s summed over calls and threads): seek %.2f applyTriggers %.2f near %.2f other-windows %.2f touch+coins+follow %.2f veto+solidorder %.2f\n", (double)g_ppPrepPartNs[4].load() * 1e-9, (double)g_ppPrepPartNs[5].load() * 1e-9, (double)g_ppPrepPartNs[6].load() * 1e-9, (double)g_ppPrepPartNs[7].load() * 1e-9, (double)g_ppPrepPartNs[8].load() * 1e-9, (double)g_ppPrepPartNs[9].load() * 1e-9);
+        if (g_atDiag) {   // --atdiag (dynamics.hpp): the object visits of applyTriggersImpl's placement loop by the path each ends on, time sampled (1 in 16)
+            static const char* const nm[7] = {"skipped before work", "formula object read from the recording", "formula object placed by the closed form", "placed by the area pass only", "Toggle on/off read from the supply", "idle (no controller / no rows)", "recording path (touch- or trigger-controlled)"};
+            long long tot = 0; double est = 0.0;
+            for (int q = 0; q < 7; ++q) { tot += g_atdStats.n[q].load(); const long long sn = g_atdStats.sampledN[q].load(); if (sn) est += (double)g_atdStats.n[q].load() * ((double)g_atdStats.sampledNs[q].load() / (double)sn) * 1e-9; }
+            ppOut("atdiag: %lld visits, estimated %.2f s (sampled; the applyTriggers bucket above is %.2f s)\n", tot, est, g_ppSub[5]);
+            for (int q = 0; q < 7; ++q) {
+                const long long n = g_atdStats.n[q].load(), sn = g_atdStats.sampledN[q].load();
+                const double mean = sn ? (double)g_atdStats.sampledNs[q].load() / (double)sn : 0.0;
+                ppOut("atdiag:   %d %-48s visits %12lld (%5.1f%%)  mean %8.0f ns (%lld sampled)  est %7.2f s\n", q, nm[q], n, tot ? 100.0 * (double)n / (double)tot : 0.0, mean, sn, (double)n * mean * 1e-9);
+            }
+            for (int q = 0; q < 8; ++q) { g_atdStats.n[q] = 0; g_atdStats.sampledNs[q] = 0; g_atdStats.sampledN[q] = 0; }
+        }
+        if (g_unreadDiag) {   // --unreaddiag (dynamics.hpp): of the objects a call placed, those no collect() kept (unread) / tested (unexamined) before the next call, by path
+            static const char* const nm[7] = {"skipped", "formula read", "formula closed form", "area only", "toggle from supply", "idle", "recording path"};
+            ppOut("unreaddiag: %lld calls of applyTriggersImpl (the last of each Dynamics not counted); objects placed / not kept by a collect / not even tested by one, by path:\n", g_udStats.calls.load());
+            long long P = 0, U = 0, X = 0;
+            for (int q = 0; q < 7; ++q) { const long long a = g_udStats.placed[q].load(), u = g_udStats.unread[q].load(), x = g_udStats.unexamined[q].load(); P += a; U += u; X += x; ppOut("unreaddiag:   %d %-22s placed %12lld  unread %12lld (%5.1f%%)  unexamined %12lld (%5.1f%%)\n", q, nm[q], a, u, a ? 100.0 * (double)u / (double)a : 0.0, x, a ? 100.0 * (double)x / (double)a : 0.0); }
+            ppOut("unreaddiag:   all %-22s placed %12lld  unread %12lld (%5.1f%%)  unexamined %12lld (%5.1f%%)\n", "", P, U, P ? 100.0 * (double)U / (double)P : 0.0, X, P ? 100.0 * (double)X / (double)P : 0.0);
+            ppOut("unreaddiag: the objects that take lockLastX: placed %lld, unread %lld, unexamined %lld\n", g_udStats.lockPlaced.load(), g_udStats.lockUnread.load(), g_udStats.lockUnexamined.load());
+        }
         ppOut("phaseprof: groups=%lld (%.2f a layer) parents stepped=%lld (%.1f a layer, %.1f a group)\n", g_ppGroups,
                     bestT > t0 ? (double)g_ppGroups / (double)(bestT - t0) : 0.0, g_ppParents,
                     bestT > t0 ? (double)g_ppParents / (double)(bestT - t0) : 0.0,
@@ -10240,7 +10489,7 @@ inline int cliMainOnce(int argc, char** argv) {
             for (size_t ai = 0; ai < g_autoTrig.size() && ai < autoBeforeSearch.size(); ++ai) {
                 g_autoTrig[ai].fireT = autoBeforeSearch[ai].fireT;
                 g_autoTrig[ai].fireX = autoBeforeSearch[ai].fireX;
-                g_autoTrig[ai].lockLastX = autoBeforeSearch[ai].lockLastX; g_autoTrig[ai].lockTick = -1;
+                g_autoTrig[ai].lockLastX = autoBeforeSearch[ai].lockLastX;
             }
             g_rolloutFiresAuto = true;
         }
@@ -10452,7 +10701,7 @@ inline int cliMainOnce(int argc, char** argv) {
                 // --rlspread0: a crossing at or before tr belongs to the one state the search starts from, so every
                 // group of it shares that tick; the spread the first search measured (the frontier's laggards) is not theirs
                 if (g_resimLadderSpread0 && A.fireT >= 0 && (long long)A.fireT - A.delay <= tr) A.fireSpreadT = 0;
-                A.lockLastX = rlLockX[(ip - 1) * nA + a]; A.lockTick = -1;
+                A.lockLastX = rlLockX[(ip - 1) * nA + a];
             }
             for (size_t r = 0; r < g_rotTrig.size() && r < rlRotPlan.size() && r < rlRotBefore.size(); ++r) {
                 RotTrig& R = g_rotTrig[r];
@@ -10965,6 +11214,12 @@ inline int cliMainOnce(int argc, char** argv) {
     }
     std::printf("plan: %d edges, %zu ticks -> %s\n", edges, lvl.size(),
                 outPath.c_str());
+    if (g_reachOn) {   // --reachcount, the search path: the same line as the replay path prints (observation only)
+        std::printf("reach:");
+        for (int ri = 0; ri < reachc::N; ++ri) std::printf(" %s=%lld", reachc::kName[ri], g_reachCnt[ri].load());
+        reachPrintFirst();
+        std::printf(" holdrecbox=%lld\n", (long long)g_statHoldRecBoxHits.load());
+    }
     return 0;
 }
 

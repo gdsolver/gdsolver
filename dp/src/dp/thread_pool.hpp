@@ -151,6 +151,13 @@ inline size_t capAtX(double x) {
 // --memstat: extended per-report diagnostics. Off by default -- walking the
 // arena is O(arena) per report and only the memory work needs the numbers.
 inline bool g_memStat = false;
+// DP_MEMSTAGE=1 (cli.hpp memStageMark; environment, off): the search loop's per-layer marks (the first layers of a search) go through this hook, set once by cli.hpp.
+inline void (*g_memMark)(const char*) = nullptr;
+inline bool g_memMarkWin = false;   // set by the search loop for its first layers
+// --memguardshadow (default off): the search's memory budget (--memlimit) also counts the trigger shadow's timelines (their pages, trigshadow_live.hpp shadowBytesEstimate) and is checked every layer,
+// not every 128th. Off, the estimate and the layers it is read on are exactly what they were. A run that reaches the budget takes the existing MEMORY_LIMIT path (the plan is cut at half the searched depth).
+inline bool g_memGuardShadow = false;
+inline bool g_pageDedup = true;   // on by default (--no-pagededup turns it off; --pagededup is accepted): after each layer the trigger shadow timelines that hold pages with the same bytes are made to hold one page (TrigLive::dedupLayer)
 // --gcnodes: mark-compact the witness arena when it doubles past this many
 // nodes (see the GC block in the search loop). 0 = never compact.
 inline size_t g_gcNodes = 8000000;
@@ -210,6 +217,8 @@ inline bool g_ladderFirstHit = true;
 // coin drifts out over ~2,300 px). On every search it costs more than it saves: official 1-22 from
 // t=0, 184 -> 238 s coins off, lv11 6 -> 34 s.
 inline bool g_capEnvelope = false;
+// --rotpretaplazy (default off): the frames a group is not in are brought to the tick only when the group's advance can reach a rotation trigger (step_shared.hpp rotNearGroup).
+inline bool g_rotPreTapLazy = false;
 // --lossystat (off; observation only, design v4 S0). Which states of a layer are the survivors of a CAPPED class -- one whose share the water-fill thinned, so that states of the same class were
 // dropped beside them -- and which descend from one: a node of the arena is `lossy` when it was kept out of a thinned class or its parent was (SearchArena::arenaLossy, parallel to the arena like
 // arenaMode). With the flag off nothing is allocated and nothing printed. firstCapT / lastCapT are the first and the last layer the alive cap thinned (kept whether or not the flag is on, printed

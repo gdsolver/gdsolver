@@ -1487,6 +1487,8 @@ inline void splice(const Choice& c) {
     for (const auto& kv : s.seeds.portal2) if (kv.second <= T) portalseed::g_first2.insert(kv);
     touchfire::g_first.clear();
     for (const auto& kv : s.seeds.touchFire) if (kv.second <= T) touchfire::g_first.insert(kv);
+    effectfire::g_first.clear();
+    for (const auto& kv : s.seeds.effectFire) if (kv.second <= T) effectfire::g_first.insert(kv);
     solver::g_coinGdTick = r.coinGd;
     solver::g_coinPickupTick = r.coinPickup;
     solver::g_coinGdUnmatched = r.coinGdUnmatched;
@@ -1747,7 +1749,7 @@ inline std::string probeCapture(long long end, float endX, const char* how) {
     p.how = how;
     p.rows = anchors::g_live;
     p.seeds = anchors::Seeds{padseed::g_first, ringseed::g_fired, touchseed::g_first, portalseed::g_first,
-                             portalseed::g_first2, touchfire::g_first, ringseed::g_fired2, ringseed::g_all, ringseed::g_events};
+                             portalseed::g_first2, touchfire::g_first, ringseed::g_fired2, ringseed::g_all, ringseed::g_events, effectfire::g_first};
     p.coinGd = solver::g_coinGdTick;
     p.coinPickup = solver::g_coinPickupTick;
     p.routeOn = route::g_onTick;
@@ -1817,7 +1819,7 @@ inline std::string controlEnd(long long end, float endX, const char* how) {
     const bool seedsSame = padseed::g_first == p.seeds.pads && ringseed::g_fired == p.seeds.rings
                            && touchseed::g_first == p.seeds.touch && portalseed::g_first == p.seeds.portal
                            && portalseed::g_first2 == p.seeds.portal2
-                           && touchfire::g_first == p.seeds.touchFire && ringseed::g_all == p.seeds.fires && ringseed::g_events == p.seeds.events;
+                           && touchfire::g_first == p.seeds.touchFire && ringseed::g_all == p.seeds.fires && ringseed::g_events == p.seeds.events && effectfire::g_first == p.seeds.effectFire;
     const bool coinsSame = solver::g_coinGdTick == p.coinGd && solver::g_coinPickupTick == p.coinPickup
                            && sameCoinPos(solver::g_coinPosLog, p.coinPos)
                            && solver::g_itemCounts == p.itemCounts && route::g_onTick == p.routeOn

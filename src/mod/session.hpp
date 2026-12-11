@@ -3,6 +3,7 @@
 #include "mod/gd_compat.hpp"
 #include "mod/dp_bridge.hpp"
 #include "mod/plan_io.hpp"
+#include "mod/updater.hpp"
 #include "mod/resume_store.hpp"
 #include "mod/callverify.hpp"
 #include "mod/hwwatch.hpp"
@@ -18,6 +19,10 @@ inline void resetSecsolveSession();   // below, with the handoff's globals
 // Called where a session's cfg is final: the end of loadConfig, and the play menu's Solve (uiConfigureSession), which builds g_cfg without a cfg file and so never
 // reached loadConfig -- the menu's solves ran the dp without the trigger shadow, and the first plan of official level 22 died at t=470 where the cold's reaches t=1871.
 inline void addTrigShadowArgs() {
+    if (g_cfg.dpKeyframes && std::find(g_cfg.dpArgs.begin(), g_cfg.dpArgs.end(), std::string("--keyframes")) == g_cfg.dpArgs.end()) {   // cfg dpkeyframes: the Keyframe Animate tables (solver.hpp writeKeyframes writes them when the dp arguments hold --keyframes)
+        g_cfg.dpArgs.push_back("--keyframes");
+        g_cfg.dpArgs.push_back("@DATA@/keyframes.txt");
+    }
     if (!g_cfg.shadowOn()) return;
     const bool spelled = std::find(g_cfg.dpArgs.begin(), g_cfg.dpArgs.end(), std::string("--trigshadowlive")) != g_cfg.dpArgs.end();
     if (spelled) return;
@@ -31,6 +36,10 @@ inline void uiSessionBase(int levelId) {
     resumestore::g_resumed = false;
     resetSessionState();
     resetSecsolveSession();
+    humanveto::assistedPlan = false;   // set again below, for a Replay of a plan a person had a hand in
+    humanveto::called.clear();
+    humanveto::forced.clear();
+    humanveto::calls = 0;             // calls with a box in force belong to one session: the overlay and the plan header must not carry them to the next
     g_cfg = Config{};
     g_cfg.enabled = true;
     g_cfg.levelId = levelId;
@@ -81,6 +90,34 @@ inline bool uiConfigureSession(int levelId) {
             }
         }
         resumestore::g_uiContinue = false;
+        // A takeover that went back to the solver (takeover_solve.hpp): the plan so far is the seed -- an explicit resume of the same lineage, never reported as cold -- and the stretch the
+        // person played is pinned (the ladder anchors nowhere before it).
+        g_humanPin = -1;
+        // A plan with no input in it (a takeover pressed before the solve had a verified plan, then abandoned) is no seed: the solver would take it as the solved first call and stop with NO PLAN
+        // ("the model cannot leave the start"), so such a Solve starts as an ordinary one.
+        if (!g_uiSeedPlan.empty() && g_uiHumanPin <= 0) {
+            std::ifstream sf(g_uiSeedPlan);
+            std::string sl;
+            int inputs = 0;
+            while (sf && std::getline(sf, sl)) {
+                const size_t p = sl.find_first_not_of(" \t\r");
+                if (p != std::string::npos && sl[p] != '#') ++inputs;
+            }
+            if (inputs == 0) {
+                log::info("panel: solve lv{}: the takeover's plan {} has no inputs - not a seed, the solve starts as usual", levelId, g_uiSeedPlan);
+                g_uiSeedPlan.clear();
+            }
+        }
+        if (!g_uiSeedPlan.empty()) {
+            g_cfg.dpSeedPlan = g_uiSeedPlan;
+            resumestore::g_resumed = true;
+            g_humanPin = g_uiHumanPin;
+            log::info("panel: solve lv{} goes on from a takeover's plan {} (pinned at t={})", levelId, g_uiSeedPlan, g_humanPin);
+            g_uiSeedPlan.clear();
+        } else {
+            g_humanRanges.clear();   // a Solve of its own: nothing a person played yet
+        }
+        g_uiHumanPin = -1;
         // The overlays shown: F1 does not hide them while solving, so a solve must not inherit them
         // hidden from a replay (session_hotkeys.hpp, F1).
         if (g_overlayHidden) {
@@ -142,6 +179,13 @@ inline bool uiConfigureSession(int levelId) {
         }
         // Section search: on unless Options turned it off (cfg dpsecauto=0, the same switch).
         if (!g_uiSecSolve) g_cfg.dpSecAuto = false;
+        // The veto boxes of the replay panel (cfg humanveto, human_veto.hpp): the setting, Windows only, for a Solve from the play menu -- a worker's cfg file has its own key.
+#ifdef GEODE_IS_WINDOWS
+        if (Mod::get()->getSettingValue<bool>("solve-veto-boxes")) {
+            g_cfg.humanVeto = 1;
+            log::info("panel: solve lv{} with the veto boxes on (setting solve-veto-boxes)", levelId);
+        }
+#endif
         // The search (Config::dpSearch): the layer DP unless Options chose an experimental one.
         g_cfg.dpSearch = uiSearchCfg(g_uiSearch);
         log::info("panel: solve lv{} in-process{}{}{}{}, search {}", levelId,
@@ -149,9 +193,11 @@ inline bool uiConfigureSession(int levelId) {
                   g_uiGlitchMode >= UI_GLITCH_WAVE ? " (wave behaviour)" : "",
                   g_uiSecSolve ? "" : ", no section search", g_cfg.dpSearch);
     } else {
-        const std::string name = uiSolutionPath(levelId, g_uiCoins);
+        // A takeover from a Solve (takeover_solve.hpp) replays the plan the solve had verified, armed for the takeover key; the file is not the stored solution.
+        const bool fromSolve = !g_uiTakeoverPlan.empty();
+        const std::string name = fromSolve ? g_uiTakeoverPlan : uiSolutionPath(levelId, g_uiCoins);
         std::vector<InputCmd> plan;
-        if (!loadInputsFile(name, plan)) {
+        if (!loadInputsFile(name, plan) && !fromSolve) {
             // Say so on screen as well: silently falling back to normal play looks exactly
             // like "the mod did nothing", which is what it looked like the first time. The menu
             // does not start Replay without the file, so what reaches here is a file that exists
@@ -168,6 +214,30 @@ inline bool uiConfigureSession(int levelId) {
         loadInputsFile(name, plan);   // again: the session base cleared the attempt sequence the first read set
         g_cfg.inputs = std::move(plan);
         g_cfg.maxAttempts = 1;
+        g_humanPin = -1;
+        g_humanRanges.clear();   // a Replay's own plan says what a person played (its header), not the Solve before it
+        humanveto::assistedPlan =!g_planHuman.empty() || g_planHumanVeto > 0;   // the overlay's "Human-assisted" (human_veto.hpp)
+        if (g_planHumanVeto > 0)
+            warnPlan("plan: " + name + " was solved with a person's veto boxes in force (" + std::to_string(g_planHumanVeto) + " call(s)): it is not a solution the solver found alone");
+        if (!g_planHuman.empty()) {   // a solution a person helped: said at the start, in the log and on screen (the HUD line follows from takeover::hudText / hud.hpp)
+            std::string r;
+            for (const auto& pr : g_planHuman) r += (r.empty() ? "" : ", ") + std::to_string(pr.first) + ".." + std::to_string(pr.second);
+            warnPlan("plan: " + name + " has parts a person played (ticks " + r + "): it is not a solution the solver found alone");
+            notify::show("gdsolver: includes human input", NotificationIcon::Warning, 5.f);   // short: a toast is one line, and the ticks are in the log and result.txt (warnPlan above)
+        }
+        if (fromSolve) {
+            g_cfg.maxAttempts = 1000000;   // a person has the input from the take on: every death is a restore of the takeover's own checkpoint (an attempt each), not the end of a one-attempt replay
+            g_cfg.takeoverKey = true;   // cfg takeoverkey: an ordinary replay until the key takes the input over, wherever it stands
+            // The screen comes back with the replay: the solve ran dark (render off, the fast loop's pace), and a session that starts from it must show the level at the game's own speed.
+            g_renderOff = false;
+            g_realtimeOverride = false;
+            g_visResetPending = false;
+            g_cfg.takeoverWait = 0.0;   // the person's run starts as soon as the game restores: the interval after a death is the game's own (Auto-Retry, Fast Respawn), not a stop of this mod's
+            g_logTakeLayer = true;
+            takeover::g_fromSolve = true;   // ...and its key (F8) hands the plan back to the solver, its F9 abandons the takeover (takeover_solve.hpp)
+            g_uiTakeoverPlan.clear();
+            log::info("panel: takeover from a solve, lv{} replays {} ({} inputs) armed for the key", levelId, name, g_cfg.inputs.size());
+        }
         // Coins on: GD's own pickups are reported (`coingd:`, and the count at the clear), so the
         // replay says in the log what the eye sees on screen.
         if (g_uiCoins) {
@@ -644,6 +714,8 @@ inline void pollCommandFileImpl(const std::string& cmd) {
 // same name in the main chain (there are none).
 inline bool loadDpCfg(const std::string& key, const std::string& val) {
     if (key == "callverify") { callverify::g_on = (val == "1"); return true; }   // callverify.hpp: the serve command `call`; off by default
+    if (key == "dpdeepestbyx") { g_cfg.dpDeepestByX = (val == "1"); return true; }   // config.hpp dpDeepestByX; off by default (an early return: the else-if chain below is at MSVC's nesting ceiling)
+    if (key == "dpfineadapt") { g_cfg.dpFineAdapt = (val == "1"); return true; }   // config.hpp dpFineAdapt; off by default (an early return: the else-if chain below is at MSVC's nesting ceiling)
     if (key == "dpshadowstep") { g_cfg.dpShadowStep = (val == "0") ? std::string() : val; return true; }   // config.hpp dpShadowStep; `all` by default (`0` = off)
     if (key == "dpcamfloor") { g_cfg.dpCamFloor = (val == "1"); return true; }   // config.hpp dpCamFloor; off by default
     if (key == "dpevraised") { g_cfg.dpEvRaised = (val == "1"); return true; }   // config.hpp dpEvRaised; on by default
@@ -662,6 +734,9 @@ inline bool loadDpCfg(const std::string& key, const std::string& val) {
     else if (key == "dpstephorizon") cfgNum(key, val, g_cfg.dpStepHorizon);
     else if (key == "dphorizongrow") cfgNum(key, val, g_cfg.dpHorizonGrow);
     else if (key == "dphorizonmax") cfgNum(key, val, g_cfg.dpHorizonMax);
+    else if (key == "dphorizonphys") g_cfg.dpHorizonPhys = (val == "1");
+    else if (key == "humanveto") cfgNum(key, val, g_cfg.humanVeto);
+    else if (key == "humanvetofile") g_cfg.humanVetoFile = val;
     else if (key == "dpretirestall") cfgNum(key, val, g_cfg.dpRetireStall);
     else if (key == "dpseed") cfgNum(key, val, g_cfg.dpSeed);
     else if (key == "dpsearch") {
@@ -781,6 +856,7 @@ inline bool loadDpCfg(const std::string& key, const std::string& val) {
     else if (key == "gtrestrow") cfgNum(key, val, g_cfg.gtRestRow);
     else if (key == "gteps") cfgNum(key, val, g_cfg.gtEps);
     else if (key == "recenteredfire") cfgNum(key, val, g_cfg.recEnteredFire);
+        else if (key == "touchenteredeffect") cfgNum(key, val, g_cfg.touchEnteredEffect);
     else if (key == "windowguard") cfgNum(key, val, g_cfg.windowGuard);
     else if (key == "dpplainbeside") cfgNum(key, val, g_cfg.dpPlainBeside);
     else if (key == "dpinputgrid") cfgNum(key, val, g_cfg.dpInputGrid);
@@ -788,6 +864,7 @@ inline bool loadDpCfg(const std::string& key, const std::string& val) {
     else if (key == "memcensus") g_cfg.memCensus = (val == "1");
     else if (key == "dpmodelreanchor") g_cfg.dpModelReanchor = std::atoi(val.c_str());
     else if (key == "dpmrhorizon") g_cfg.dpMrHorizon = std::atoi(val.c_str());
+    else if (key == "dpfinecap") g_cfg.dpFineCap = std::atoi(val.c_str());
     else if (key == "dpspentorb") {}   // always on since 2026-09-26; accepted so old cfgs parse
     else if (key == "dpwatchfired") {
         g_cfg.dpWatchFired.clear();
@@ -802,8 +879,9 @@ inline bool loadDpCfg(const std::string& key, const std::string& val) {
     }
     else if (key == "dpfingerprint") g_cfg.dpFingerprint = (val == "1");
     else if (key == "dptouchseednow") g_cfg.dpTouchSeedNow = (val == "1");
-    else if (key == "dparg" || key == "trigshadow") {   // one branch: the else-if chain above is at MSVC's nesting ceiling (see loadCfgKeys)
+    else if (key == "dparg" || key == "trigshadow" || key == "dpkeyframes") {   // one branch: the else-if chain above is at MSVC's nesting ceiling (see loadCfgKeys)
         if (key == "dparg") g_cfg.dpArgs.push_back(val);
+        else if (key == "dpkeyframes") g_cfg.dpKeyframes = (val == "1");   // the dp arguments it stands for are added with the trigger shadow's (addTrigShadowArgs)
         else g_cfg.trigShadow = (val == "1");   // cfg `trigshadow` (on by default, config.hpp trigShadow): the dp arguments it stands for are added once, at the end of loadConfig
     }
     else return false;
@@ -1279,7 +1357,7 @@ inline bool loadCfgKeys2(const std::string& key, const std::string& val) {
     // dppin rides it for the same reason.
     else if (key == "hitboxtrace" || key == "hbstate" || key == "fieldprobe"
              || key == "killersite" || key == "dppin" || key == "dptap" || key == "dpswitch"
-             || key == "dpincanchor" || key == "dprlspread0" || key == "dpstatecross"
+             || key == "dprlspread0" || key == "dpstatecross"
              || key == "dpareaadd" || key == "dpcrosscx" || key == "dpcrossbehind" || key == "dpportalobbmode" || key == "dpwidefirst")
         (key == "hitboxtrace" ? g_cfg.hitboxTrace
          : key == "hbstate" ? g_cfg.hbState
@@ -1287,7 +1365,6 @@ inline bool loadCfgKeys2(const std::string& key, const std::string& val) {
          : key == "dppin" ? g_cfg.dpPin
          : key == "dptap" ? g_cfg.dpTap
          : key == "dpswitch" ? g_cfg.dpSwitch
-         : key == "dpincanchor" ? g_cfg.dpIncAnchor
          : key == "dprlspread0" ? g_cfg.dpRlSpread0
          : key == "dpstatecross" ? g_cfg.dpStateCross
          : key == "dpareaadd" ? g_cfg.dpAreaAdd
@@ -1312,6 +1389,10 @@ inline bool loadCfgKeys2(const std::string& key, const std::string& val) {
     // Measuring mode: track EVERY object (see g_all's note there). For finding
     // movers the normal filters miss; not for solving runs, where rows matter.
     else if (key == "grouptraceall") grouptrace::g_all = (val == "1");
+    else if (key == "switchoverlay") g_switchOverlay = (val == "0" ? 0 : val == "2" ? 2 : 1);   // T291: the black window with a spinner over the game's while a level is replaced (switch_overlay.hpp)
+    else if (key == "takeoverbtn") g_takeoverBtn = (val == "0" ? 0 : val == "2" ? 2 : 1);   // T296: the touch buttons for the takeover (takeover_buttons.hpp)
+    else if (key == "bootclose") g_bootClose = (val == "1");   // T288: a bootstrap pass the poll ends is closed and read like one that ended by itself (repair.hpp finishDeepRecord)
+    else if (key == "bootskip") g_bootSkip = (val == "1");   // T285: a Solve that goes on from a takeover does not run a bootstrap pass that was discarded last time (repair.hpp)
     else if (key == "bootstrapgate") grouptrace::g_bootGate = (val != "0");   // the bootstrap record only where something can move (grouptrace.hpp; on by default)
     else if (key == "grouptracksmart") grouptrace::g_smart = (val == "4" ? 4 : val == "3" ? 3 : val == "2" ? 2 : val == "1" ? 1 : 0);   // also track what moves although the normal filter drops it (grouptrace.hpp; smart_tracked.txt)
     else if (key == "groupstride")
@@ -1622,6 +1703,8 @@ inline void loadConfig(const std::string& file = "") {
                 {"dpportalwalk", "T220", "T220"},
                 {"dptopstop", "T220", "T220"},
                 {"dpbirthrung", "T220", "T220"},
+                // 12-06 (E9 fold batch 1): --incanchor is always on, and the mod no longer passes a switch for it
+                {"dpincanchor", "015d01ae", "c3e61a20"},
             };
             bool removed = false;
             for (const auto& r : kRemovedCfg)
@@ -1729,6 +1812,28 @@ inline void loadConfig(const std::string& file = "") {
         if (key == "takeoverx") { cfgNum(key, val, g_cfg.takeoverX); continue; }
         if (key == "takeoverwait") { cfgNum(key, val, g_cfg.takeoverWait); continue; }
         if (key == "takeoverkey") { g_cfg.takeoverKey = (val == "1"); continue; }
+        if (key == "testuimenu") { g_testUiMenu = (val == "1"); continue; }
+        if (key == "updateauto") { updater::g_autoInstall = (val == "1"); continue; }
+        if (key == "updateurl") { updater::g_urlOverride = val; continue; }
+        if (key == "updatetest") { updater::g_testOverride = (val == "1" ? 1 : val == "0" ? 0 : -1); continue; }   // a test's stand-in for the release JSON (updater.hpp)
+        if (key == "testtiming") { g_t285 = (val == "1"); continue; }
+        if (key == "latchoff") { g_latchOff = (val == "1"); continue; }
+        if (key == "testpracticesync") { g_testPracticeSync = (val == "1"); continue; }
+        if (key == "testsecresume") { g_testSecResumeS = atof(val.c_str()); continue; }
+        if (key == "testtakeover") { if (val == "1") Mod::get()->setSettingValue<bool>("takeover-in-solve", true); continue; }
+        if (key == "testkeys") {   // "60:F8,75:F8,90:F9": seconds from the first poll of the first session
+            g_testKeys.clear();
+            size_t p = 0;
+            while (p < val.size()) {
+                size_t e = val.find(',', p);
+                if (e == std::string::npos) e = val.size();
+                const std::string it = val.substr(p, e - p);
+                const size_t c = it.find(':');
+                if (c != std::string::npos && c + 2 <= it.size()) g_testKeys.push_back({atof(it.substr(0, c).c_str()), (it[c + 1] == 'P' ? 100 : it[c + 1] == 'R' ? 101 : it[c + 1] == 'S' ? 200 : it[c + 1] == 'C' ? 201 : it[c + 1] == 'U' ? 102 : it[c + 1] == 'D' ? 103 : atoi(it.c_str() + c + 2))});
+                p = e + 1;
+            }
+            continue;
+        }
         if (key == "cpflightprobeat") { cfgNum(key, val, g_cfg.cpFlightProbeAt); continue; }
         if (key == "cpflightlayerdiff") { g_cfg.cpFlightLayerDiff = (val == "1"); continue; }
         if (key == "cpflightcarrylog") { g_cfg.cpFlightCarryLog = (val == "1"); continue; }
@@ -1736,8 +1841,13 @@ inline void loadConfig(const std::string& file = "") {
         if (key == "slicenotouch") { g_cfg.sliceNoTouch = (val == "1"); continue; }
         if (key == "slicetriggers") { g_cfg.sliceTriggers = (val == "1"); continue; }
         if (key == "slicealiasgroups") { g_cfg.sliceAliasGroups = (val == "1"); continue; }
+        if (key == "slicecoveredhaz") { g_cfg.sliceCoveredHaz = (val == "1"); continue; }
         if (key == "slicekeepgroups") { g_cfg.sliceKeepGroups = (val == "1"); continue; }
         if (key == "sliceuids") { g_cfg.sliceUids = (val == "1"); continue; }
+        if (key == "slicedrop") { g_cfg.sliceDrop = (val == "1"); continue; }
+        if (key == "slicedropseed") { g_cfg.sliceDropSeed = (val == "1"); continue; }
+        if (key == "slicedropprotect") { g_cfg.sliceDropProtect = val; continue; }
+        if (key == "slicedropmode") { g_cfg.sliceDropMode = std::max(0, std::min(3, atoi(val.c_str()))); continue; }
         if (key == "slicefirstref") { g_cfg.sliceFirstRef = (val == "1"); continue; }
         if (key == "dplearnresets") { cfgNum(key, val, g_cfg.dpLearnResets); continue; }
         if (key == "secsnapact") { psnap::g_snapAct = (val == "1"); continue; }
@@ -2082,6 +2192,7 @@ inline void endSession(const std::string& why) {
             const std::string a = gate::memaudit::levelRecordChanges(haveBase ? &snap : nullptr);
             if (!a.empty()) rec = (rec == "none" ? std::string() : rec + " ") + a;
             writeResult("level record changed: " + rec + " (restored " + restored + ")");
+    log::info("session end: level record changed: {} (restored {})", rec, restored);   // (result.txt is the session's own: the log keeps this line for every session of a takeover route)
             // ...and the same question asked of everything the game would save, not just the level's own
             // counters: a record kept under a key nothing here knows about shows up in this one.
             gate::memaudit::report("session end", haveBase ? &snap : nullptr);

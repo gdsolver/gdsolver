@@ -64,6 +64,10 @@ inline void attemptAutoForLevel(GJGameLevel* level) {
     g_preludeHave = false; g_preludeKept.clear();   // cfg attemptprelude: the snapshot belongs to its level
     g_attemptPrelude = g_attemptPreludeCfg; g_preludeAutoOn = false; g_preludeWatchDone = false; g_preludeTinyDeaths = 0;
     if (!level || !g_attemptAuto || g_attemptOne || g_attemptCount >= 0) return;
+    if (!g_prelude.empty()) {   // the plan is an attempt sequence (plan_io.hpp): its attempts are the game's own, in one layer, with the kept items carried
+        writeResult("attemptauto: the plan is an attempt sequence of " + std::to_string(g_prelude.size()) + " prelude attempt(s) and the clearing one: nothing is pinned, the attempts are the game's own and the kept items are carried");
+        return;
+    }
     const std::string str = level->m_levelType == GJLevelType::Main
         ? std::string(LocalLevelManager::sharedState()->getMainLevelString(level->m_levelID.value()))
         : std::string(level->m_levelString);
@@ -137,7 +141,7 @@ inline std::string levelContentSig(const std::string& bytes) {
 // means (the suite steps past it, auto-enter just stops).
 inline bool enterConfiguredLevel() {
     if (g_started) return false;
-    g_started = true;
+    if (!g_testUiMenu) g_started = true;   // (cfg testuimenu: the play menu's route follows -- PlayLayer::init starts the session itself)
     // The elapsed-time origin is set only on the first entry of the session (resetting it on
     // re-entry would under-report the elapsed seconds)
     if (solver::g_totalAttempts == 0)
@@ -203,7 +207,9 @@ inline bool enterConfiguredLevel() {
     g_attemptAutoKeeps = false;
     g_preludeHave = false; g_preludeKept.clear();
     g_attemptPrelude = g_attemptPreludeCfg; g_preludeAutoOn = false; g_preludeWatchDone = false; g_preludeTinyDeaths = 0;
-    if (g_attemptAuto && !g_attemptOne && g_attemptCount < 0) {
+    if (!g_prelude.empty() && g_attemptAuto && !g_attemptOne && g_attemptCount < 0) {   // see attemptAutoForLevel
+        writeResult("attemptauto: the plan is an attempt sequence of " + std::to_string(g_prelude.size()) + " prelude attempt(s) and the clearing one: nothing is pinned, the attempts are the game's own and the kept items are carried");
+    } else if (g_attemptAuto && !g_attemptOne && g_attemptCount < 0) {
         const std::string fullStr = srcKind == "main"
             ? std::string(LocalLevelManager::sharedState()->getMainLevelString(g_cfg.levelId))
             : srcBytes;
@@ -235,6 +241,11 @@ inline bool enterConfiguredLevel() {
     // the window back at its launch size before the level loads (window_guard.hpp)
     if (g_cfg.windowGuard) windowguard::enforce("level entry", true, [](const std::string& s) { writeResult(s); });
     g_forceCleanStart = true;
+    if (g_testUiMenu) {   // as the play menu's Start does: the mode and the level are armed, the session is made by PlayLayer::init
+        g_uiMode = UI_MODE_SOLVE;
+        g_uiArmedLevel = level;
+        writeResult("testuimenu: entering lv" + std::to_string(g_cfg.levelId) + " by the play menu's route (Solve)");
+    }
     auto* scene = PlayLayer::scene(level, false);
     CCDirector::sharedDirector()->replaceScene(CCTransitionFade::create(0.5f, scene));
     return true;

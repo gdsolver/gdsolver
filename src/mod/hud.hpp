@@ -1,7 +1,9 @@
 #pragma once
 // On-screen HUD that stays visible while rendering is skipped.
+#include <cstring>
 #include "mod/level_slice.hpp"
 #include "mod/takeover.hpp"         // the human takeover's line under the badge
+#include "mod/updater.hpp"          // the version text of the badge (hudVersion)
 #include "mod/replay_panel.hpp"     // GD's record of the deepest verified attempt, in the free corner
 
 using namespace p1;
@@ -20,6 +22,7 @@ constexpr int KEYS_TAG = 0x51D52;
 constexpr int BADGE_TAG = 0x51D53;
 constexpr int ITERMAP_TAG = 0x51D54;
 constexpr int TAKEOVER_TAG = 0x51D55;
+constexpr int ASSIST_TAG = 0x51D56;
 
 // Every overlay is one column down the LEFT edge, laid out top to bottom in a single pass.
 //
@@ -197,7 +200,8 @@ inline void fillKeysHud(geode::Label* lbl) {
 inline void fillBotBadge(geode::Label* lbl) {
     if (!lbl) return;
     static int s_wasMode = -1;
-    static const std::string s_version = geode::Mod::get()->getVersion().toVString();
+    static std::string s_shown;   // the version text the label was built with: the hash of the file in use arrives a moment after the start, and the label is rebuilt then
+    const std::string s_version = updater::hudVersion();   // "v0.10.0-beta.1", then with the file's first 8 hash digits (and "test" for a test-channel install)
     // The whole solve session, not only the moments the search thread is running. The loop
     // alternates searching with replaying its own candidates, and a badge driven by the narrow
     // predicate flipped to REPLAY and back on every iteration -- which reads as the mod changing
@@ -205,8 +209,9 @@ inline void fillBotBadge(geode::Label* lbl) {
     // A person playing through a takeover (mod/takeover.hpp) is still a bot session -- nothing it
     // does is recorded -- and the badge says whose input it is.
     const int mode = showingSolve() ? 1 : takeover::personDriving() ? 2 : 0;
-    if (!*lbl->getString() || mode != s_wasMode) {
+    if (!*lbl->getString() || mode != s_wasMode || s_version != s_shown) {
         s_wasMode = mode;
+        s_shown = s_version;
         const std::string text = "GDSOLVER BOT " + s_version
                                + (mode == 1 ? " - SOLVING" : mode == 2 ? " - HUMAN INPUT" : " - REPLAY");
         lbl->setString(text.c_str());
@@ -309,7 +314,7 @@ inline void fillSessionHud(geode::Label* hud) {
     auto sec = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::steady_clock::now() - solver::g_solveStart).count();
     float len = 0.f;
-    if (auto* pl = PlayLayer::get()) len = pl->m_levelLength;
+    if (auto* pl = PlayLayer::get()) len = levelslice::displayLength(pl);   // the original level's length while a piece is flown (level_slice.hpp)
     char coinLine[80] = "";
     if (g_cfg.coinMode) {
         // Either witness, per coin: the coarse load-position test never counts a coin a Move
@@ -405,6 +410,15 @@ inline void updateOverlays(cocos2d::CCNode* gameLayer) {
     fillBotBadge(badge);
     fitBotBadge(badge);
     overlayAdvance(badge, cur);
+    // 1a. a solution a person had a hand in (a takeover's parts, or a veto box in force), one small line under the badge. Like the badge, not the user's to hide.
+    {
+        auto* ha = overlayLabel(parent, ASSIST_TAG, "human-assisted"_spr, "chatFont.fnt", 0.5f,
+                                botDriving() && (humanveto::assisted() || !g_humanRanges.empty()), cur);
+        if (ha) {
+            if (std::strcmp(ha->getString(), "Human-assisted") != 0) ha->setString("Human-assisted");
+            overlayAdvance(ha, cur);
+        }
+    }
     // 1b. the human takeover: whose input it is and how to end it. Like the badge, not the
     //     user's to hide -- it is the only place the end key is named while a person plays.
     {
@@ -447,7 +461,7 @@ inline void updateOverlays(cocos2d::CCNode* gameLayer) {
     //     map it takes no part in the column above -- but it keeps its left edge clear of the text lines that reach into
     //     it (the elapsed time ends the first line, the render state the keys line). Off, or outside a solve, it hides
     //     what it made and does nothing else.
-    replaypanel::update(parent, show, {BADGE_TAG, TAKEOVER_TAG, HUD_TAG, KEYS_TAG});
+    replaypanel::update(parent, show, {BADGE_TAG, ASSIST_TAG, TAKEOVER_TAG, HUD_TAG, KEYS_TAG});
 #ifndef GEODE_IS_WINDOWS
     // 5. the buttons standing in for the keys. Not hidden by the TEXT button (it would hide
     //    itself), only folded by their own top button.

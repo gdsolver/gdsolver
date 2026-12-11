@@ -218,6 +218,8 @@ struct Obj {
     // world) that may not be supplied, and the placement redraws the angle only from a recording row, so a written angle would stand there - which group a thread placed last would decide the box.
     double rotSup = 0.0;
     long long rotT = -1;
+    // --portalrotsup only (0 otherwise): the halves of the portal's UNTURNED box, for a portal the level loaded at a right-angle turn (Obj::oriented 0, the bound is the turned box) and that a supplied group's Rotate turns off the right angle.
+    float uhw = 0.0f, uhh = 0.0f;
     // --shadowareay <uid> (T219): the one mover whose place an Area centred on the player gives. The supply's place of it (cx / cy above) holds the Area's displacement for the y the group's
     // timeline was stepped with (0 in a live group: it has no world y), which is not any one state's. These are the pieces to put the state's own displacement on: the place without the Area's
     // offset (ObjState::x / y less ax / ay), the x of the centre the Area read, and the tick they are for (as sclT: another tick means "not supplied").

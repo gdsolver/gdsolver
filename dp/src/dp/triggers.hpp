@@ -1,5 +1,6 @@
 #pragma once
 #include "dp/tickrate.hpp"
+#include "dp/reach.hpp"
 #include "dp/groups.hpp"
 #include "dp/guard_hit.hpp"
 #include "dp/game_event.hpp"
@@ -99,6 +100,8 @@ struct TouchTrig {
         int grp = 0;       // the group the Toggle switches (read by --tapdisarm, Dynamics::disarmEv)
     };
     std::vector<TogEv> togEv;
+    // --rottouchoff: for a box that switches its group OFF (offSwitch), every uid in that group -- trigger rows included, which togEv leaves out (it keeps objects only). A touch box whose own uid is in one of these, once this box has fired, is not hit (step_shared.hpp markTouched).
+    std::vector<int> offUids;
     // --tapdisarm (g_tapDisarm): ...and the TRIGGERS those Toggles switch, the same way (uid, which way,
     // delay). togEv keeps objects only. Tied to g_autoTrig entries by the CLI (g_autoDisarm). Empty
     // without the flag.
@@ -328,6 +331,8 @@ inline std::vector<PressWin> g_pressWin;
 // lineage that switched a coin's way open is a minority of the layer and was thinned at the
 // majority's stride. Empty without --activators. Built beside g_touch (cli.hpp).
 inline TouchMask g_actMask{};
+// --capboxclass: the boxes that switch a group of trigger rows off (offSwitch with offUids), set where g_actMask is.
+inline TouchMask g_touchOffMask{};
 // --activators: a PICKUP (objrects type 30) that switches its target group on when the player
 // touches it becomes a box of its own. SubZero 4002's key (uid 6166, id 1275) is one: touching
 // it switches on group 683, the ten platforms under the second coin, on the next tick
@@ -552,6 +557,7 @@ inline TouchMask g_needTrig{};
 // go and find out". A box stops being required the moment one replay records it,
 // so it costs one iteration per trigger and nothing afterwards.
 inline bool g_needUnseen = false;
+inline bool g_needDropPassed = false;   // --needtrigdroppassed: a box whose x range ends behind the anchor is not asked for in that anchor's call (cli.hpp, the --needtrig-unseen loop)
 // --needtrig-skip <n>: never require box n, even when unseen. Repeatable.
 // A box entirely BEHIND the anchor cannot be entered by the tail, so requiring
 // it drops every state on the first layer -- PARTIAL t=0, which reads exactly
@@ -733,6 +739,7 @@ inline std::vector<std::pair<int, int>> composeRemap(
 // x-crossing Move / Toggle or at a touch box, never at a Spawn, so without a recording (B-v2 with no --groups) such an object is not a mover (dyn) and the shadow's supply has nothing to place. level_loader.hpp's
 // emit() takes them into the dynamic set (one row at their load place) when the supply is on; the supply then places them. Only the uids (not triggers); a recorded object is a mover already.
 inline std::unordered_set<int> g_supplyMoverUids;
+inline std::unordered_set<int> g_collChainUids;   // --reccollchain (triggers.hpp loadCollisionChainMovers), filled where g_supplyMoverUids is
 inline bool loadTrigRows(const std::string& path,
                          std::unordered_map<int, TrigRow>& trig) {
     std::ifstream in(path);
@@ -1467,6 +1474,47 @@ inline std::unordered_map<int, int> loadObjTypesFrom(std::istream& in, std::unor
 // `tmodctr` group. Read by header like loadObjTypes, from a stream so the caller
 // can hand it g_levelCsv in-process (argv[1] is a placeholder there -- the first
 // cold with --movetarget read an empty map and the flag did nothing).
+// --touchrotgp (T286, default on since 2026-12-10; --no-touchrotgp is the off arm): a Rotate Gameplay (2900) that fires on TOUCH (objrects touch = 1, spawn = 0) is a box of the touch latch. The model's g_touch is made from triggers.txt, which has no row of a 2900 (they are in
+// rotgameplay.txt and objrects.txt only), so such a trigger had no bit, the shadow got no touch Event for it, and a search that ran past its x on its own (no recording of the flight ahead) left the shadow's channel where the
+// last crossing put it: a custom level's three touch 2900s (x = 23,325 / 23,325 / 24,489) never took the shadow from channel 1 / 2 back to channel 0, and the channel-0 crossing triggers after x = 24,489 (a Follow among them) were never counted.
+// The box has no chain: entering it only sets the bit, and the shadow's fireTouch runs the trigger's channel half (the model's own rotation of the same 2900 stays with rotScan: no row of g_rotTrig is added).
+inline bool g_touchRotGp = true;
+struct RotTouchBox { int uid = -1; double cx = 0.0, cy = 0.0, hw = 0.0, hh = 0.0; };
+// The boxes themselves, in x order, for one call (cli.hpp fills it; State::trig bit kTouchBits + r is box r: the spare high half of the mask's one 64-bit word, so State does not grow and a call without the flag
+// never sets those bits). At most 32. markTouched sets the bit (step_shared.hpp), the trigger shadow's feed turns a new bit into a touch Event for the box's uid (trigshadow_live.hpp feedTouch).
+inline std::vector<RotTouchBox> g_rotTouchBoxes;
+inline std::vector<RotTouchBox> loadRotTouchBoxes(std::istream& in) {
+    std::vector<RotTouchBox> out;
+    std::string line;
+    if (!std::getline(in, line)) return out;
+    int iid = -1, iu = -1, ix = -1, iy = -1, iw = -1, ih = -1, it = -1, isp = -1, n = 0;
+    {
+        std::stringstream hs(line);
+        std::string c;
+        while (std::getline(hs, c, ',')) {
+            if (c == "id") iid = n; else if (c == "uid") iu = n; else if (c == "cx") ix = n; else if (c == "cy") iy = n;
+            else if (c == "w") iw = n; else if (c == "h") ih = n; else if (c == "touch") it = n; else if (c == "spawn") isp = n;
+            ++n;
+        }
+    }
+    if (iid < 0 || iu < 0 || ix < 0 || iy < 0 || iw < 0 || ih < 0 || it < 0 || isp < 0) return out;
+    while (std::getline(in, line)) {
+        std::stringstream ss(line);
+        std::string c;
+        int i = 0, id = 0, uid = -1, touch = 0, spawn = 0;
+        double x = 0.0, y = 0.0, w = 0.0, h = 0.0;
+        while (std::getline(ss, c, ',')) {
+            if (i == iid) id = std::atoi(c.c_str()); else if (i == iu) uid = std::atoi(c.c_str());
+            else if (i == ix) x = std::atof(c.c_str()); else if (i == iy) y = std::atof(c.c_str());
+            else if (i == iw) w = std::atof(c.c_str()); else if (i == ih) h = std::atof(c.c_str());
+            else if (i == it) touch = std::atoi(c.c_str()); else if (i == isp) spawn = std::atoi(c.c_str());
+            ++i;
+        }
+        if (id == 2900 && uid >= 0 && touch == 1 && spawn == 0 && w > 0.0 && h > 0.0) out.push_back({uid, x, y, w * 0.5, h * 0.5});
+    }
+    return out;
+}
+
 inline std::unordered_map<int, std::pair<double, double>> loadObjPos(std::istream& in) {
     std::unordered_map<int, std::pair<double, double>> out;
     std::string line;
@@ -1573,6 +1621,26 @@ inline int itemCompareGate(const TrigRow& T) {
 // one of the roots that x only arms (Tap, Count, Item Compare, toggle block).
 inline bool xCrossingRow(const TrigRow& T) {
     return !T.spawn && !T.touch && T.id != 1595 && T.id != 1594 && T.id != 1611 && T.id != 1811 && T.id != 3620;
+}
+// --ringchainhop: is the x-crossing Toggle T armed only through another x-crossing Toggle that a touch box arms? T's group is switched ON by the last x-crossing Toggle X before it (togon 1), no spawn-fired Toggle can switch
+// it on, and X itself starts disarmed (switched off before its crossing and armed by a toggle block / touch Toggle, or armed the same way one hop further back). `depth` bounds the walk.
+inline bool ringHopArmed(const TrigRow& T, const std::unordered_map<int, TrigRow>& trig,
+                         const std::unordered_map<int, std::vector<int>>& byGroup, int depth = 0) {
+    if (depth > 4 || T.id != 1049) return false;
+    const TrigRow* last = nullptr;
+    bool sOn = false;
+    forTogglesHolding(T.uid, trig, byGroup, [&](const TrigRow& X) {
+        if (X.spawn) {
+            if (X.togon == 1) sOn = true;
+            return;
+        }
+        if (X.touch || X.cx >= T.cx) return;
+        if (!last || X.cx > last->cx || (X.cx == last->cx && X.uid > last->uid)) last = &X;
+    });
+    if (sOn || !last || last->togon != 1 || last->id != 1049 || !xCrossingRow(*last)) return false;
+    bool xSpawnOn = false;
+    if (offAtCrossing(*last, trig, byGroup, &xSpawnOn) && !xSpawnOn && boxArmsTrigger(last->uid, trig, byGroup)) return true;
+    return ringHopArmed(*last, trig, byGroup, depth + 1);
 }
 // --touchquiet (constants.hpp): the call's Area dump (--areas), for the Areas' centre groups; set by the CLI before the boxes are loaded.
 inline std::string g_touchQuietAreas;
@@ -1730,7 +1798,7 @@ inline std::vector<TouchTrig> loadTouchTriggers(const std::string& trigPath,
                              && gatesModelled();
         // ...and a TAP trigger (1595), armed by crossing and fired by a press.
         // (--tapdisarm: also without the gates, for what its chain switches off -- isTapDisarm.)
-        const bool isTapDisarm = (T.id == 1595) && !gatesModelled() && g_tapDisarm && !T.touch && !T.spawn;
+        const bool isTapDisarm = ((T.id == 1595) && !gatesModelled() && !T.touch && !T.spawn);
         const bool isTap = ((T.id == 1595) && gatesModelled()) || isTapDisarm;
         // ...and an ITEM COMPARE (3620) in the one shape itemCompareGate reads.
         // Its chain is the TRUE branch (its target), and it fires the way a
@@ -1926,10 +1994,10 @@ inline std::vector<TouchTrig> loadTouchTriggers(const std::string& trigPath,
             int bad = -1, badType = 0;
             if (gi != byGroup.end())
                 for (const int ou : gi->second) {
-                    if (trig.count(ou)) { bad = ou; badType = -1; break; }
+                    if (trig.count(ou) && !g_rotTouchOff) { bad = ou; badType = -1; break; }   // --rottouchoff: the group's triggers (a touch Spawn box) are switched off with it; the box only has to carry the off state
                     const auto ot = objTypes->find(ou);
                     const int t = ot == objTypes->end() ? -1 : ot->second;
-                    if (!activatorTargetSafe(t) && t != 2) { bad = ou; badType = t; break; }
+                    if (!activatorTargetSafe(t) && t != 2 && !(g_rotTouchOff && (t == 20 || trig.count(ou)))) { bad = ou; badType = t; break; }   // --rottouchoff: a trigger object the table holds no row of (a touch Rotate Gameplay 2900) in the group is no obstacle to the box: the box only carries the rotation queue's off state (this runs before the level's objects are read, so g_rotNotInArray is empty here)
                 }
             if (gi == byGroup.end()) {
                 lprintf("boxoff: uid %d (id %d) left out - group %d is empty\n",
@@ -2016,8 +2084,26 @@ inline std::vector<TouchTrig> loadTouchTriggers(const std::string& trigPath,
                 for (const int ou : gi->second)
                     if (!trig.count(ou))
                         tt.togEv.push_back({ou, (uint8_t)(T.togon == 1), 0.0, T.target});
-                    else if (g_tapDisarm && xCrossingRow(trig.at(ou)))
+                    else if (xCrossingRow(trig.at(ou))) {
                         tt.trigTog.push_back({ou, (uint8_t)(T.togon == 1), 0.0});
+                        // --ringchainhop: the Toggles that this crossing Toggle switches on in turn, started disarmed by loadAutoTriggers (ringHopArmed), are armed by the same box
+                        if (g_ringChainHop && T.togon == 1) {
+                            std::vector<int> hop{ou};
+                            for (size_t hi = 0; hi < hop.size() && hi < 16; ++hi) {
+                                const TrigRow& H = trig.at(hop[hi]);
+                                if (H.id != 1049 || H.togon != 1 || H.target == 0) continue;
+                                const auto hg = byGroup.find(H.target);
+                                if (hg == byGroup.end()) continue;
+                                for (const int o2 : hg->second) {
+                                    const auto r2 = trig.find(o2);
+                                    if (r2 == trig.end() || !xCrossingRow(r2->second) || !ringHopArmed(r2->second, trig, byGroup)) continue;
+                                    if (std::find(hop.begin(), hop.end(), o2) != hop.end()) continue;
+                                    hop.push_back(o2);
+                                    tt.trigTog.push_back({o2, (uint8_t)1, 0.0});
+                                }
+                            }
+                        }
+                    }
         }
         // --countactgrp (removed): ...and a Count's, on its target group's objects when the counter fires it
         if (countAct) {
@@ -2037,6 +2123,10 @@ inline std::vector<TouchTrig> loadTouchTriggers(const std::string& trigPath,
         tt.press = isPress || (T.id == 1594 && T.touch && !T.spawn);
         tt.spawnRing = isSpawnRing;
         tt.offSwitch = isOffBox;
+        if (g_rotTouchOff && isOffBox) {
+            const auto gOff = byGroup.find(T.target);
+            if (gOff != byGroup.end()) tt.offUids = gOff->second;
+        }
         // (A spawn ring switches nothing itself: its group's Toggles do, collected by the walk.)
         // (--boxoff (removed): an off box switches it off; a 1049 root has already pushed its own switch.)
         if (isActivator && !isSpawnRing && !(isOffBox && T.id == 1049))
@@ -2119,7 +2209,7 @@ inline std::vector<TouchTrig> loadTouchTriggers(const std::string& trigPath,
                                               : std::vector<std::pair<int, int>>{}}};
         stack[0].mover = rootMoves ? T.uid : 0;
         stack[0].root = true;
-        stack[0].togHop = g_tapDisarm && T.id == 1049;
+        stack[0].togHop = (T.id == 1049);
         if (T.id == 1268) {
             stack[0].fireS = chainDelayS(T);
             stack[0].ordered = T.sordd != 0;
@@ -2345,7 +2435,7 @@ inline std::vector<TouchTrig> loadTouchTriggers(const std::string& trigPath,
                                     // in the test. The delay lives in togEv.
                                     if (t2->second.togon == 1)
                                         tt.togOnUids.push_back(ou);
-                                } else if (g_tapDisarm && xCrossingRow(trig.at(ou))) {
+                                } else if (xCrossingRow(trig.at(ou))) {
                                     tt.trigTog.push_back({ou,
                                         (uint8_t)(t2->second.togon == 1), dl});
                                 }
@@ -2375,7 +2465,7 @@ inline std::vector<TouchTrig> loadTouchTriggers(const std::string& trigPath,
                     stack.back().tdy = it.tdy;
                     // ...and the spawn delays down to here, for togEv only.
                     stack.back().sdelay = it.sdelay + chainDelayS(t2->second) * kTicksPerSecond;
-                    stack.back().togHop = g_tapDisarm && t2->second.id == 1049;
+                    stack.back().togHop = (t2->second.id == 1049);
                     // --spawnlag: what this trigger fires goes off its own delay later, and
                     // in x order if it is an ordered Spawn.
                     {
@@ -2511,7 +2601,7 @@ inline std::vector<TouchTrig> loadTouchTriggers(const std::string& trigPath,
         // reads as "no collidables" -- a distinction that matters: the probe
         // call at cli.hpp builds the same boxes without a map, and counting
         // its -1 as zero drops two real boxes on lv20.
-        if (g_tapDisarm && (nTogHopSkip || !tt.trigTog.empty())) {
+        if ((nTogHopSkip || !tt.trigTog.empty())) {
             std::printf("tapdisarm: box uid %d (id %d, x %.0f) switches %zu trigger(s)", tt.uid, tt.id,
                         tt.cx, tt.trigTog.size());
             for (const TouchTrig::TogEv& e : tt.trigTog)
@@ -2522,7 +2612,8 @@ inline std::vector<TouchTrig> loadTouchTriggers(const std::string& trigPath,
         if (objTypes)
             for (const TrigCtl& c : tt.ctl) {
                 const auto t3 = objTypes->find(c.uid);
-                if (t3 != objTypes->end() && collidableType(t3->second))
+                if (t3 != objTypes->end() && (collidableType(t3->second)
+                                              || (g_portalRotSup && (t3->second == 3 || t3->second == 4 || t3->second == 5 || t3->second == 6 || t3->second == 16 || t3->second == 17 || t3->second == 18 || t3->second == 19 || t3->second == 26 || t3->second == 27 || t3->second == 33 || t3->second == 41 || t3->second == 42))))   // --portalrotsup: a Rotate that turns a portal changes the box the body meets, so the box is the world's (a touch Rotate turns no offset and was dropped as one that moves nothing)
                     ++hard;
             }
         if (g_trigDump && !tt.ctl.empty()) {
@@ -3044,6 +3135,59 @@ inline std::unordered_set<int> loadSpawnReachedMovers(const std::string& trigPat
     return out;
 }
 
+// --reccollchain (constants.hpp): the objects that a chain started by a Collision trigger (id 1815) moves: the walk of loadSpawnReachedMovers (a Spawn's chain through the spawn-triggered triggers in the groups it
+// reaches), with the Collision triggers' target groups as the roots.
+inline std::unordered_set<int> loadCollisionChainMovers(const std::string& trigPath, const std::string& grpPath) {
+    std::unordered_set<int> out;
+    const std::unordered_map<int, TrigRow>* trigP = trigRowsCached(trigPath);
+    const std::unordered_map<int, std::vector<int>>* membersP = groupMembersCached(grpPath);
+    if (!trigP || !membersP) return out;
+    const std::unordered_map<int, TrigRow>& trig = *trigP;
+    const std::unordered_map<int, std::vector<int>>& byGroup = *membersP;
+    for (const auto& kv : trig) {
+        const TrigRow& C = kv.second;
+        if (C.id != 1815 || C.target == 0) continue;
+        std::vector<int> stack{C.target};
+        std::unordered_set<int> seen;
+        int guard = 0;
+        while (!stack.empty()) {
+            if (guard++ >= 4096) { guardHit("loadCollisionChainMovers: the chain walk", 4096, "the set of movers a Collision trigger reaches was cut"); break; }
+            const int grp = stack.back();
+            stack.pop_back();
+            if (!seen.insert(grp).second) continue;
+            const auto g = byGroup.find(grp);
+            if (g == byGroup.end()) continue;
+            for (const int uid : g->second) {
+                const auto t2 = trig.find(uid);
+                if (t2 == trig.end() || !t2->second.spawn || t2->second.target == 0) continue;
+                const int tg = t2->second.target;
+                if (t2->second.id == 1268) { stack.push_back(tg); continue; }
+                const auto m = byGroup.find(tg);
+                if (m != byGroup.end()) for (const int ou : m->second) if (!trig.count(ou)) out.insert(ou);
+            }
+        }
+    }
+    return out;
+}
+// --supplyrings (constants.hpp): the toggle rings (1594) that a plain Move / Rotate trigger (not touch-triggered) moves through the group they sit in. `trig` holds the rings too (they are trigger rows),
+// which loadSpawnReachedMovers leaves out.
+inline std::unordered_set<int> loadMovedRings(const std::string& trigPath, const std::string& grpPath) {
+    std::unordered_set<int> out;
+    const std::unordered_map<int, TrigRow>* trigP = trigRowsCached(trigPath);
+    const std::unordered_map<int, std::vector<int>>* membersP = groupMembersCached(grpPath);
+    if (!trigP || !membersP) return out;
+    for (const auto& kv : *trigP) {
+        const TrigRow& M = kv.second;
+        if ((M.id != 901 && M.id != 1346) || M.touch || M.target == 0) continue;
+        const auto g = membersP->find(M.target);
+        if (g == membersP->end()) continue;
+        for (const int u : g->second) {
+            const auto r = trigP->find(u);
+            if (r != trigP->end() && r->second.id == 1594) out.insert(u);
+        }
+    }
+    return out;
+}
 // --trigsupplyonrec: the objects a Toggle switches -- the members of the target group of a Toggle (1049) or a Toggle Block (1594), and of any group a Spawn's remap turns such a target into (a superset: the
 // supply answers only for the objects of the groups it supplies). Triggers are left out, and so is every object of a group a Toggle Block reaches: the target of a 1594, or of a spawn-triggered trigger that
 // itself sits in a reached group (every such trigger counts as spawning on, so this leaves out more than needed). The shadow does not follow those as the game does, and the recording keeps them: on one custom
@@ -3067,7 +3211,8 @@ inline std::unordered_set<int> loadToggleControlled(const std::string& trigPath,
     // ...less the objects of the groups a Toggle Block reaches (above), closed from the 1594s outwards
     std::unordered_set<int> byBlock;
     std::vector<int> todo;
-    for (const auto& kv : trig) if (kv.second.id == 1594 && kv.second.target != 0 && byBlock.insert(kv.second.target).second) todo.push_back(kv.second.target);
+    const std::unordered_set<int> placedRings = g_orbChainOnRec ? loadMovedRings(trigPath, grpPath) : std::unordered_set<int>();   // --orbchainonrec: the rings the shadow places are not a reason to keep the recording
+    for (const auto& kv : trig) if (kv.second.id == 1594 && kv.second.target != 0 && !placedRings.count(kv.second.uid) && byBlock.insert(kv.second.target).second) todo.push_back(kv.second.target);
     while (!todo.empty()) {
         const auto m = membersP->find(todo.back());
         todo.pop_back();
@@ -3201,6 +3346,10 @@ inline std::vector<AutoTrig> loadAutoTriggers(const std::string& trigPath,
                 offInit = true;
                 std::printf("autotrig: uid %d (toggle, x=%.0f) is switched off when the player reaches it "
                             "- kept, a toggle block switches it back on (the toggle-ring chain)\n", T.uid, T.cx);
+            } else if (g_ringChainHop && ringHopArmed(T, trig, byGroup)) {
+                offInit = true;
+                std::printf("autotrig: uid %d (toggle, x=%.0f) is switched on only by a Toggle that a box arms "
+                            "- kept, disarmed until the box has fired (--ringchainhop)\n", T.uid, T.cx);
             }
         }
         AutoTrig at;
@@ -3499,7 +3648,6 @@ inline std::vector<AutoTrig> loadAutoTriggers(const std::string& trigPath,
     // any root's is (delay 0: fireT is the crossing tick), and it names the Moves of its target
     // group. Its pause/resume mode and control-ID option are not in the dump; every one is read
     // as a plain stop, and each is printed so a level that relies on the others can be told apart.
-    if (g_autoStop)
         for (const auto& kv : trig) {
             const TrigRow& T = kv.second;
             if (T.id != 1616 || T.touch || T.spawn || T.target == 0) continue;

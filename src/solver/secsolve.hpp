@@ -836,6 +836,8 @@ inline void freeNodeTables() {
 // out of bounds pass through).
 struct SecDeadBand { double x0, x1; int mode; double y0, y1; };
 inline std::vector<SecDeadBand> g_secBands;
+// cfg humanveto: the boxes a person put down, as the section search sees them (filled when a section solve is entered, repair.hpp); the same rule as g_secBands.
+inline std::vector<SecDeadBand> g_humanSecBands;
 
 // ---- counter observation (see the note on Node::cnt) ------------------------
 // Sum of GJEffectManager's item counters + THE NUMBER OF DISABLED OBJECTS. The

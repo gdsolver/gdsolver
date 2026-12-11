@@ -73,6 +73,17 @@ object before the area trigger moved the player's landing on the platform it
 moves. With the placeholders, every object of the copy has the level's uid, and
 the session checks that it does (`slice: uids ...`).
 
+Since v0.10.0 the copy does not build most of those placeholders at all (cfg `slicedrop`, on by default). A decoration that
+none of the groups it belongs to is read as a position or counted by the game is left out of the copy's string
+completely. The game's uid counter (one global that `GameObject::commonSetup` numbers every object from) and the seed
+it draws each object's variance index from are set before each object the copy does build, so the objects that remain still
+have the level's own numbers, and the companions the game builds behind an object take the numbers behind it. One built decoration is kept
+for each group a trigger names (a built member of another kind does not count), because the solver's touch boxes follow a trigger's chain through the non-trigger members of
+the group it reaches, and a group with no member makes a box with no chain. The stage cuts weigh the objects that are not built
+and see them as members of their groups. The counter is an address of the game's executable, so it is used only where the mod
+knows it (the Windows builds it was made for, and the android64 2.2091 library after a check of the code at three addresses);
+elsewhere, and for a level whose uid manifest is incomplete, the copy keeps its placeholders and the result says so.
+
 A placeholder also keeps its object's groups and the groups it is the parent of
 (cfg `slicekeepgroups`). The game reads a group's members, not just the objects
 that can touch the player. It sends the only member of a moved group to a
@@ -111,7 +122,7 @@ line), so they did the same work and only its price differs:
 | 39 solver calls | 175 s | 75 s |
 | 221,738 attempt ticks | 17.1 s | 10.2 s |
 
-That is about 24 µs per removed object per round: the level the model reads is
+That is about 24 µs per removed object per round (this measurement was made in v0.3, when the copy still built a placeholder for every removed object): the level the model reads is
 built from every object, and the game moves every object a trigger moves. The
 section search's restores, which also follow the object count, come on top and
 are not counted. What the copy costs is paid once: the cut (tens of
@@ -122,22 +133,25 @@ session's end — took under 10 s. A cut of 10,000 objects saves about 0.24 s a
 round and has repaid that within some twenty rounds; a solve shorter than that
 is a short solve, and the most it loses is those few seconds.
 
-Where the official and spin-off levels stand (the cut's census, `slicecount`),
-counted before the trigger and No Touch cuts were on — with them, more is
-removable:
+Since v0.10.0 the copy leaves most of the removed objects out altogether (`slicedrop`, above). One pair of runs of a custom level, the same build on the same machine, `slicedrop=0` and `slicedrop=1`, one level after the other: 11 iterations each, 1,390 s without it and 1,170 s with it. It is one pair; the number of other games running at the same time was not made the same for the two runs, so it is not a statement about how much faster the copy is.
 
-| levels | objects | removable | sliced |
-|---|---:|---:|---|
-| lv1–18 | 1,444–14,400 | 121–9,630 | no |
-| lv19 | 16,131 | 11,571 | yes |
-| lv20 | 19,494 | 13,179 | yes |
-| lv21 | 27,283 | 22,506 | yes |
-| lv22 | 18,329 | 11,788 | yes |
-| Meltdown 1001, 1002 | 9,694 / 10,746 | 7,107 / 7,766 | no |
-| Meltdown 1003 | 15,477 | 11,585 | yes |
-| World 2001–2010, 3001 | 839–3,876 | 243–2,747 | no |
-| SubZero 4001, 4002, 4003 | 20,576 / 18,317 / 15,269 | 15,649 / 11,915 / 11,616 | yes |
+Where the official and spin-off levels stand (the cut's census, `slicecount`), counted on the v0.10.0 build, without coins (a coin run keeps every trigger, so fewer objects are removable). *Removable* is what the run cannot depend on; *not built* is the part of it that the copy leaves out altogether (`slicedrop`, with no object and no uid), the rest being placeholders that take their uids. A level is sliced when *removable* reaches 10,000, whatever the number of objects:
 
+| levels | objects | removable | not built | sliced |
+|---|---:|---:|---:|---|
+| lv1–8 | 1,444–3,599 | 121–996 | all removable | no |
+| lv9–15 | 3,921–9,523 | 749–5,108 | all removable | no |
+| lv16 | 10,224 | 6,032 | 6,032 | no (removable is below 10,000 though the level has more) |
+| lv17 | 11,552 | 7,837 | 7,837 | no |
+| lv18 | 14,400 | 9,630 | 9,630 | no |
+| lv19 | 16,131 | 11,799 | 11,475 | yes |
+| lv20 | 19,494 | 13,371 | 13,123 | yes |
+| lv21 | 27,283 | 23,099 | 21,624 | yes |
+| lv22 | 18,329 | 12,522 | 10,881 | yes |
+| Meltdown 1001, 1002 | 9,694 / 10,746 | 7,537 / 8,160 | 7,019 / 7,709 | no |
+| Meltdown 1003 | 15,477 | 12,051 | 11,462 | yes |
+| World 2001–2010, 3001 | 839–3,876 | 333–3,007 (3001: 473) | 242–2,686 | no |
+| SubZero 4001, 4002, 4003 | 20,576 / 18,317 / 15,269 | 16,463 / 12,842 / 11,831 | 13,391 / 11,386 / 11,514 | yes |
 ### Coins
 
 The copy is an editor-type level, and the game builds a secret coin (id 142)
@@ -243,6 +257,7 @@ one of the level the session was started on.
 | `sliceaddbacks` | 2 | add-backs before the solve moves to the level itself |
 | `slicetriggers` | 1 | drop the triggers that can only act on what the run cannot depend on |
 | `sliceuids` | 1 | replace a left-out object by a placeholder with the same uids, so the copy numbers its objects as the level does |
+| `slicedrop` | 1 | leave a decoration out altogether, not as a placeholder, when none of its groups is one the game reads as a position or counts the members of; the game's uid counter (one global, `GameObject::commonSetup` numbers every object from it) is set before each object the copy builds, so the objects that remain keep the level's uids (and the object seed is held the same way, `slicedropseed`). One built decoration is kept for each group a trigger names. Windows builds that know the counter, and the android64 2.2091 library whose code matches; elsewhere the copy keeps its placeholders (the result says so). It is also off for a level whose uid manifest is incomplete |
 | `slicekeepgroups` | 1 | the placeholders keep their objects' groups and parent groups, so the copy's groups are the level's |
 | `slicenotouch` | 1 | decide an id built as a decoration and one other type per object, by No Touch |
 | `slicefirstref` | 1 | a wall check that does not end like the copy compares two first attempts (step 5) |

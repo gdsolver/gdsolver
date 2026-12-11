@@ -77,6 +77,8 @@ inline float g_pitch = 1.f;          // the pitch currently applied to the music
 // Whether the group has had to be told again since the last real transition. GD taking the song
 // back is worth one line; re-asserting it every frame afterwards is worth none.
 inline bool  g_reasserted = false;
+// A person is playing a takeover: the song follows the tick (see sync)
+inline bool  g_followTick = false;
 
 // A session that is driving the game and must not make a sound.
 //
@@ -226,6 +228,7 @@ inline void restoreVolumes() {
 // right place.
 inline bool g_musicHeld = false;
 inline std::string g_heldPath;
+inline bool g_practiceSong = false;   // the last song the game started is the practice music (hooks_system.cpp playMusic): audio::sync does not hold it to the level's clock
 inline bool g_heldLoop = false;
 inline float g_heldFade = 0.f;
 inline int g_heldChannel = 0;
@@ -368,6 +371,18 @@ inline void sync() {
     if (itermap::seeking()) muteForSeek();
     auto* grp = fe->m_backgroundMusicChannel;
     if (!grp) return;
+    if (g_t285) {   // T290: what the music group holds, once a second -- across a death in Practice
+        static std::chrono::steady_clock::time_point s_prev{};
+        const auto nowT = std::chrono::steady_clock::now();
+        if (nowT - s_prev >= std::chrono::seconds(1)) {
+            s_prev = nowT;
+            float vol = -1.f;
+            grp->getVolume(&vol);
+            log::info("T290 fmod: playing channels={} paused={} volume={:.2f} songMs={} tick={} dead={} practiceSong={}", playingChannels(grp), pausedIs(grp, true), vol,
+                      (int)fe->getMusicTimeMS(0), (long long)g_tick,
+                      PlayLayer::get() ? (int)(PlayLayer::get()->m_player1 && PlayLayer::get()->m_player1->m_isDead) : -1, g_practiceSong);
+        }
+    }
     // The game is stopped (F2, or the driver's pause) -> the song stops with it. Above the
     // pitch ceiling it stops too, but for the opposite reason: there the game runs on
     const bool gameStopped = g_paused || probe::g_pause;
@@ -437,6 +452,62 @@ inline void sync() {
             log::info("audio: the song came back unpaused (GD restarted it) - pause re-asserted");
         }
     }
+    // A PERSON'S RUN: a channel GD paused at a death stays paused after the checkpoint restore that brings the player back (GD starts no new song for a restore -- see g_seekChannels above), while the group reads
+    // playing and unpaused and the song position goes on (reported 2026-12-10: "in a takeover Practice the song stops the first time I die"; the probe read playing 1 / paused false / volume 1.00 and the person heard nothing).
+    // With the player alive again and the mod not holding the game, every paused channel of the music group is let go, once per episode (logged).
+    if (g_followTick && !wantPaused && !g_musicHeld && !itermap::seeking() && !g_paused) {
+        auto* pl = PlayLayer::get();
+        if (pl && pl->m_player1 && !pl->m_player1->m_isDead && !pl->m_playerDied) {
+            int n = 0, freed = 0;
+            float aud = -1.f;
+            if (grp->getNumChannels(&n) == FMOD_OK) {
+                for (int i = 0; i < n; ++i) {
+                    FMOD::Channel* ch = nullptr;
+                    bool p = false;
+                    if (grp->getChannel(i, &ch) == FMOD_OK && ch && ch->getPaused(&p) == FMOD_OK && p) {
+                        ch->getAudibility(&aud);
+                        ch->setPaused(false);
+                        ++freed;
+                    }
+                }
+            }
+            static int s_said = 0;
+            if (freed && ++s_said <= 40) log::info("audio: {} paused channel(s) of the music group let go in a person's run (audibility was {:.2f}, practice {}, tick {})", freed, (double)aud, (int)pl->m_isPracticeMode, (long long)g_tick);
+        }
+    }
+    // THE OTHER WAY ROUND (T290, user report 12-10: "in a takeover Practice the song stops when I die"; the log's probe read "channels playing 1 paused true" with the mod believing it was not paused): the song
+    // is paused on the group, nothing the mod asked for. Someone else paused it -- GD, on a death or on leaving Practice's own track -- and nothing resumes it, because every resume above waits for the mod's own pause
+    // to end. Says so once per episode, with what the mod could see; and when it has lasted 0.7 s with no pause menu open and the window focused, puts the song back playing (once per episode).
+    {
+        static unsigned long long s_extSince = 0;
+        static bool s_extLogged = false;
+        const bool ext = !wantPaused && !g_musicHeld && !itermap::seeking() && !g_paused && pausedIs(grp, true);
+        if (!ext) { s_extSince = 0; s_extLogged = false; }
+        else {
+            const auto nowMs = (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (!s_extSince) s_extSince = nowMs;
+            bool pauseMenu = false;
+            if (auto* sc = cocos2d::CCDirector::sharedDirector()->getRunningScene()) {
+                for (auto* node : sc->getChildrenExt()) if (geode::cast::typeinfo_cast<PauseLayer*>(node)) pauseMenu = true;
+            }
+            bool focused = true;
+#ifdef GEODE_IS_WINDOWS
+            { DWORD pid = 0; HWND fg = GetForegroundWindow(); if (fg) GetWindowThreadProcessId(fg, &pid); focused = fg && pid == GetCurrentProcessId(); }
+#endif
+            auto* pl = PlayLayer::get();
+            if (!s_extLogged) {
+                s_extLogged = true;
+                log::info("audio: the song is paused on the group and the mod did not ask for it (pause menu {}, window focused {}, practice {}, dead {}, takeover live {}, practice song {}, song at {} ms)", pauseMenu, focused,
+                          pl ? (int)pl->m_isPracticeMode : -1, pl && pl->m_player1 ? (int)pl->m_player1->m_isDead : -1, (int)takeover::g_live, g_practiceSong, (int)fe->getMusicTimeMS(0));
+            }
+            if (nowMs - s_extSince > 700 && !pauseMenu && focused) {
+                grp->setPaused(false);
+                s_extSince = 0;   // looks again: a pause that comes straight back is logged as a new episode
+                s_extLogged = false;
+                log::info("audio: the song put back playing (nobody the mod knows paused it)");
+            }
+        }
+    }
     // ...and the pitch, checked against the group rather than against our own record of what we
     // asked for.
     if (!wantPaused && !pitchIs(grp, g_watchSpeed)) {
@@ -450,6 +521,31 @@ inline void sync() {
         }
         g_pitch = g_watchSpeed;
         grp->setPitch(g_watchSpeed);
+    }
+    // A PERSON'S RUN in a takeover (set each frame by takeoverTestHooks). Its deaths put the level back
+    // without GD starting the song again, so the song runs on from where it was while the level starts
+    // over: after a few deaths it is minutes ahead of the picture and, past the end of the track, gone
+    // for good (reported 2026-12-08: "after dying a few times, or changing the speed, it stops
+    // sounding"; the probe showed the song at 13.9 s with the level at 1.1 s). The tick is the song's
+    // clock (songPosMs), so put the song back on it when they part, and start it when it has ended.
+    // Not when the song is the practice music (T290): Practice mode swaps the level's track for the game's own practice track, which is not the level's song and has no place on the level's clock -- putting it at the tick's position
+    // every time the two part (the level stands still while a person has yet to press) loops a second of it for as long as the wait lasts.
+    // Not in Practice either (T290, 12-10): with practice music sync on GD seeks the level's song to the checkpoint itself at every restore (setMusicTimeMS, seen in the log), and the song then reads a steady ~400 ms behind the tick's
+    // clock -- over the 400 ms bar below -- so this put it back again every half second, a seek on top of GD's own for as long as the run lasted.
+    const bool inPractice = PlayLayer::get() && PlayLayer::get()->m_isPracticeMode;
+    if (g_followTick && !g_practiceSong && !inPractice && !wantPaused && !itermap::seeking() && !g_musicHeld) {
+        const int want = (int)songPosMs();
+        const int at = (int)fe->getMusicTimeMS(0);
+        const bool none = playingChannels(grp) == 0;
+        if (none || std::abs(at - want) > 400) {
+            if (none) {
+                if (auto* pl = PlayLayer::get()) pl->startMusic();
+            }
+            fe->setMusicTimeMS((unsigned)want, false, 0);
+            static int s_said = 0;
+            if (++s_said <= 20)
+                log::info("audio: the song was at {}ms with the level at {}ms{} - put back (a person's run)", at, want, none ? " (it had ended; started again)" : "");
+        }
     }
     // The song the seek held back (see holdMusic). Started here, at the end, once the game has
     // stopped moving -- and seeked straight to where it stopped, so it comes in on the beat

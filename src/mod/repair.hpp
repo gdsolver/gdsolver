@@ -1,6 +1,7 @@
 #pragma once
 #include "mod/tickrate.hpp"
 #include "mod/tickrate_read.hpp"
+#include "mod/human_veto.hpp"
 #include <chrono>
 #include <ctime>         // memCensus's wall clock
 #include <mutex>         // the checkpoint death handover (g_ckMx)
@@ -314,6 +315,7 @@ struct Seeds {
     std::vector<std::pair<int, int>> rings2;          // ringseed::g_fired2 (p2's rings, --spentorb2)
     std::vector<std::pair<int, int>> fires;           // ringseed::g_all (every ring / pad firing, --evpre; empty without cfg dpevpre)
     std::vector<std::pair<int, int>> events;          // ringseed::g_events (--evraised; empty without cfg dpevraised)
+    std::unordered_map<int, int> effectFire;          // effectfire::g_first (cfg touchenteredeffect: the first triggerObject call of each trigger; empty without the cfg)
 };
 inline Seeds g_seedsDead;
 inline Seeds g_seedsDeepest;
@@ -389,7 +391,7 @@ inline void bank() {
     g_everDead.swap(g_everLive);
     g_everLive.clear(); enhForget();
     g_seedsDead = Seeds{padseed::g_first, ringseed::g_fired, touchseed::g_first,
-                        portalseed::g_first, portalseed::g_first2, touchfire::g_first, ringseed::g_fired2, ringseed::g_all, ringseed::g_events};
+                        portalseed::g_first, portalseed::g_first2, touchfire::g_first, ringseed::g_fired2, ringseed::g_all, ringseed::g_events, effectfire::g_first};
     g_deadSerial = g_attemptSerial;   // still the ending attempt's: the next one counts it up
 }
 
@@ -721,8 +723,27 @@ inline bool touchNeverFired(const TouchTog& T, const std::unordered_map<int, int
     return it == fired.end() || it->second < 0 || (long long)it->second > t0;
 }
 
+// Observation only (T271, the audit of the sites' reach): what cfg touchenteredeffect does to the dates handed to dp. For each box of a call that has an effect date: the rows' overlap date (R, -1 = the rows
+// never overlap the box) beside the effect date (E = effectfire + 1); `differ` counts R != E (R = -1 included). One log line per call that held any such box, beside the arguments it builds. Nothing here changes a date.
+struct TeeStat { int effect = 0, differ = 0, never = 0, firstUid = -1; long long firstRows = -1, firstEffect = -1;
+    void note(int uid, long long rows, long long eff) { ++effect; if (rows != eff) { ++differ; if (rows < 0) ++never; if (firstUid < 0) { firstUid = uid; firstRows = rows; firstEffect = eff; } } }
+    void print(const char* site, long long t0, int boxes) const {
+        if (!effect && !g_cfg.touchEnteredEffect) return;
+        geode::log::info("touchenteredeffect: site={} t0={} boxes={} effect-dated={} differ={} rows-never-overlap={} first uid={} rows={} effect={} (flag {})", site, t0, boxes, effect, differ, never, firstUid, firstRows, firstEffect, g_cfg.touchEnteredEffect ? "on" : "off");
+    } };
+inline long long teeRowsDate(const TouchTog& T, long long t0) {
+    for (long long t = 1; t <= t0; ++t) {
+        const AnchorRow* r = anchors::row(t);
+        if (!r) continue;
+        const double half = (r->mode == 4) ? (r->mini ? 2.0 : 5.0) : (r->mode == 6) ? (r->mini ? 8.1 : 13.5) : (r->mini ? 9.0 : 15.0);
+        if (std::fabs((double)r->x - T.cx) < T.hw + half && std::fabs((double)r->y - T.cy) < T.hh + half) return t;
+    }
+    return -1;
+}
+
 inline std::string touchEnteredArg(long long t0) {
     std::string out;
+    TeeStat tee; int teeBoxes = 0;
     for (const TouchTog& T : g_touchBoxes) {
         // A toggle ring (1594, touch = 1) fires on a PRESS made inside its box, never on contact (triggers.hpp 1719), so the rows' overlap is no date for it: it is dated by the
         // attempt's press (ringseed, press tick + 1 as touchEnteredRows does for the recording's own attempt) and a ring the attempt never pressed before t0 is not entered at all.
@@ -738,6 +759,19 @@ inline std::string touchEnteredArg(long long t0) {
             continue;
         }
         if (touchNeverFired(T, anchors::seeds().touchFire, t0)) continue;
+        ++teeBoxes;
+        // cfg touchenteredeffect: the date is the tick the trigger's effect started (effectfire + 1, as touchfire's date), not the tick the rows first overlap the box; a box whose effect starts after t0 is not entered yet
+        if (g_cfg.touchEnteredEffect) {
+            const auto ef = anchors::seeds().effectFire.find(T.uid);
+            if (ef != anchors::seeds().effectFire.end() && ef->second >= 0) {
+                if ((long long)ef->second + 1 <= t0) {
+                    if (!out.empty()) out += ",";
+                    out += std::to_string(T.uid) + ":" + std::to_string(ef->second + 1);
+                    tee.note(T.uid, teeRowsDate(T, t0), (long long)ef->second + 1);
+                }
+                continue;
+            }
+        }
         for (long long t = 1; t <= t0; ++t) {
             const AnchorRow* r = anchors::row(t);
             if (!r) continue;
@@ -755,6 +789,7 @@ inline std::string touchEnteredArg(long long t0) {
             }
         }
     }
+    tee.print("touchentered", t0, teeBoxes);
     return out.empty() ? std::string("-") : out;
 }
 
@@ -777,8 +812,10 @@ inline std::string touchEnteredArg(long long t0) {
 // recording's rows, which carry GD's chain delay (the teleport portal behind it: GD at 7127, the model at 7121).
 inline std::string touchEnteredRows(const std::vector<AnchorRow>& v,
                                     const std::unordered_map<int, int>* fired = nullptr,
-                                    const std::vector<std::pair<int, int>>* rings = nullptr) {
+                                    const std::vector<std::pair<int, int>>* rings = nullptr,
+                                    const std::unordered_map<int, int>* effect = nullptr) {   // effect: cfg touchenteredeffect, the recording's attempt's effectfire map
     std::string out;
+    TeeStat teeRows;
     for (const TouchTog& T : g_touchBoxes) {
         bool found = false;
         if (rings && g_touchRingUids.count(T.uid)) {
@@ -791,6 +828,22 @@ inline std::string touchEnteredRows(const std::vector<AnchorRow>& v,
             continue;
         }
         if (fired && touchNeverFired(T, *fired, (long long)v.size())) continue;   // the same rule as touchEnteredArg, on the recording's own attempt
+        if (g_cfg.touchEnteredEffect && effect) {   // the tick the trigger's effect started (+1), as touchEnteredArg
+            const auto ef = effect->find(T.uid);
+            if (ef != effect->end() && ef->second >= 0) {
+                if (!out.empty()) out += ",";
+                out += std::to_string(T.uid) + ":" + std::to_string(ef->second + 1);
+                long long rowsDate = -1;   // observation only: the date the rows' overlap would have given
+                for (size_t tt = 1; tt < v.size() && rowsDate < 0; ++tt) {
+                    const AnchorRow& rr = v[tt];
+                    if (!rr.valid) continue;
+                    const double hf = (rr.mode == 4) ? (rr.mini ? 2.0 : 5.0) : (rr.mode == 6) ? (rr.mini ? 8.1 : 13.5) : (rr.mini ? 9.0 : 15.0);
+                    if (std::fabs((double)rr.x - T.cx) < T.hw + hf && std::fabs((double)rr.y - T.cy) < T.hh + hf) rowsDate = (long long)tt;
+                }
+                teeRows.note(T.uid, rowsDate, (long long)ef->second + 1);
+                continue;
+            }
+        }
         for (size_t t = 1; t < v.size(); ++t) {
             const AnchorRow& r = v[t];
             if (!r.valid) continue;
@@ -813,6 +866,7 @@ inline std::string touchEnteredRows(const std::vector<AnchorRow>& v,
             }
         }
     }
+    teeRows.print("touchenteredrows", (long long)v.size(), 0);
     return out.empty() ? std::string("-") : out;
 }
 
@@ -824,6 +878,7 @@ inline std::string touchEnteredRows(const std::vector<AnchorRow>& v,
 // never enter its box. Sorted by uid so the argument does not depend on the map's order.
 inline std::string recTouchArg() {
     std::vector<std::pair<int, int>> out;
+    TeeStat teeRec;
     for (const auto& kv : anchors::seeds().touchFire) {
         int date = -1;
         for (const TouchTog& T : g_touchBoxes) {
@@ -844,6 +899,10 @@ inline std::string recTouchArg() {
         // A box that rides a moving object is never met by the rows at its load-time place (date -1): dp then reads it as a box the recording does not hold and puts its slam step / hold on top of the recording's own rows.
         // GD's own fire tick dates it. touchfire's tick runs one behind the rows' index: of the boxes both tests date on a custom level's deepest anchor (a custom level, 63 boxes GD fired) 29 of 29 equal fire + 1
         // (5 more are fire + 3, boxes the rows meet two ticks after the shadow's entry test, which dp's --slambox reads as such; 22 are the rows-never-meet ones this line dates).
+        if (g_cfg.touchEnteredEffect) {   // the effect's date (+1) in place of the rows' overlap date, as touchEnteredArg
+            const auto ef = anchors::seeds().effectFire.find(kv.first);
+            if (ef != anchors::seeds().effectFire.end() && ef->second >= 0) { teeRec.note(kv.first, date, (long long)ef->second + 1); date = ef->second + 1; }
+        }
         if (date < 0 && kv.second >= 0) date = kv.second + 1;
         out.emplace_back(kv.first, date);
     }
@@ -851,6 +910,7 @@ inline std::string recTouchArg() {
     std::string s;
     for (const auto& e : out)
         s += (s.empty() ? "" : ",") + std::to_string(e.first) + ":" + std::to_string(e.second);
+    teeRec.print("rectouch", -1, (int)out.size());
     return s.empty() ? std::string("-") : s;
 }
 
@@ -1462,6 +1522,61 @@ inline std::map<long long, int> g_phantomScale;
 // evidence that it helps stops.
 constexpr int kPhantomScaleMax = 2;
 inline std::vector<std::string> g_phantomBands;   // --deadband strings, in the order found
+inline const bool g_phantomBandsShown = (humanveto::loopBands = &g_phantomBands, true);   // the replay panel draws them (human_veto.hpp)
+// cfg humanveto: the boxes a person put down (a --deadband value each, "x0,x1[,mode[,y0,y1]]"), read again from DATA_DIR/humanveto_lv<id>.txt before every call. Not the loop's own: the loop never clears or lifts them.
+inline std::vector<std::string> g_humanBands;
+inline void loadHumanVeto() {
+    g_humanBands.clear();
+    if (!g_cfg.humanVeto) return;
+    for (const std::string& raw : humanveto::readLines()) {
+        humanveto::Box bx;
+        bool content = false;
+        if (humanveto::parseLine(raw, bx, &content)) g_humanBands.push_back(humanveto::trim(raw));
+        else if (content) writeResult("dpsolve:   [humanveto] ignoring a line that is not a box: " + humanveto::trim(raw));
+    }
+}
+// The boxes that were in force for the last dp call. A box in the file that is not in this list was put down since (the person placed it
+// while the round flew), and a path that already went through it is not a path the search may keep: humanVetoEntry finds where.
+// The first tick before `dt` at which GD's own recording (anchors::row, the source the ladder reads) has the player's centre inside a box
+// that is new since the last call; -1 when none does (or cfg humanveto is off). The file is read again here, so a box put down a moment ago counts.
+inline long long humanVetoEntry(long long dt, std::string& which) {
+    if (!g_cfg.humanVeto || dt < 3) return -1;
+    std::vector<humanveto::Box> fresh;
+    std::vector<std::string> freshLines, all;
+    for (const std::string& raw : humanveto::readLines()) {
+        humanveto::Box bx;
+        if (!humanveto::parseLine(raw, bx)) continue;
+        const std::string ln = humanveto::trim(raw);
+        // every box in the file is held against the path on every ladder: a box the path has not reached yet (it was put down ahead of
+        // the flown ground) is one a later, longer flight may cross, and a call made between the person's click and the ladder must not
+        // take the box without asking whether the path went through it. "called" only keeps the not-on-the-path line from repeating.
+        if (std::find(humanveto::called.begin(), humanveto::called.end(), ln) == humanveto::called.end()) all.push_back(ln);
+        fresh.push_back(bx);
+        freshLines.push_back(ln);
+    }
+    if (fresh.empty()) return -1;
+    long long firstT = -1, lastT = -1, nRows = 0;
+    float minX = 1e30f, maxX = -1e30f;
+    for (long long t = 1; t < dt; ++t) {
+        const AnchorRow* r = anchors::row(t);
+        if (!r) continue;
+        if (firstT < 0) firstT = t;
+        lastT = t; ++nRows; minX = std::min(minX, r->x); maxX = std::max(maxX, r->x);
+        for (size_t i = 0; i < fresh.size(); ++i) {
+            const humanveto::Box& b = fresh[i];
+            // a few px of slack in x: a flight ended where it entered the box (the kill in hooks_gamelayer.cpp) has no row inside it yet
+            if (r->x >= b.x0 - 20.0 && r->x <= b.x1 && r->y >= b.y0 && r->y <= b.y1) { which = freshLines[i]; return t; }
+        }
+    }
+    if (!all.empty()) {   // said once per box
+        char nb[300];
+        snprintf(nb, sizeof(nb), "dpsolve:   [humanveto] %zu box(es) not on the path GD recorded for this round (%lld rows, t=%lld..%lld, x %.0f..%.0f, wall t=%lld)",
+                 all.size(), nRows, firstT, lastT, (double)minX, (double)maxX, dt);
+        writeResult(nb);
+        for (const std::string& l : all) humanveto::called.push_back(l);
+    }
+    return -1;
+}
 // cfg voidband (checkVoidRun): the x spans of objects reaching below kVoidTop, read from g_csv once a session
 inline std::vector<std::pair<float, float>> g_voidLow;
 inline bool g_voidLowRead = false;
@@ -3104,9 +3219,6 @@ inline void addWorldArgs(std::vector<std::string>& a) {
             a.push_back(pp);
         }
     }
-    // cfg `dpincanchor`, `dprlbound`: placement only where an object can change (dp --incanchor); a probe before each resim-ladder rung's full
-    // search (dp --rlbound)
-    a.push_back(g_cfg.dpIncAnchor ? "--incanchor" : "--no-incanchor");
     if (g_cfg.dpRlSpread0) a.push_back("--rlspread0");
     a.push_back(g_cfg.dpStateCross ? "--statecross" : "--no-statecross");
     // cfg `dpareaadd`: an Area Move's displacement on top of a closed-form object's placement (dp --areaadd)
@@ -3650,6 +3762,18 @@ inline std::vector<std::string> baseArgs(const std::string& out,
     for (const std::string& band : g_phantomBands) {
         a.push_back("--deadband");
         a.push_back(band);
+    }
+    // cfg humanveto: the boxes a person put down, re-read here so a line added to the file reaches the next call.
+    if (g_cfg.humanVeto) {
+        loadHumanVeto();
+        for (const std::string& band : g_humanBands) {
+            a.push_back("--deadband");
+            a.push_back(band);
+        }
+        if (!g_humanBands.empty()) {
+            ++humanveto::calls;
+            writeResult("dpsolve:   [humanveto] " + std::to_string(g_humanBands.size()) + " box(es) in force for this call (call " + std::to_string(humanveto::calls) + ") - this run is not a cold result");
+        }
     }
     // ...and the glitch-avoid mode, the user's choice (Config::glitchDeco). Searches only:
     // the fixup resim builds its own argv and must not die where the game does not.
@@ -5386,7 +5510,7 @@ inline void anchorSweepDump() {
         std::stringstream ss; ss << cf.rdbuf();
         if (!ss.str().empty()) { loadRotObjs(ss.str()); rotSeedLevelReset(); }
         if (!banked) {
-            anchors::g_seedsDead = anchors::Seeds{padseed::g_first, ringseed::g_fired, touchseed::g_first, portalseed::g_first, portalseed::g_first2, touchfire::g_first, ringseed::g_fired2, ringseed::g_all, ringseed::g_events};
+            anchors::g_seedsDead = anchors::Seeds{padseed::g_first, ringseed::g_fired, touchseed::g_first, portalseed::g_first, portalseed::g_first2, touchfire::g_first, ringseed::g_fired2, ringseed::g_all, ringseed::g_events, effectfire::g_first};
             anchors::g_deadSerial = g_attemptSerial;
         }
     }
@@ -6007,6 +6131,7 @@ constexpr int kSpeedTries = 6;             // speed changes asked at one wall
 constexpr long long kSpeedPast = 2500;     // the asked search runs this far past the wall's tick
 constexpr double kSpeedCross = 30.0;       // ...and must get this far past the x to count as crossing it
 constexpr double kSpeedTakePartial = 3000.0;   // a search that DIES is taken only when it got this far past the x
+constexpr double kDeepByXMargin = 100.0;    // cfg dpdeepestbyx: deaths this far apart in x are ranked by x (where the flights are comparable). 100 = the stretch the comparison reads (xr = nearer death - 100): within one such window two deaths are the same wall to within a few ticks of travel, and the tick (and the wall key's creep rule) decide as before
 constexpr double kLaneMargin = 1000.0;     // flights in different lanes are ranked by x only when this far apart
 inline long long g_nsWall = -1;            // the wall (rungWall) the list below belongs to
 inline std::vector<long long> g_nsChanges; // the plan's speed changes before the wall, newest first
@@ -6152,7 +6277,7 @@ inline bool speedArm(const char* why) {
     // runLadder puts it back when the rung finds no other-speed route.
     if (g_secPin > 0) {
         g_nsPinSaved = g_secPin;
-        g_secPin = -1;
+        g_secPin = g_humanPin;
     }
     return true;
 }
@@ -6317,6 +6442,16 @@ inline void logSecEnter(const char* why, long long level, const AutoWindow& w, i
     int kind = -1, killerId = -1, killerUid = -1;
     long long dTick = -1;
     float dX = 0.f;
+    // cfg humanveto: the section search keeps out of the person's boxes as the dp calls do (it read only cfg secdeadband before: a section solve
+    // went straight through a box the ladder had just exhausted itself on).
+    secsolve::g_humanSecBands.clear();
+    if (g_cfg.humanVeto) {
+        for (const humanveto::Box& hb : humanveto::read()) secsolve::g_humanSecBands.push_back({hb.x0, hb.x1, hb.mode, hb.y0, hb.y1});
+        if (!secsolve::g_humanSecBands.empty()) {
+            ++humanveto::calls;
+            writeResult("secsolve:   [humanveto] " + std::to_string(secsolve::g_humanSecBands.size()) + " box(es) in force for this section solve - this run is not a cold result");
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(itermap::g_mu);
         if (!itermap::g_deaths.empty()) {
@@ -6693,6 +6828,38 @@ inline long long g_mrAnchorT = -1;
 // that is doomed further along still moves the verified prefix forward, and replaying it is how
 // the next wall gets found at all. A tail that dies before the current death teaches nothing.
 inline bool runLadder(long long dt) {
+    // cfg humanveto: a box put down on ground the flown path already crossed. The path is not kept through it: the round is the box's wall
+    // (as if the player had died where it enters the box), the first rung is an anchor before that, and the deepest plan -- which goes through
+    // the box -- stops being the plan to go back to. Nothing here when no new box touches the path.
+    {
+        std::string boxLine;
+        const long long e = humanVetoEntry(dt, boxLine);
+        int again = 0;
+        for (const auto& f : humanveto::forced) if (f.first == boxLine && std::llabs(f.second - e) <= 100) ++again;
+        if (e > 0 && e <= dt && again >= 2)
+            writeResult("dpsolve:   [humanveto] the box " + boxLine + " was forced twice already at about t=" + std::to_string(e) + ": an ordinary wall now");
+        if (e > 0 && e <= dt && again < 2) {
+            const long long at = std::max(2LL, e - 48);
+            if (at < e - kBackOff) {
+                humanveto::forced.push_back({boxLine, e});
+                // The round's wall is set a little past the entry: a tail that is doomed AT the box dies about at the entry, and would
+                // count as "later than the wall" if the wall were the entry itself (an empty tail was taken that way and the same flight flown again).
+                dt = e + 60;
+                g_forceAnchorT = at;
+                g_spentAnchors.clear();
+                if (g_bestDeath > e) {
+                    std::vector<InputCmd> cut;
+                    for (const InputCmd& c : g_best) { if (c.step >= e) break; cut.push_back(c); }
+                    g_best.swap(cut);
+                    g_bestDeath = e;
+                    const AnchorRow* br = anchors::row(e);
+                    g_bestDeathX = br ? br->x : g_bestDeathX;
+                }
+                writeResult("dpsolve:   [humanveto] the box " + boxLine + " is on ground the flown path crossed (it enters at t=" + std::to_string(e)
+                            + "): the round is re-solved from before it (anchor t=" + std::to_string(at) + ")");
+            }
+        }
+    }
     std::vector<int> rungs;
     // A forced rung goes first: escalate() has picked a tick to go back to (a mode portal the
     // run went past without taking), and the point of it is to be tried before the usual walk.
@@ -7254,7 +7421,11 @@ inline bool runLadder(long long dt) {
                            + std::to_string(o.capHits) + "/" + std::to_string(o.workStates) + "/" + tailFp;
         // The frontier was empty before a single tick ran, and the call required a box the
         // anchor is already past. That is not the level being impassable, it is a requirement
-        // that cannot be met from here -- drop the box and let the ladder ask again.
+        // that cannot be met from here. It is only NOTED here (g_needTrigSuspect, below), not dropped:
+        // the box is released when the run stops getting anywhere (escalate()), so until then every
+        // anchor past the box comes back empty and the ladder goes back to one before it. With
+        // --needtrigdroppassed (dparg, default off) the call does not ask for a box that ends behind
+        // its anchor at all, so this case does not arise (dp, cli.hpp, the --needtrig-unseen loop).
         const unsigned long long stuckBoxes =
             o.needTrigMask & o.needTrigPassed & ~g_needTrigDropped;
         // ...at once, when a section-solve pin stands behind the anchor. The
@@ -7326,8 +7497,13 @@ inline bool runLadder(long long dt) {
             if (flying) {
                 ++fineTries;
                 const long long h = (dt - t0) + kFineLead;
+                // cfg dpfineadapt (default off): start at the base cap and double it while the fine search is not taken and its cap was binding
+                // (capHits > 0), up to the dpfinecap ceiling; off, one search at the ceiling as always.
+                const long long fCeil = (long long)(g_cfg.dpFineCap > 0 ? g_cfg.dpFineCap : kFineCap);
+                long long fCap = g_cfg.dpFineAdapt ? std::min<long long>(kCap, fCeil) : fCeil;
+                for (;;) {
                 std::vector<std::string> fa = a;
-                for (const std::string& s : {std::string("--cap"), std::to_string(kFineCap),
+                for (const std::string& s : {std::string("--cap"), std::to_string(fCap),
                                              std::string("--shipyq"), num(kFineYq),
                                              std::string("--shipvq"), num(kFineVq),
                                              std::string("--inputgrid"), std::string("1"),
@@ -7355,10 +7531,19 @@ inline bool runLadder(long long dt) {
                          of.deepT, of.deepX, of.capHits, fc.size(),
                          fUsable ? " - taken" : " - doomed too");
                 writeResult(fb);
+                if (g_cfg.dpFineAdapt) {
+                    char fa2[96];
+                    snprintf(fa2, sizeof(fa2), "dpsolve:   [fine] cap=%lld of %lld", fCap, fCeil);
+                    writeResult(fa2);
+                }
                 if (fUsable) {
                     o = of;
                     cand = std::move(fc);
                     usable = true;
+                    break;
+                }
+                if (!g_cfg.dpFineAdapt || of.capHits == 0 || fCap >= fCeil) break;
+                fCap = std::min<long long>(fCap * 2, fCeil);
                 }
             }
         }
@@ -7442,7 +7627,7 @@ inline bool runLadder(long long dt) {
             } else {
                 writeResult("dpsolve:   every rung is before the pin at t="
                             + std::to_string(g_secPin) + " - dropping the pin");
-                g_secPin = -1;
+                g_secPin = g_humanPin;   // (a person's stretch stays: -1 when there is none)
             }
         }
         return false;
@@ -8424,7 +8609,7 @@ inline void start(GJBaseGameLayer* l) {
     // The section-solve rung's state is this run's too. The pin in particular: carried into the
     // next level of a one-session run it would close every anchor before a tick of the LAST
     // level, and the recorder would start there.
-    g_secPin = -1;
+    g_secPin = g_humanPin;   // a takeover that went back to the solver pins the stretch the person played (-1: none)
     g_secPinWall = -1;
     g_secRung = false;
     g_autoWall = -1;
@@ -8526,6 +8711,7 @@ inline void start(GJBaseGameLayer* l) {
     if (!carry) cpflight::resetCounts();   // the session's tally goes on across a carried run
     g_cpFlightSummary = &cpflight::summary;   // with the flag off too: its counts are then 0
     g_spawnRow = AnchorRow{};   // ...and so is the spawn: level N's must not start level N+1
+    t285Mark("dpsolve start(): the Solve's own start begins");
     writeResult("dpsolve: " + std::string(carry ? "resume" : "start") + " level="
                 + std::to_string(g_cfg.levelId)
                 + " csv=" + std::to_string(g_csv.size()) + " bytes horizon="
@@ -8893,7 +9079,7 @@ inline void harvestGroups(bool fresh = true) {
     if (!copyRecording(std::string(DATA_DIR) + "/grouptrace_last.txt", g_groupsPath)) return;
     g_groupsDepth = r.depth;
     g_groupsSerial = g_attemptSerial;   // grouptrace_last is the attempt that just ended
-    g_groupsTouchArg = fresh ? touchEnteredRows(v, &anchors::g_seedsDead.touchFire, &anchors::g_seedsDead.rings)   // ...and the boxes it entered
+    g_groupsTouchArg = fresh ? touchEnteredRows(v, &anchors::g_seedsDead.touchFire, &anchors::g_seedsDead.rings, &anchors::g_seedsDead.effectFire)   // ...and the boxes it entered
                              : std::string();
     if (g_cfg.groupsRetime) {
         g_groupsX.assign(v.size(), std::numeric_limits<float>::quiet_NaN());
@@ -10294,7 +10480,8 @@ inline void onDeath(long long dt, float deathX) {
     // lanes differ the farther flight is the deeper one (laneDir +1 / -1); where they do not, the tick decides as ever.
     // The lane is read where both flights are: 100 px before the nearer death.
     int laneDir = 0;
-    if (g_cfg.dpNeedSpeed && !wasWedged && g_bestDeath >= 0 && g_bestDeathX > 0.f) {
+    bool laneByX = false;   // cfg dpdeepestbyx: laneDir below came from the x ranking, not from a speed difference
+    if ((g_cfg.dpNeedSpeed || g_cfg.dpDeepestByX) && !wasWedged && g_bestDeath >= 0 && g_bestDeathX > 0.f) {
         const double xr = std::min((double)deathX, (double)g_bestDeathX) - 100.0;
         // x is the progress only on ground where it only grows: over the stretch both flights cover (xr to the nearer
         // death) each must be in upright gameplay (gframe 0) and never go back (a rotated section, a teleport).
@@ -10320,7 +10507,7 @@ inline void onDeath(long long dt, float deathX) {
         };
         const bool laneOk = laneAt(anchors::g_dead, speedNew) && laneAt(anchors::g_deepest, speedOld);
         const float sNew = laneOk ? speedNew : 0.f, sOld = laneOk ? speedOld : 0.f;
-        if (sNew > 0.5f && sOld > 0.5f && std::fabs(sNew - sOld) > 0.05f) {
+        if (g_cfg.dpNeedSpeed && sNew > 0.5f && sOld > 0.5f && std::fabs(sNew - sOld) > 0.05f) {
             // ...and only when they are far apart. Official lv22 nocoin: a 1.3x flight that died at x=3,228 and a
             // 0.9x one at x=2,991 (237 px) are not a lane's lead -- the 0.9x one was the way on, found by the tick
             // ranking, and the x ranking sent the loop five rounds into the dead end of the other. That level's lanes
@@ -10338,6 +10525,20 @@ inline void onDeath(long long dt, float deathX) {
                      (double)deathX, g_bestDeath, (double)g_bestDeathX,
                      laneDir > 0 ? "deeper" : (laneDir < 0 ? "not deeper" : "level"));
             writeResult(sb2);
+        }
+        // cfg dpdeepestbyx: where no speed lane decided, the flight that got farther over ground both flew in upright gameplay with x only growing (laneOk) is the deeper one,
+        // whatever the ticks say. GD's progress is x / level length. Deaths less than kDeepByXMargin apart, or flights that are not comparable (a teleport, a reverse, a rotated
+        // stretch before the nearer death: laneOk false), are ranked by tick as before.
+        if (g_cfg.dpDeepestByX && laneDir == 0 && laneOk) {
+            if ((double)deathX > (double)g_bestDeathX + kDeepByXMargin) laneDir = 1;
+            else if ((double)deathX < (double)g_bestDeathX - kDeepByXMargin) laneDir = -1;
+            if (laneDir != 0) {
+                laneByX = true;
+                char sb4[280];
+                snprintf(sb4, sizeof(sb4), "dpsolve:   [deepbyx] t=%lld x=%.0f against the deepest plan t=%lld x=%.0f (comparable from x=%.0f): ranked by x, %s",
+                         dt, (double)deathX, g_bestDeath, (double)g_bestDeathX, xr, laneDir > 0 ? "deeper" : "not deeper");
+                writeResult(sb4);
+            }
         }
     }
     const bool tickDeeper = laneDir == 0 ? dt > g_bestDeath : laneDir > 0;
@@ -10415,7 +10616,7 @@ inline void onDeath(long long dt, float deathX) {
         // cfg dpneedspeed: the run is past the wall the previous deepest plan stopped at, by another lane. The speed
         // changes behind that wall are answered (this lane is the answer) and are not asked again at the walls ahead:
         // asking the new lane's wall to leave the lane puts the run back in front of the old one.
-        if (laneDir > 0) {
+        if (laneDir > 0 && !laneByX) {
             g_speedLockX = std::max(g_speedLockX, (double)g_bestDeathX);
             g_needSpeedMul = 0.0;
             g_needSpeedRung = false;
@@ -10592,7 +10793,9 @@ inline void onDeath(long long dt, float deathX) {
     // ticks where it is right (4-6 extra rounds on every easy level). This asks the run itself
     // which of the two it is in, here, rather than a table of levels.
     if (g_cfg.dpStepHorizon > 0) {
-        const long long ran = dt - std::max<long long>(0, g_anchorT);
+        // cfg dphorizonphys: how far the GAME let the plan get (the real death tick), not where the death is credited (a missed coin ranks it at the coin).
+        const long long ranDt = (g_cfg.dpHorizonPhys && !wasWedged) ? physDt : dt;
+        const long long ran = ranDt - std::max<long long>(0, g_anchorT);
         // ...and a wall the run keeps stopping at. On lv21 (2026-09-19) the step plans died 6-98
         // ticks past their anchors at t=11,270 six rounds running: close to the anchor, so the rule
         // above kept planning short, while the way past it was a lane only the whole-level lookahead
@@ -10893,6 +11096,7 @@ inline bool levelNeedsBootstrap() {
     if (!grouptrace::g_bootGate) return true;
     return grouptrace::g_nonQuiet > 0 || grouptrace::g_areaMovers > 0;
 }
+inline std::string bootstrapKey() { return std::to_string(g_cfg.levelId) + ":" + std::to_string(g_csv.size()) + ":" + std::to_string(std::hash<std::string>{}(g_csv)); }
 inline bool startBootstrapRecord() {
     if (levelHasMovingParts() && !levelNeedsBootstrap()) {
         char b[200];
@@ -10902,6 +11106,10 @@ inline bool startBootstrapRecord() {
     }
     const bool spawnOnly = !levelNeedsBootstrap() && solver::g_levelTwoPlayer;
     if (!levelNeedsBootstrap() && !spawnOnly) return false;
+    if (g_bootSkip && !spawnOnly && resumestore::g_resumed && g_bootDiscarded.count(bootstrapKey())) {
+        writeResult("dpsolve: bootstrap record skipped (bootskip): the last one on this level took no samples and was discarded, and a pass with no inputs would end the same way");
+        return false;
+    }
     g_bootSpawnOnly = spawnOnly;
     g_bootKillerQuiet = 0;
     g_recordKind = RecBootstrap;
@@ -11108,6 +11316,16 @@ inline void finishDeepRecord(const char* why) {
         beginFirstAttempt();
         return;
     }
+    // cfg bootclose (T288, on by default; bootclose=0 turns it off): a pass the poll ends ("fell off the board", "stopped getting anywhere", "did not reach the end") has not been rolled -- the recording is closed when
+    // the attempt ends, at the next reset -- so g_lastRoll below would still be the roll of an earlier attempt (rows 0) and the pass would be discarded with its whole recording still in
+    // grouptrace.txt. Closed here, at the tick the pass reached, it is read like the roll of a pass that ended by itself: the trailer `end,<tick>` tells dp where the recording stops
+    // (g_groupsEndT; the moving parts go on past it from their last row, as they do past the recording of any attempt that ended in a death), and the 100-row floor below still applies.
+    if (kind == RecBootstrap && g_bootClose && std::strcmp(why, "reached the end") != 0) {
+        grouptrace::g_deathRowsT = -1;
+        grouptrace::g_deathRows.clear();
+        const grouptrace::Roll rc = grouptrace::roll(g_tick);
+        writeResult("gt_last: attempt=" + std::to_string(g_attempt) + " rows=" + std::to_string(rc.rows) + " depth=" + std::to_string(rc.depth) + " end=" + std::to_string((long long)g_tick) + " (closed by the pass's end, cfg bootclose: " + why + ")");
+    }
     const grouptrace::Roll r = grouptrace::g_lastRoll;
     const std::string dst = (kind == RecBootstrap) ? g_groupsBootPath : g_groupsDeepPath;
     const char* what = (kind == RecBootstrap) ? "bootstrap record" : "deep record";
@@ -11129,6 +11347,7 @@ inline void finishDeepRecord(const char* why) {
     } else {
         snprintf(b, sizeof(b), "dpsolve:   %s (%s): only %lld samples - discarded",
                  what, why, r.rows);
+        if (kind == RecBootstrap) g_bootDiscarded.insert(bootstrapKey());
     }
     writeResult(b);
     if (kind == RecBootstrap && g_cfg.dpPin) {
@@ -11746,7 +11965,7 @@ inline void poll() {
             if (autoFire("every rung past the pin is spent")) return;
             writeResult("dpsolve:   no section solve for this wall - dropping the pin at t="
                         + std::to_string(g_secPin));
-            g_secPin = -1;
+            g_secPin = g_humanPin;
         }
         // cfg dpsecsolved (and dpsecrecaway): the job recorded the death and left the wall to a
         // section solve.
@@ -11775,6 +11994,15 @@ inline void poll() {
         const char* why = g_iter == 0 ? "the model cannot leave the start of this level"
                                       : "no anchor on this prefix can be solved";
         g_hudPhase = why;
+        if (g_humanPin > 0 && g_uiSession && !g_cfg.takeoverKey) {
+            // A solve that went on from a person's stretch (takeover_solve.hpp) and cannot find a way past it: the session stays open and the level held still, and the takeover key
+            // (showingSolve) takes the person back in at any point of the verified plan. The stretch is never given back to the model.
+            g_paused = true;
+            g_hudPhase = "STUCK - the solver finds nothing past your stretch. F8: take over again, F9: leave";
+            writeResult(std::string("dpsolve: stuck past the person's stretch (pinned at t=") + std::to_string((long long)g_humanPin) + "): " + why + " - the takeover key is offered");
+            notify::show("gdsolver: stuck past your part - F8 takes over again, F9 leaves", NotificationIcon::Warning, 8.f);
+            return;
+        }
         giveUp(why, "dpsolve_stuck");
         return;
     }

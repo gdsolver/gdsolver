@@ -295,7 +295,7 @@ inline bool applyStateFile(const StateFile& f, Level& L0, State& init, float& dx
         A.fireT = f.autoFireT[a];
         A.fireSpreadT = f.autoSpread[a];
         A.fireX = f.autoFireX[a];
-        A.lockLastX = f.autoLock[a]; A.lockTick = -1;
+        A.lockLastX = f.autoLock[a];
     }
     for (size_t r = 0; r < g_rotTrig.size(); ++r) {
         g_rotTrig[r].firedT = f.rotFired[r];

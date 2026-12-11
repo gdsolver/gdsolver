@@ -58,6 +58,7 @@ namespace stser {
     X('i', followN) \
     X('i', tpArrive) \
     X('i', ctrlT) \
+    X('i', ctrlT2) \
     X('i', rev2) \
     X('i', seatSpd) \
     X('i', gravTouch) \
@@ -231,7 +232,7 @@ constexpr size_t kCoveredBytes = 0
     DP_STATE_FIELDS(X)
 #undef X
     ;
-constexpr size_t kStatePadBytes = 38;   // (trigBtn: 4 of tail padding behind it) (tapDown took 1 of the tail padding) (+4: tapWin's tail, 20 bytes of evKey / tapN / tapWin in a State that grew by 24) (-1: gravTouch2 took one of the padding bytes after gravTouch) bytes the table does not cover: 21 of alignment padding (12 still empty; revFired took 2; --camy's camTwStart 4, camPortal 1, camY 4 sit in the rest, with no row of their own) + 8 for --camy's camDy / camTan at the end (bandOffY, --camyband branch B, took 4 of the 8 bytes the State grew by and has a row: the 4 left are alignment)
+constexpr size_t kStatePadBytes = 37;   // (-1: ctrlT2 took one of the padding bytes after ctrlT) (trigBtn: 4 of tail padding behind it) (tapDown took 1 of the tail padding) (+4: tapWin's tail, 20 bytes of evKey / tapN / tapWin in a State that grew by 24) (-1: gravTouch2 took one of the padding bytes after gravTouch) bytes the table does not cover: 21 of alignment padding (12 still empty; revFired took 2; --camy's camTwStart 4, camPortal 1, camY 4 sit in the rest, with no row of their own) + 8 for --camy's camDy / camTan at the end (bandOffY, --camyband branch B, took 4 of the 8 bytes the State grew by and has a row: the 4 left are alignment)
 #ifndef DP_STATE_SERIAL_PROBE
 static_assert(kCoveredBytes + kStatePadBytes == sizeof(State),
               "State's members and the padding no longer add up to sizeof(State): a member was added, removed or resized. Add its row to DP_STATE_FIELDS (dp/state_serial.hpp), run tools/check_state_serial.py, "

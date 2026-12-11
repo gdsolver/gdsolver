@@ -4,6 +4,7 @@
 #include "mod/tickrate_read.hpp"
 #include "mod/window_guard.hpp"
 #include "mod/gd_compat.hpp"
+#include "mod/updater.hpp"
 #include <Geode/modify/LevelInfoLayer.hpp>
 #include <Geode/modify/LevelPage.hpp>
 #include <Geode/modify/EditLevelLayer.hpp>
@@ -762,10 +763,78 @@ protected:
         m_startBtn->setID("start-button"_spr);
         ui::addChildAtPosition(m_buttonMenu, m_startBtn, Anchor::Bottom, ccp(0, kStartY));
 
+        addUpdateRow();
         refresh();
         return true;
     }
 
+    // ---- The update row (updater.hpp) ----
+    // A small refresh icon left of the gear asks GitHub now (the latest release, or the test build when the setting test-channel is on). Its answer is a line in the bottom-left corner,
+    // narrow enough to stay clear of Start. When a newer one is known the corner also holds Update (download, verify, install: the hash and the file are checked first), and once
+    // installed Restart. The row follows the updater's state each frame the popup is open, so the answer of a check, and a failure, are said here.
+    cocos2d::CCLabelBMFont* m_updLabel = nullptr;
+    CCMenuItemSpriteExtra* m_updBtn = nullptr;
+    ButtonSprite* m_updSpr = nullptr;
+    CCMenuItemSpriteExtra* m_chkBtn = nullptr;
+
+    void addUpdateRow() {
+        using namespace cocos2d;
+        m_updLabel = CCLabelBMFont::create("", "chatFont.fnt");
+        m_updLabel->setScale(.5f);
+        m_updLabel->setAnchorPoint({0.f, .5f});
+        m_updLabel->setID("update-label"_spr);
+        ui::addChildAtPosition(m_mainLayer, m_updLabel, Anchor::BottomLeft, ccp(12.f, 10.f));
+        m_updSpr = ButtonSprite::create("Update", "goldFont.fnt", "GJ_button_01.png", .6f);
+        m_updBtn = CCMenuItemSpriteExtra::create(m_updSpr, this, menu_selector(Popup::onUpdate));
+        m_updBtn->setID("update-button"_spr);
+        ui::addChildAtPosition(m_buttonMenu, m_updBtn, Anchor::BottomLeft, ccp(46.f, 30.f));
+        CCSprite* ic = CCSprite::createWithSpriteFrameName("GJ_updateBtn_001.png");
+        if (!ic) ic = CCSprite::createWithSpriteFrameName("GJ_replayBtn_001.png");
+        if (ic) {
+            ic->setScale(.5f);
+            m_chkBtn = CCMenuItemSpriteExtra::create(ic, this, menu_selector(Popup::onCheck));
+            m_chkBtn->setID("check-update-button"_spr);
+            ui::addChildAtPosition(m_buttonMenu, m_chkBtn, Anchor::TopRight, ccp(-44.f, -16.f));   // the gear is at (-16, -16)
+        }
+        this->schedule(schedule_selector(Popup::tickUpdate), .25f);
+        tickUpdate(0.f);
+    }
+    void tickUpdate(float) {
+        using updater::State;
+        if (!m_updLabel) return;
+        const State s = updater::state();
+        std::string text;
+        const char* btn = nullptr;
+        bool enable = true;
+        switch (s) {
+            case State::Checking: text = "checking..."; break;
+            case State::UpToDate: text = updater::message(); break;
+            case State::Available: text = updater::availableText(); btn = "Update"; break;
+            case State::Downloading: text = updater::message(); btn = "..."; enable = false; break;
+            case State::Staged: text = updater::message(); btn = "Restart"; break;
+            case State::Failed: text = updater::message(); if (updater::canInstall()) btn = "Update"; break;
+            default: text = "(" + updater::selfTag() + ")"; break;   // nothing asked yet: which build this is
+        }
+        m_updLabel->setString(text.c_str());
+        // Start sits at the bottom centre: the line keeps to the left of it, and shrinks (to a floor) to fit.
+        ui::limitNodeWidth(m_updLabel, kW * .5f - 70.f, .5f, .3f);
+        m_updLabel->setColor(s == State::Failed ? ccColor3B{255, 120, 120} : ccColor3B{200, 255, 200});
+        if (btn) m_updSpr->setString(btn);
+        m_updBtn->setEnabled(enable);
+        m_updBtn->setVisible(btn != nullptr);
+        if (m_chkBtn) m_chkBtn->setEnabled(s != State::Checking && s != State::Downloading && s != State::Staged);
+    }
+    void onCheck(CCObject*) {
+        updater::checkNow();
+        tickUpdate(0.f);
+    }
+    void onUpdate(CCObject*) {
+        using updater::State;
+        const State s = updater::state();
+        if (s == State::Staged) updater::restartGame();
+        else if (s == State::Available || (s == State::Failed && updater::canInstall())) updater::startInstall();
+        tickUpdate(0.f);
+    }
     // A popup taller than the screen loses its title and its Start button off the edges: GD's
     // design height is 320 whatever the window, and the notes add rows to the popup. The scale
     // that fits it with a margin, about its centre (m_mainLayer's anchor); 1 when it fits. The

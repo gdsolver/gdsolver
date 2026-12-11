@@ -569,6 +569,12 @@ inline std::unordered_map<int, std::vector<TpExitRot>> g_tpExitRots;   // portal
 // The exit is found by its position among the objects an x-crossing Move carries (g_autoTrig's ctl rows).
 // On by default; --no-tpexitmove is the off arm.
 inline bool g_tpExitMove = true;
+// --pcspawn (on by default, --no-pcspawn is the off arm): a Player Control trigger (1932) with Stop Jump for player 1 that a Spawn chain starts (spawn = 1, not touch) is run by the trigger shadow, and the body takes what GJBaseGameLayer::activatePlayerControlTrigger
+// does to a player on that tick: the button latch H / S (+0x98d / +0x98e) cleared, +0x9a4 set, a dash stopped (stopDashing), and State::pcRel raised (a held button is refused until it is let go, as the crossing ones leave it). The loader said
+// "stopjump: uid .. is spawn-triggered - NOT modelled" for these. A custom level: a yellow pad's game event (45) starts an Event trigger whose group holds the trigger, and GD ends the ball's dash on the pad's tick.
+inline bool g_pcSpawn = true;   // on by default; --no-pcspawn is the off arm
+inline std::atomic<long long> g_pcSpawnFiredN{0};   // the fires that reached a body (printed once per call with the flag)
+// (which uids they are: TrigShadow::isPcSpawn, reached through g_pcSpawnUidHook in shadow_step.hpp: a global set was emptied by a level reload while the cached shadow stayed)
 struct TpExitMove { int a; float dx, dy; double durT; int ease; double erate; };
 inline std::unordered_map<int, std::vector<TpExitMove>> g_tpExitMoves;   // teleport uid -> its exit's Moves
 // TELEPORT TRIGGER (object id 3022, --teleporttrig). EffectGameObject::triggerObject (0x4a5f30)
@@ -640,6 +646,8 @@ struct TpTouchBox {
     TpTrig t;                // what it does; t.uid is the teleport trigger
     int boxUid;              // the box's own uid (the trigger, or the chain's root)
     bool event = false;      // --eventtrig (removed): fired by an event, never by an overlap (cx is where it listens from)
+    bool turned = false;     // --tptouchobb: the box is a turned object; thw / thh are its own half sizes and trot its turn in degrees (cx, cy stay its centre)
+    double thw = 0.0, thh = 0.0, trot = 0.0;
 };
 inline std::vector<TpTouchBox> g_tpTouchBoxes;   // sorted by cx; the event entries are appended after
 struct EventFire {
@@ -743,6 +751,12 @@ inline double gravModOf(double x, uint8_t touch, uint32_t trigWord = 0) {
     return m;
 }
 // --gravtrigchan: gravModOf for one rotation channel (chan < 0: the plain rule). rev: the run moves left, so the trigger last crossed is the nearest one at or above x.
+// --gravrevturn (default off, replay only): after the body turned round mid-run (Rotate Gameplay, a reverse ring or pad) the left-running rule below
+// takes "the nearest trigger at or above x", which may stand far to the right of the turn, a place the run never reached (a custom level t=9998: turned
+// at x 16545, the rule took the x=23010 trigger, gravity x0.45, where GD's gravityMod stayed 1). With the flag, only triggers at or left of the x the
+// body turned at count; the replay loop records that x (cli.hpp) as a thread_local, so the search, which does not carry it in State, is unchanged.
+inline bool g_gravRevTurn = false;
+inline thread_local double t_gravRevTurnX = std::nan("");
 inline double gravModOfCh(double x, uint8_t touch, int chan, bool rev, uint32_t trigWord = 0) {
     if (chan < 0) return gravModOf(x, touch, trigWord);
     double m = gravModOf(x, 0, trigWord), last = -1e300;
@@ -774,6 +788,7 @@ inline double gravModOfCh(double x, uint8_t touch, int chan, bool rev, uint32_t 
     } else {
         for (const auto& g : g_gravTrigs) {
             if (g.cx < x) continue;
+            if (g_gravRevTurn && !std::isnan(t_gravRevTurnX) && g.cx > t_gravRevTurnX) break;   // (the list is sorted by cx: nothing further is left of the turn)
             if ((g.chan >= 0 && g.chan != chan) || gravDisabled(g.uid, x, trigWord)) continue;
             m = g.mod; last = g.cx; found = true;
             break;

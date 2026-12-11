@@ -51,6 +51,12 @@ There are no keys that let you do what the game does not allow: no warp, no
 noclip, no forced gamemode, no infinite jump. The overlay is for watching a run,
 not for changing one.
 
+Since v0.10.0 the mod can update itself, on Windows and on Android: a small refresh icon beside the settings gear checks for a newer
+release, and **Update** installs it only after its SHA-256, mod id and platform check out; nothing is downloaded or replaced
+without that press (setting *Check for updates*; off sends nothing). A black loading screen with a spinner stands over the game
+while it replaces a level or runs a section search, and Escape (Back on Android) during a section search opens the pause menu at the
+next layer boundary. v0.9.0 and earlier have no in-game update, so they install this release by hand.
+
 ## What it can solve
 
 **All 22 official levels**, from cold — no stored solutions, no hints, nothing

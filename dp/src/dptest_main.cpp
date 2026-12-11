@@ -1174,7 +1174,7 @@ void stateSerialFixtures() {
 #undef X
     auto rec = [](const State& s) { std::vector<uint8_t> o; serializeState(s, o); return o; };
     const std::vector<uint8_t> r0 = rec(base);
-    check(fo.size() == fields().size() && fo.size() == 186, "serializer: the field table has 186 rows (State's members)");
+    check(fo.size() == fields().size() && fo.size() == 187, "serializer: the field table has 187 rows (State's members)");
     // 1. every byte-valued and float member: flip one bit of its first byte, the record must differ
     int missed = 0; std::string missedNames;
     for (const FO& f : fo) {
@@ -2631,7 +2631,9 @@ void followKeyFixture() {
 }// --gravlate: a layer's list of Gravity fires takes the entries of its own step, and with the flag the touch calls' late entries of the step before (as -(uid) - 1) instead of dropping them.
 void gravLateFixture() {
     using namespace dp;
-    struct Ev { long long step; int uid; };
+    // The shape TrigShadow::Event has for stepFiresOf's reads: step, uid, and the id / late the --tplate and --pcspawn lines read (0 / false here: no event of the fixture is a Teleport or a
+    // Player Control raised late, so those two lines add nothing and the expected lists are the ones of the step alone).
+    struct Ev { long long step; int uid; int id = 0; bool late = false; };
     struct Fake { std::vector<gdtrig::TrigShadow::GravChange> gravChanges; std::vector<Ev> events; } m;
     m.events = {{9, 31}, {10, 32}, {10, 33}};
     m.gravChanges.push_back({8, 1, 1.0, 4, false});

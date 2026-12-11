@@ -24,8 +24,10 @@
 #include <future>
 #include <memory>
 
+#include "mod/human_veto.hpp"
 #include "mod/itermap.hpp"
 #include "mod/replay_panel_geom.hpp"
+#include "mod/session_hotkeys.hpp"
 
 namespace p1 {
 namespace replaypanel {
@@ -33,7 +35,7 @@ namespace replaypanel {
 namespace pg = panelgeom;
 
 // Tags are looked up with getChildByTag on the scene, where every overlay hangs, so they must not repeat one another's:
-// 0x51D50.. are hud.hpp's, 0x51D60.. itermap's, 0x51D70 touch_controls' PAD_TAG, 0x51D71 progress_bars' BAR_TAG. (The panel
+// 0x51D50.. are hud.hpp's, 0x51D60.. itermap's, 0x51D70 touch_controls' PAD_TAG, 0x51D71 progress_bars' BAR_TAG, 0x51D90 takeover_buttons'. (The panel
 // first took 0x51D70/71, and its label lookup returned the progress bar: a CCLabelBMFont cast on another node.)
 constexpr int PANEL_TAG = 0x51D80;
 constexpr int LABEL_TAG = 0x51D81;
@@ -195,6 +197,15 @@ struct State {
     bool dragging = false;
     bool dragWasPaused = false;                  // F2's stop, put back when the drag ends (a drag stops the clock under the finger)
     long long dragEvents = 0;                    // presses taken since the panel was last emptied (the log says the first few)
+    // cfg humanveto: the person's view of the picture and the box being drawn or the picture being moved (screen points)
+    float zoom = 1.f;
+    bool freeView = false;
+    float freeCx = 0.f, freeCy = 0.f;
+    int hvDrag = 0;                              // 0 none, 1 drawing a box, 2 moving the picture
+    float hvX0 = 0.f, hvY0 = 0.f, hvX1 = 0.f, hvY1 = 0.f;
+    std::vector<pg::FrameIn::VBox> humanBoxes, phantomBoxes;
+    std::string hvStamp;                         // file size + time of the box file last read
+    bool followKeyWas = false;
 };
 inline State g_s;
 
@@ -342,6 +353,12 @@ inline void retire() {
     g_s.boxValid = false;
     g_s.dragging = false;
     g_s.dragEvents = 0;
+    g_s.zoom = 1.f;
+    g_s.freeView = false;
+    g_s.hvDrag = 0;
+    g_s.humanBoxes.clear();
+    g_s.phantomBoxes.clear();
+    g_s.hvStamp.clear();
     g_s.lastText.clear();
     if (had) {
         char b[160];
@@ -631,7 +648,7 @@ inline void advanceClock(const pg::Track& tr) {
 
 // With the screen off (a solve's fast loop) the transport keys have nothing of the game to move: the level is the loop's own
 // verification replay, held between its rounds. They are the panel's then -- F2 stops and starts it, F3 / F4 step it one
-// tick / ten (a step stops it), the arrows seek it (a tap is five seconds, holding accelerates) and change its pace. With the
+// tick / ten (a step stops it), the arrows seek it (a tap is five seconds, holding accelerates) and PageUp / PageDown change its pace. With the
 // screen on the panel is not shown and the keys are the game's, as ever. The panel's state (mode, place, stop, pace) lives
 // through that, so turning the screen off again finds it where it was left.
 //
@@ -671,8 +688,11 @@ inline void keySpeed(int dir) {
 // and every other click is left to whatever would have had it (see PanelTouch). Nothing the solver reads is written.
 //
 // The bar is drawn along the bottom edge of the panel, 3 units thick (replay_panel_geom.hpp, buildFrame): thin enough that a press
-// has to be forgiven, so the strip that takes one is the bottom quarter of the panel, the whole width of it.
-constexpr float kBarBandFrac = 0.25f;
+// has to be forgiven, but the strip that takes one is kept small (the bottom 8% of the panel, 12 units at least): a person who
+// pans the picture by dragging presses low in it often, and a wide strip made those presses seeks. What a press is (seek or pan) is
+// decided where it starts (PanelTouch::ccTouchBegan) and never changes while the finger is down.
+constexpr float kBarBandFrac = 0.08f;
+constexpr float kBarBandMin = 12.f;
 constexpr float kBarInset = 3.f;                // the bar's own margin at either end (buildFrame)
 
 inline bool onBar(float x, float y) {
@@ -680,7 +700,7 @@ inline bool onBar(float x, float y) {
     const cocos2d::CCRect& b = g_s.box;
     const float slack = 4.f;
     return x >= b.getMinX() - slack && x <= b.getMaxX() + slack && y >= b.getMinY() - slack
-        && y <= b.getMinY() + b.size.height * kBarBandFrac;
+        && y <= b.getMinY() + std::max(kBarBandMin, b.size.height * kBarBandFrac);
 }
 
 // Where along the stretch a pointer x is, 0..1 (clamped: a drag may leave the panel sideways and keeps its end).
@@ -770,6 +790,126 @@ inline void autoMouse() {
 // The touch target. A targeted delegate far below anything the game uses (itermap's seek bar sits at -0x7000 for the same reason:
 // -500 lost to the end-level screen), which swallows a press ONLY when it lands on the bar; returning false from ccTouchBegan
 // leaves the touch to whatever would have had it, so a click anywhere else changes nothing about the game's input.
+// ---- cfg humanveto: boxes, zoom and moving the picture (Windows only) -------------------------------------------------------
+// A press inside the panel's picture is taken only with cfg humanveto on: with the veto key held it starts a box, without it it moves the picture.
+// The wheel zooms around the pointer. All of it works on the picture (the view the last frame was drawn with); the one thing written is the box file.
+inline bool vetoOn() {
+#ifdef GEODE_IS_WINDOWS
+    return g_cfg.humanVeto != 0;
+#else
+    return false;
+#endif
+}
+// Zooming and moving the picture (the wheel, a drag, the follow key) does not depend on the veto: only the boxes do.
+inline bool viewOn() {
+#ifdef GEODE_IS_WINDOWS
+    return true;
+#else
+    return false;
+#endif
+}
+inline bool inPicture(float x, float y) {
+    if (!g_s.boxValid || !g_s.owning) return false;
+    const cocos2d::CCRect& b = g_s.box;
+    return x >= b.getMinX() && x <= b.getMaxX() && y >= b.getMinY() && y <= b.getMaxY() && !onBar(x, y);
+}
+// a screen point -> a world point, with the view the picture was last drawn with
+inline bool worldAt(float sx, float sy, double& wx, double& wy) {
+    if (!g_s.cam.viewValid) return false;
+    const pg::View& v = g_s.cam.view;
+    const float px = sx - g_s.box.getMinX(), py = sy - g_s.box.getMinY();
+    wx = (double)v.cx + (double)(px - v.px) / (double)v.scale;
+    wy = (double)v.cy + (double)(py - v.py) / (double)v.scale;
+    return true;
+}
+// the picture off the player: the world point in the middle of the panel stays where it is
+inline void detachView() {
+    if (g_s.freeView || !g_s.cam.viewValid) return;
+    const pg::View& v = g_s.cam.view;
+    g_s.freeCx = v.cx + (g_s.box.size.width * 0.5f - v.px) / v.scale;
+    g_s.freeCy = v.cy + (g_s.box.size.height * 0.5f - v.py) / v.scale;
+    g_s.freeView = true;
+}
+inline void zoomAt(float sx, float sy, int dir) {
+    if (!g_s.cam.viewValid || dir == 0) return;
+    double wx, wy;
+    if (!worldAt(sx, sy, wx, wy)) return;
+    const float oldZoom = g_s.zoom;
+    g_s.zoom = std::max(0.25f, std::min(32.f, g_s.zoom * (dir > 0 ? 1.25f : 0.8f)));
+    if (g_s.zoom == oldZoom) return;
+    const float W = g_s.box.size.width, H = g_s.box.size.height;
+    const float newScale = (W / 640.f) * g_s.zoom;
+    const float px = sx - g_s.box.getMinX(), py = sy - g_s.box.getMinY();
+    if (!g_s.freeView) return;   // still on the player: zoom only, the camera keeps following (a drag is what detaches the view)
+    g_s.freeCx = (float)wx - (px - W * 0.5f) / newScale;
+    g_s.freeCy = (float)wy - (py - H * 0.5f) / newScale;
+}
+inline void vetoPress(float x, float y) {
+    g_s.hvDrag = (vetoOn() && keyHeld(Key::Veto)) ? 1 : 2;   // a box only with the veto on; otherwise a drag moves the picture
+    g_s.hvX0 = g_s.hvX1 = x;
+    g_s.hvY0 = g_s.hvY1 = y;
+    if (g_s.hvDrag == 2) detachView();
+}
+inline void vetoMove(float x, float y) {
+    if (g_s.hvDrag == 1) {
+        g_s.hvX1 = x; g_s.hvY1 = y;
+    } else if (g_s.hvDrag == 2 && g_s.cam.viewValid) {
+        const float scale = g_s.cam.view.scale;
+        g_s.freeCx -= (x - g_s.hvX1) / scale;           // the picture follows the pointer: the world moves with it
+        g_s.freeCy -= (y - g_s.hvY1) / scale;
+        g_s.hvX1 = x; g_s.hvY1 = y;
+    }
+}
+// The pointer is up. A box is put down when the drag was a rectangle, taken away when it was a click (inside a box).
+inline void vetoRelease(float x, float y, bool cancelled) {
+    const int mode = g_s.hvDrag;
+    g_s.hvDrag = 0;
+    if (mode != 1 || cancelled) return;
+    const float dx = std::fabs(x - g_s.hvX0), dy = std::fabs(y - g_s.hvY0);
+    double ax, ay, bx, by;
+    if (!worldAt(g_s.hvX0, g_s.hvY0, ax, ay) || !worldAt(x, y, bx, by)) return;
+    if (dx < 3.f && dy < 3.f) {
+        const int n = humanveto::removeAt(bx, by);
+        char b[120];
+        snprintf(b, sizeof(b), "veto: %s at x %.0f y %.0f", n ? "removed the box" : "no box here", bx, by);
+        say(b);
+    } else {
+        humanveto::Box box;
+        box.x0 = std::min(ax, bx); box.x1 = std::max(ax, bx);
+        box.y0 = std::min(ay, by); box.y1 = std::max(ay, by);
+        box.mode = -1;
+        const bool ok = humanveto::append(box);
+        char b[200];
+        snprintf(b, sizeof(b), "veto: %s x %.1f..%.1f y %.1f..%.1f (%s)", ok ? "put down" : "COULD NOT WRITE", box.x0, box.x1, box.y0, box.y1,
+                 humanveto::path().c_str());
+        say(b);
+    }
+    g_s.hvStamp.clear();                                   // read the file again next frame
+}
+// the file's boxes and the loop's own, as the picture takes them; the file only when it changed
+inline void refreshVetoBoxes() {
+    std::error_code ec;
+    const std::string pth = humanveto::path();
+    const auto sz = std::filesystem::file_size(pth, ec);
+    const auto tm = std::filesystem::last_write_time(pth, ec);
+    const std::string stamp = ec ? std::string("-") : std::to_string((long long)sz) + "/" + std::to_string((long long)tm.time_since_epoch().count());
+    if (stamp != g_s.hvStamp) {
+        g_s.hvStamp = stamp;
+        g_s.humanBoxes.clear();
+        for (const humanveto::Box& b : humanveto::read())
+            g_s.humanBoxes.push_back({(float)b.x0, (float)b.x1, (float)b.y0, (float)b.y1});
+        char vb[160];
+        snprintf(vb, sizeof(vb), "veto: %zu box(es) read from %s", g_s.humanBoxes.size(), pth.c_str());
+        say(vb);
+    }
+    g_s.phantomBoxes.clear();
+    if (humanveto::loopBands)
+        for (const std::string& s : *humanveto::loopBands) {
+            humanveto::Box b;
+            if (humanveto::parseLine(s, b)) g_s.phantomBoxes.push_back({(float)b.x0, (float)b.x1, (float)b.y0, (float)b.y1});
+        }
+}
+
 class PanelTouch : public cocos2d::CCLayer {
 public:
     static PanelTouch* create() {
@@ -781,6 +921,7 @@ public:
     bool init() {
         if (!CCLayer::init()) return false;
         this->setTouchEnabled(true);
+        this->setMouseEnabled(true);                   // the wheel (cfg humanveto)
         return true;
     }
     void registerWithTouchDispatcher() override {
@@ -789,15 +930,31 @@ public:
     bool ccTouchBegan(cocos2d::CCTouch* t, cocos2d::CCEvent*) override {
         if (!t) return false;
         const cocos2d::CCPoint p = t->getLocation();
-        return pressAt(p.x, p.y);
+        if (pressAt(p.x, p.y)) return true;
+        if (viewOn() && inPicture(p.x, p.y)) { vetoPress(p.x, p.y); return true; }
+        return false;
     }
     void ccTouchMoved(cocos2d::CCTouch* t, cocos2d::CCEvent*) override {
-        if (t) dragTo(t->getLocation().x);
+        if (!t) return;
+        if (g_s.hvDrag) { vetoMove(t->getLocation().x, t->getLocation().y); return; }
+        dragTo(t->getLocation().x);
     }
     void ccTouchEnded(cocos2d::CCTouch* t, cocos2d::CCEvent*) override {
+        if (g_s.hvDrag) { vetoRelease(t ? t->getLocation().x : 0.f, t ? t->getLocation().y : 0.f, t == nullptr); return; }
         letGo(t ? t->getLocation().x : g_s.box.getMinX(), t == nullptr);
     }
-    void ccTouchCancelled(cocos2d::CCTouch*, cocos2d::CCEvent*) override { letGo(0.f, true); }
+    void ccTouchCancelled(cocos2d::CCTouch*, cocos2d::CCEvent*) override {
+        if (g_s.hvDrag) { vetoRelease(0.f, 0.f, true); return; }
+        letGo(0.f, true);
+    }
+    // the wheel: zoom around the pointer, inside the picture only (the game's own scrolling is left alone elsewhere)
+    bool scrollWheel(float y, float) override {
+        if (!viewOn()) return false;
+        const cocos2d::CCPoint m = geode::cocos::getMousePos();
+        if (!inPicture(m.x, m.y)) return false;
+        zoomAt(m.x, m.y, y > 0.f ? -1 : (y < 0.f ? 1 : 0));
+        return true;
+    }
 };
 
 // ------------------------------------------------------------------ one frame
@@ -983,7 +1140,36 @@ inline void update(cocos2d::CCNode* parent, bool show, std::initializer_list<int
         in.t = std::max(in.a, std::min(in.z, (long long)std::floor(g_s.clock.tick)));
         in.W = box.size.width;
         in.H = box.size.height;
+        if (viewOn()) {                                           // the person's view (zoom and move), and with cfg humanveto the boxes
+            const bool follow = keyHeld(Key::PanelFollow);
+            if (follow && !g_s.followKeyWas) { g_s.zoom = 1.f; g_s.freeView = false; g_s.cam.on = false; say("panel: back on the player"); }
+            g_s.followKeyWas = follow;
+            in.zoom = g_s.zoom;
+            in.freeView = g_s.freeView;
+            in.freeCx = g_s.freeCx;
+            in.freeCy = g_s.freeCy;
+            if (vetoOn()) {
+                refreshVetoBoxes();
+                in.humanBoxes = &g_s.humanBoxes;
+                in.phantomBoxes = &g_s.phantomBoxes;
+                if (g_s.hvDrag == 1) {
+                    in.dragBox = true;
+                    in.dragX0 = g_s.hvX0 - box.getMinX(); in.dragY0 = g_s.hvY0 - box.getMinY();
+                    in.dragX1 = g_s.hvX1 - box.getMinX(); in.dragY1 = g_s.hvY1 - box.getMinY();
+                }
+            }
+        }
         text = pg::buildFrame(S, in, g_s.cam);
+        if (vetoOn()) {
+            char vb[96];
+            snprintf(vb, sizeof(vb), "  veto: %zu mine, %zu loop's%s  zoom %.2gx%s", g_s.humanBoxes.size(), g_s.phantomBoxes.size(),
+                     keyHeld(Key::Veto) ? " [V]" : "", (double)g_s.zoom, g_s.freeView ? " [free]" : "");
+            text += vb;
+        } else if (viewOn() && (g_s.freeView || g_s.zoom != 1.f)) {
+            char vb[64];
+            snprintf(vb, sizeof(vb), "  zoom %.2gx%s", (double)g_s.zoom, g_s.freeView ? " [free]" : "");
+            text += vb;
+        }
         initSpeed();
         char st[64];
         snprintf(st, sizeof(st), "  %s %gx%s", modeName(), (double)WATCH_SPEEDS[g_s.speedIdx],

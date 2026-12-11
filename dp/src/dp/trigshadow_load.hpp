@@ -95,6 +95,7 @@ struct TrigLoadOpts {
     bool remapChain = false;     // run a Spawn with a group remap in the shadow's own chain (the keys handed down the call), instead of leaving its chain to the record
     bool areaEOut = false;       // run an Area Move that has a separate ease-out (areas.txt eOut = 1; eOutType / eOutRate / eOutBuf)
     bool random = false;         // model the trigger LCG (Random, Advanced Random and covered Spawn Delay Range); needs the level string (scale=)
+    bool particleNoDraw = false; // --shadowparticlenodraw: a Spawn Particle whose centre group draws nothing is not counted as a draw the shadow lacks
     bool randomPin = false;      // the first step's draws use the in-reset seed 0x48c67641 and the stream restarts at 0 after it (the mod's rngearly / rngfix); false = the whole stream from 0
     bool collision = false;      // run the collision blocks and the Collision triggers (collblocks.txt in the dump directory: uid,blockid of each collision block, object id 1816)
     std::string levelString;     // the level's string (a .lvl): the Sequence triggers' lists (keys 435..439) are read from it, matched to the dump's uids by place; "" = Sequences are not run
@@ -254,11 +255,42 @@ inline std::unordered_map<int, RandParams> parseRandoms(const TsLevelObjs& lvl, 
 }
 // Check that the dump accounts for the level string's trigger-LCG consumers before starting the stream.
 struct TriggerDrawInventory { size_t particles = 0, rangedSpawns = 0, follows = 0, randoms = 0, advancedRandoms = 0; };
-inline TriggerDrawInventory triggerDrawInventory(const TsLevelObjs& lvl) {
+// --shadowparticlenodraw: which Spawn Particles (3608) draw a number of the trigger LCG. EffectGameObject::triggerObject case 0xe18 (22091) calls GJBaseGameLayer::tryGetObject on its centre group (key 71, +0x5cc)
+// when that is above 0; tryGetObject (0x32c2b0) draws one number only when FUN_14032c200 finds no main object: no registered parent (an object with key 34 in a group registers for it) and not exactly one member,
+// and the group is not empty. Membership is the level string's own (key 57); a group the string leaves empty draws nothing.
+inline size_t drawingParticles(const TsLevelObjs& lvl) {
+    std::unordered_map<int, int> members, parents;
+    std::vector<int> centres;
+    for (const std::string& o : lvl.objs) {
+        if (o.compare(0, 2, "1,") != 0) continue;
+        const auto f = tsSplit(o, ',');
+        bool parent = false, particle = false; int centre = 0; std::string groups;
+        for (size_t i = 0; i + 1 < f.size(); i += 2) {
+            if (f[i] == "1") particle = f[i + 1] == "3608";
+            else if (f[i] == "34") parent = f[i + 1] == "1";
+            else if (f[i] == "57") groups = f[i + 1];
+            else if (f[i] == "71") centre = std::atoi(f[i + 1].c_str());
+        }
+        for (const std::string& g : tsSplit(groups, '.')) { const int gi = std::atoi(g.c_str()); if (gi > 0) { ++members[gi]; if (parent) ++parents[gi]; } }
+        if (particle) centres.push_back(centre);
+    }
+    size_t n = 0;
+    for (int c : centres) {
+        if (c < 1) continue;
+        const auto m = members.find(c);
+        if (m == members.end() || m->second == 0) continue;   // an empty group: no draw
+        const auto p = parents.find(c);
+        if (p != parents.end() && p->second > 0) continue;    // a registered parent answers
+        if (m->second == 1) continue;                         // exactly one member answers
+        ++n;
+    }
+    return n;
+}
+inline TriggerDrawInventory triggerDrawInventory(const TsLevelObjs& lvl, bool particleNoDraw = false) {
     TriggerDrawInventory n;
     if (!lvl.ok) return n;
     for (const std::string& o : lvl.objs) {
-        if (o.compare(0, 7, "1,3608,") == 0) { ++n.particles; continue; }
+        if (o.compare(0, 7, "1,3608,") == 0) { if (!particleNoDraw) ++n.particles; continue; }
         if (o.compare(0, 7, "1,3016,") == 0) { ++n.follows; continue; }
         if (o.compare(0, 7, "1,1912,") == 0) { ++n.randoms; continue; }
         if (o.compare(0, 7, "1,2068,") == 0) { ++n.advancedRandoms; continue; }
@@ -266,6 +298,7 @@ inline TriggerDrawInventory triggerDrawInventory(const TsLevelObjs& lvl) {
         const auto f = tsSplit(o, ',');
         for (size_t i = 0; i + 1 < f.size(); i += 2) if (f[i] == "556" && std::strtof(f[i + 1].c_str(), nullptr) != 0.f) { ++n.rangedSpawns; break; }
     }
+    if (particleNoDraw) n.particles = drawingParticles(lvl);
     return n;
 }
 struct SclParams { double sx = 1.0, sy = 1.0, skx = 0.0, sky = 0.0; bool divX = false, divY = false, onlyMove = false, relScale = false, relRot = false; };
@@ -383,7 +416,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
     const TsLines objrectsFile = tsReadLines(ref + "/objrects.txt");   // read once: every pass below (and the parsers of the level string) reads these lines
     TsLevelObjs levelObjs; bool levelObjsRead = false;
     auto lvlObjs = [&]() -> const TsLevelObjs& { if (!levelObjsRead) { levelObjs = tsReadLevelObjs(o.levelString); levelObjsRead = true; } return levelObjs; };
-    const TriggerDrawInventory drawInventory = o.levelString.empty() ? TriggerDrawInventory{} : triggerDrawInventory(lvlObjs());
+    const TriggerDrawInventory drawInventory = o.levelString.empty() ? TriggerDrawInventory{} : triggerDrawInventory(lvlObjs(), o.particleNoDraw);
     size_t dumpedRanges = 0;
     std::unordered_map<int, long long> rankOf;   // a line of objgroups.txt = the level's own object order
     {
@@ -1007,6 +1040,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
         bool ok = true;
         // the Rotate Gameplay triggers' channel switches (rotgameplay.txt: swarm = m_changeChannel, swch = m_targetChannelID); with the file the 2.2 trigger channels are run
         std::map<int, std::tuple<int, int, int>> rgSw;   // uid -> (m_changeChannel, m_targetChannelID, m_channelOnly)
+        std::map<int, int> rgOrd;   // uid -> m_ordValue (--shadowrgord)
         if (!noChannels) {
             std::ifstream rf(ref + "/rotgameplay.txt");
             if (rf) {
@@ -1019,6 +1053,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
                     S.setChannelModel(true);
                     while (std::getline(rf, rl)) {
                         const auto c = tsSplit(tsTrim(rl), ',');
+                        if (rc.count("ord") && (int)c.size() > rc["ord"] && (int)c.size() > rc["uid"]) rgOrd[std::atoi(c[(size_t)rc["uid"]].c_str())] = std::atoi(c[(size_t)rc["ord"]].c_str());
                         if ((int)c.size() <= rc["swch"] || c[(size_t)rc["swarm"]] == "-") continue;
                         rgSw[std::atoi(c[(size_t)rc["uid"]].c_str())] = std::make_tuple(std::atoi(c[(size_t)rc["swarm"]].c_str()), std::atoi(c[(size_t)rc["swch"]].c_str()), std::atoi(c[(size_t)rc["chanOnly"]].c_str()));
                     }
@@ -1068,6 +1103,17 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
                     S.addTrigger(b); ++nBlockers; continue;
                 }
             }
+            if (oid == 1932 && g_pcSpawn && col.count("pcctl")) {   // --pcspawn: a Stop Jump Player Control for player 1 that a Spawn chain starts
+                const int pc = (int)c.size() > col["pcctl"] ? std::atoi(c[(size_t)col["pcctl"]].c_str()) : 0;
+                const bool p1 = (pc & 16) != 0 || (pc & 32) == 0;
+                if ((pc & 1) && p1 && std::atoi(c[(size_t)col["spawn"]].c_str()) == 1 && std::atoi(c[(size_t)col["touch"]].c_str()) == 0 && std::atoi(c[(size_t)col["chan"]].c_str()) == 0) {
+                    TrigDef t; t.id = 1932; t.pcOk = true;
+                    t.uid = std::atoi(c[(size_t)col["uid"]].c_str()); t.cx = std::atof(c[(size_t)col["cx"]].c_str()); t.cy = col.count("cy") ? std::atof(c[(size_t)col["cy"]].c_str()) : 0.0;
+                    t.spawn = 1; t.touch = 0; t.chan = 0; t.tw = std::atof(c[(size_t)col["tw"]].c_str());
+                    S.addTrigger(t);
+                    continue;
+                }
+            }
             if (oid != 1935 && oid != 1612 && oid != 1613 && oid != 2899 && oid != 2900 && oid != 2066 && oid != 3022) continue;
             if (oid == 2900 && !S.channelModel()) continue;
             TrigDef t;
@@ -1093,6 +1139,7 @@ inline TrigLoadResult loadTrigShadow(TrigShadow& S, const TrigLoadOpts& o, const
             t.spawn = std::atoi(c[(size_t)col["spawn"]].c_str());
             t.chan = std::atoi(c[(size_t)col["chan"]].c_str());
             t.tw = std::atof(c[(size_t)col["tw"]].c_str());
+            if (g_shadowRgOrd && (oid == 2900 || oid == 2899)) { const auto oi = rgOrd.find(t.uid); if (oi != rgOrd.end()) t.ord = oi->second; }
             S.addTrigger(t);
         }
     }

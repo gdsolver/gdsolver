@@ -56,7 +56,7 @@ Each of these nine was solved cold, the way any level is — the play button,
 **Solve**, and nothing else: no seeds, no previous solution, no hints, nothing but
 the level. The videos were recorded on the builds that were current at the time
 (v0.5.0 to v0.8.0). The v0.7.0 build cleared the first six; the v0.8.0 release
-candidate cleared all nine, and so did the v0.9.0 one.
+candidate cleared all nine, and so did the v0.9.0 and v0.10.0 ones.
 
 These are other people's levels, solved by a bot. A solution is a TAS, not a
 completion: while the mod drives nothing is recorded, and its replays are marked as
@@ -100,12 +100,13 @@ Those levels are also the supported set — see [What's next](#whats-next) for
 where custom levels and platformer mode stand.
 
 The per-level results — repairs and times for the 22 official levels, with and without
-coins, and how they compare with v0.8.0 — are in [docs/RESULTS.md](docs/RESULTS.md).
+coins, and how they compare with v0.9.0 — are in [docs/RESULTS.md](docs/RESULTS.md).
+
+**v0.10.0, reference values** (the release candidate, cold; the 22 official levels in one game session, the 17 spin-off levels in one, the six of them that have coins in another; the tables are in [docs/RESULTS.md](docs/RESULTS.md)): all 22 official levels clear, in 21 repairs in all with every coin and 14 for the end of the level alone, the same as v0.9.0. The 17 spin-off levels clear in 13 repairs for the end of the level alone (v0.9.0: 23), and the six that have coins in 26 with every coin (52). The 129 custom levels were not measured again for v0.10.0, so the v0.9.0 values below stand for them.
 
 **v0.9.0, reference values** (the release candidate, cold; the 22 official levels in one game session, the custom levels one level per game start): the 22 official levels clear in 21 repairs in all with every coin (v0.8.0: 23) and 14 for the end of the level alone (v0.8.1: 15); the 17 spin-off levels clear in 23 repairs for the end of the level alone (v0.8.0: 13), and the six that have coins in 52 with every coin (20); of the 129 Daily, Weekly and Event levels, 106 clear (Daily 50 of 50, Weekly 36 of 50, Event 20 of 29), in one measurement on one build with one limit of 5,400 s per level ([docs/CUSTOM_LEVELS.md](docs/CUSTOM_LEVELS.md)).
 
-**v0.8.0, reference values** (the release candidate, cold, measured on the lab machine with the package built there; the full tables are in
-[docs/RESULTS.md](docs/RESULTS.md)): the 22 official levels clear in 23 repairs in all with every coin (v0.7.0: 27) and 15 for the end of the
+**v0.8.0, reference values** (the release candidate, cold, measured on the measuring machine with the package built there): the 22 official levels clear in 23 repairs in all with every coin (v0.7.0: 27) and 15 for the end of the
 level alone (17); the 17 spin-off levels clear in 13 repairs for the end of the level alone (37), and the six that have coins in 20 with every coin (59); of the 129 Daily, Weekly and Event
 levels, 90 clear by two measurements put together (82 in the re-measurement of 2026-11-23, 1,200 s each; 8 more
 in later individual re-runs on rc2, 1,901 s each, a longer limit because they ran on a slower machine than the re-measurement; [docs/CUSTOM_LEVELS.md](docs/CUSTOM_LEVELS.md)).
@@ -266,6 +267,8 @@ Safety is unaffected either way — the record gate asks whether an automated se
 mode is running.
 
 ## Installing
+
+Since v0.10.0 the mod can update itself, on Windows and on Android: the play menu has a small refresh icon beside the settings gear, and an **Update** button when a newer release exists (setting *Check for updates*; nothing is downloaded or replaced without pressing it, and the file is checked against the release's SHA-256 first). v0.9.0 and earlier have no in-game update, so install from them by hand as below.
 
 Grab **[`gdsolver.solver.geode` from the latest release](https://github.com/gdsolver/gdsolver/releases/latest)**
 and drop it into Geometry Dash's `geode/mods/` folder, then start the game — the

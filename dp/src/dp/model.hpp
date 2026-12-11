@@ -1,5 +1,6 @@
 #pragma once
 #include "dp/fixup.hpp"
+#include "dp/reach.hpp"
 #include "dp/shadow_step.hpp"
 
 #include <array>
@@ -191,7 +192,6 @@ inline void prepareGroup(ModelWorld& w, FrameSlices& FS, GroupEnv& e, int gframe
                          double x, double xPrev, float dxUsed, double wLo, double wHi,
                          long long t, const GroupOpts& opts = GroupOpts{}) {
     PpPrepClock ppPrepClock;   // --phaseprof: this call's own seconds (progress.hpp)
-    if (g_lockXTick) { t_lockBuild = ++g_lockBuildNo; t_lockLayer = t; }   // dynamics.hpp AutoTrig::lockRead
     Level& L = w.L;
     if (g_shadowStepModes) e.sgen = g_shadowGroupGen.fetch_add(1, std::memory_order_relaxed) + 1;   // --shadowstep: the shadow re-reads the movers (shadow_step.hpp)
     e.w = &w;
@@ -225,7 +225,8 @@ inline void prepareGroup(ModelWorld& w, FrameSlices& FS, GroupEnv& e, int gframe
         if (D.fireSink && !gpDone) D.fireSink->all.store(true, std::memory_order_relaxed);
     }
     LG.dyn.seek((int)t, true);   // (applyTriggers follows below: see Dynamics::seek)
-    seekOtherFrames(&LG, (int)t);   // --rotpretap only; serial here, before the workers
+    if (g_rotPreTapLazy && !(g_rotQueue && !g_rotQ.empty())) { if (rotNearGroup(gframe, x, xPrev, wLo, wHi)) seekOtherFrames(&LG, (int)t, true); }
+    else seekOtherFrames(&LG, (int)t);   // --rotpretap only; serial here, before the workers
     ppSubMark(4); ppPrepClock.mark(4);   // --phaseprof's sub-buckets (progress.hpp)
     // ...and then the doors this group has (or has not) opened. Must come
     // after seek and before any window is built. `gFire` is the LATEST
@@ -331,7 +332,7 @@ inline void prepareGroup(ModelWorld& w, FrameSlices& FS, GroupEnv& e, int gframe
         // 76 px past the Tap at x 37,200, kept the rig's spikes out in GD (its recording: the Toggle that
         // brings them in never fired), and the model's Tap was no longer in this list.
         const bool standing =
-            ((T.id == 1611 || T.id == 3620) && T.count >= 0 && !T.tap) || (g_tapDisarm && T.tap);
+            ((T.id == 1611 || T.id == 3620) && T.count >= 0 && !T.tap) || (T.tap);
         // ...and an Item Compare is not ahead either: nothing about it is a
         // place, and in a turned frame its x is not even on this axis.
         const bool anywhere = T.id == 3620 && T.count >= 0;
@@ -569,7 +570,7 @@ inline State rollout(ModelWorld& w, const State& start, long long t0,
                 if (A.fireT >= 0) continue;
                 if (xPrev < A.cx) break;   // sorted by cx
                 A.fireT = (int)(t - 1) + A.delay;
-                A.fireX = A.lockLastX = xPrev; A.lockTick = -1;
+                A.fireX = A.lockLastX = xPrev;
                 std::printf("witnessauto: uid %d x=%.0f crossed at t=%lld, effect t=%d\n", A.uid,
                             A.cx, t - 1, A.fireT);
             }
@@ -659,9 +660,9 @@ inline void fireAutoTriggers(const std::vector<State>& frontier, long long t) {
             for (const State& s : frontier) {
                 if ((int)s.rotChan != A.chan) continue;
                 const double px = progressOf(s).x;
-                // --autotrigframe (dynamics.hpp): the trigger's coordinate along the travel axis of the state's frame
+                // (dynamics.hpp, the channel's travel axis) the trigger's coordinate along the travel axis of the state's frame
                 double ucx = A.cx;
-                if (g_autoTrigFrame && (int)s.frame != 0) { double v; toFrame((int)s.frame, A.cx, A.cy, ucx, v); }
+                if ((int)s.frame != 0) { double v; toFrame((int)s.frame, A.cx, A.cy, ucx, v); }
                 if (s.rev ? (px > ucx) : (px < ucx)) continue;
                 if (!any || (s.rev ? px < xl : px > xl)) xl = px;
                 any = true;
@@ -674,7 +675,7 @@ inline void fireAutoTriggers(const std::vector<State>& frontier, long long t) {
         // `frontier` holds states at t-1, so the crossing is t-1 and the effect lands `delay`
         // ticks later.
         A.fireT = (int)(t - 1) + A.delay;
-        A.fireX = A.lockLastX = xl; A.lockTick = -1;
+        A.fireX = A.lockLastX = xl;
         // --autoown: the most ticks a state still behind it needs to reach it at its own speed (dynamics.hpp).
         A.fireSpreadT = 0;
         for (const State& s : frontier) {

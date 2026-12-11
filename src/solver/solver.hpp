@@ -272,6 +272,13 @@ inline std::vector<TickInfo> g_log;       // per-tick recording of the current a
 
 // Largest object x in the level (computed in buildPois).
 inline float g_levelMaxX = 0;
+// cfg slicedrop: the largest x of the objects the layer's copy does not build. The placeholder copy holds them, and the layer's largest x (the
+// horizon is that + 2000) is theirs if they lie past every built object; 0 outside a slicedrop copy.
+inline float g_dropMaxX = 0;
+// ...and the objgroups.txt rows (uid, then the groups as that file writes them) of the ones with groups: the placeholder copy lists them as members, and dp
+// reads group members from that file (byGroup: the chain of a touch box, the groups a shadow can supply). The uid is the level's for the copy of the whole
+// level, a number past every real uid for a stage piece.
+inline std::vector<std::pair<int, std::string>> g_dropGroupRows;
 // The true goal x = position of GJBaseGameLayer::m_endPortal. On levels whose
 // ending runs backwards the goal is far short of the last object. 0 = not
 // obtained (fallback is levelMaxX)
@@ -867,7 +874,67 @@ inline void writeStopDump(GJBaseGameLayer* l) {
     }
 #endif
 }
-// (cfg trigext=1) writes trigext.txt once per layer: the trigger objects triggers.txt does not carry (it lists only those with a target group) and the fields it lacks.
+// (the run's dp arguments hold --keyframes) writes keyframes.txt once per layer: for every Keyframe Animate trigger (3033), the entries of the group command GJEffectManager::createKeyframeCommand builds from
+// its keyframe points -- asked of the game itself, as GJBaseGameLayer::playKeyframeAnimation (0x217bc0) asks it, but with the command made temporary (createKeyframeCommand's `temporary` argument: the
+// command is taken from the temporary pool and nothing is registered with the effect manager). The shadow reads the table with `--keyframes @DATA@/keyframes.txt` (dp trigshadow.hpp KfTrig). Rows:
+// `trig,idx,n,duration,easing,rate,refOnly,spawnGroup,spawnDelay,proximity,spawned,curve,curveLength,refRunDuration,timeMode,pdx,pdy,scaleX,scaleY,rotation,cmdDuration` (the columns of the kfsegs.csv
+// the game's own run wrote, which the table was checked against). A trigger whose keyframe group holds points of more than one animation makes one command per animation, in the order the animations first appear in the group; each is a table of its own (`anim` = the animation id).
+// Windows 2.209 only; elsewhere the file holds the header alone.
+inline void writeKeyframes(GJBaseGameLayer* l) {
+    static GJBaseGameLayer* s_done = nullptr;
+    if (s_done == l) return;
+    s_done = l;
+    std::ofstream kf(std::string(DATA_DIR) + "/keyframes.txt", std::ios::trunc);
+    kf << "trig,anim,idx,n,duration,easing,rate,refOnly,spawnGroup,spawnDelay,proximity,spawned,curve,curveLength,refRunDuration,timeMode,pdx,pdy,scaleX,scaleY,rotation,cmdDuration\n";
+#if defined(GEODE_IS_WINDOWS) && GEODE_COMP_GD_VERSION >= 22090
+    auto* em = l->m_effectManager;
+    if (!em || !l->m_keyframeGroups || !l->m_objects) return;
+    kf.precision(10);
+    int tables = 0, skipped = 0, skipNoPoints = 0, skipNoArr = 0, skipNoCmd = 0, seen3033 = 0;   // (why a trigger is left out: the log line below counts them)
+    for (auto* obj : CCArrayExt<GameObject*>(l->m_objects)) {
+        if (!obj || obj->m_objectID != 3033) continue;
+        ++seen3033;
+        auto* t = geode::cast::typeinfo_cast<KeyframeAnimTriggerObject*>(obj);
+        if (!t) continue;
+        auto* grp = l->getGroup(t->m_animationID);
+        std::vector<int> anims;   // the animation ids of the keyframe points of the trigger's keyframe group, in the order they first appear
+        int targetFromPoint = 0;
+        if (grp)
+            for (auto* p : CCArrayExt<GameObject*>(grp)) {
+                if (!p || p->m_objectID != 3032) continue;
+                if (auto* k = geode::cast::typeinfo_cast<KeyframeGameObject*>(p)) {
+                    if (std::find(anims.begin(), anims.end(), k->m_keyframeGroup) == anims.end()) anims.push_back(k->m_keyframeGroup);
+                    if (!targetFromPoint) targetFromPoint = k->m_targetGroupID;
+                }
+            }
+        if (anims.empty()) { ++skipped; ++skipNoPoints; if (skipNoPoints <= 4) log::info("keyframes: trigger uid {} (animation group {}, target {}) has no keyframe point in its group ({} members)", t->m_uniqueID, t->m_animationID, t->m_targetGroupID, grp ? (int)grp->count() : -1); continue; }
+        bool allOk = true;
+        std::ostringstream rows;
+        rows.precision(10);
+        for (const int anim : anims) {
+            auto* arr = static_cast<cocos2d::CCArray*>(l->m_keyframeGroups->objectForKey(anim));
+            if (!arr) { allOk = false; ++skipNoArr; if (skipNoArr <= 4) log::info("keyframes: trigger uid {}: the game holds no keyframe array for animation {}", t->m_uniqueID, anim); break; }
+            const int target = t->m_targetGroupID ? t->m_targetGroupID : targetFromPoint;
+            GameObject* center = l->tryGetMainObject(t->m_centerGroupID);
+            auto* cmd = em->createKeyframeCommand(target, arr, center, t->m_uniqueID, t->m_controlID, true, t->m_positionXMod, t->m_positionYMod, t->m_rotationMod, t->m_scaleXMod, t->m_scaleYMod, t->m_timeMod, std::vector<int>());
+            if (!cmd) { allOk = false; ++skipNoCmd; if (skipNoCmd <= 4) log::info("keyframes: trigger uid {}: createKeyframeCommand made no command for animation {}", t->m_uniqueID, anim); break; }
+            int idx = 0;
+            const int n = (int)cmd->m_keyframes.size();
+            for (const auto& k : cmd->m_keyframes) {
+                rows << t->m_uniqueID << ',' << anim << ',' << idx << ',' << n << ',' << k.m_duration << ',' << k.m_easingType << ',' << k.m_easingRate << ',' << (int)k.m_refOnly << ',' << k.m_spawnGroup << ',' << k.m_spawnDelay << ','
+                     << (int)k.m_proximity << ',' << (int)k.m_spawned << ',' << (int)k.m_curve << ',' << k.m_curveLength << ',' << k.m_refRunDuration << ',' << k.m_timeMode << ','
+                     << k.m_positionDelta.x << ',' << k.m_positionDelta.y << ',' << k.m_scaleX << ',' << k.m_scaleY << ',' << k.m_rotation << ',' << cmd->m_duration << '\n';
+                ++idx;
+            }
+        }
+        if (!allOk) { ++skipped; continue; }   // a trigger the game made no command for in full is written not at all (the shadow does not run it)
+        kf << rows.str();
+        ++tables;
+    }
+    em->resetTempGroupCommands(false);
+    log::info("keyframes: {} table(s) written, {} Keyframe Animate trigger(s) left out ({} of {} seen: {} with no keyframe point in the group, {} with no array, {} with no command)", tables, skipped, skipped, seen3033, skipNoPoints, skipNoArr, skipNoCmd);
+#endif
+}// (cfg trigext=1) writes trigext.txt once per layer: the trigger objects triggers.txt does not carry (it lists only those with a target group) and the fields it lacks.
 // A row per object with GameObject::m_isTrigger set: `uid,id,cx,cy,ord,chan,spawn,touch,target,center,tp1,tp2,mva,ctr,item1,item2,i1mode,i2mode,tgtmode,mod1,mod2,res1,res2,res3,tol,rnd1,rnd2,sgn1,sgn2,actgrp`.
 //  - ord / chan / spawn / touch: the crossing array's inputs (m_ordValue, m_channelValue, m_isSpawnTriggered, m_isTouchTriggered), for every trigger object -- a trigger the dump omits (Color 899, Static
 //    Camera 2923, Item Compare 3620 ...) still holds the array back when the player has not reached it.
@@ -1234,6 +1301,7 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
         g_levelMaxX = std::max(g_levelMaxX, obj->getPositionX());
         if (obj->m_objectID == 3600) ++g_endTriggers;
     }
+    g_levelMaxX = std::max(g_levelMaxX, g_dropMaxX);
     if (g_endTriggers > 0) {
         char eb[128];
         snprintf(eb, sizeof(eb), "endtrigger: %d End trigger(s) (id 3600) in the level - GD can "
@@ -1775,6 +1843,7 @@ inline void buildPois(GJBaseGameLayer* l, bool obbNoLatch = false, bool areaTarg
             }
             ++nTrig;
         }
+        for (const auto& gr : g_dropGroupRows) { gf << gr.first << ' ' << gr.second << "\n"; ++nGrp; }
         if (hasOrderedSpawn) {
             // GD Win 2.2091 sortGroups (0x32bf80) qsorts selected group arrays by int(getPosition().x).
             // Record the actual array order, including ties and groups reached through remaps.

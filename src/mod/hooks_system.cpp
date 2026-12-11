@@ -133,6 +133,8 @@ class $modify(FMODAudioEngine) {
                         + std::string(path.c_str()));
     }
     void playMusic(std::string path, bool shouldLoop, float fadeInTime, int channel) {
+        audio::g_practiceSong = std::string(path.c_str()).find("StayInsideMe") != std::string::npos;   // the game's practice music (T290)
+        if (g_t285) log::info("T290 audio call: playMusic {} loop={} silent={} muted={}", std::string(path.c_str()), shouldLoop, audio::silent(), audio::effectsMuted());
         if (audio::silent()) { notedBlocked("music", path); return; }
         // A seek restarts the level, and the restart starts the song from the top. Hold the call
         // instead of making it; audio::sync plays it when the seek lands, seeked to where the
@@ -153,6 +155,8 @@ class $modify(FMODAudioEngine) {
     // the same contract the originals have, and outside a driven session both gates are false, so
     // ordinary play is untouched.
     void loadAndPlayMusic(std::string path, unsigned int time, int musicID) {
+        audio::g_practiceSong = std::string(path.c_str()).find("StayInsideMe") != std::string::npos;   // (T290)
+        if (g_t285) log::info("T290 audio call: loadAndPlayMusic {} t={} silent={} muted={}", std::string(path.c_str()), time, audio::silent(), audio::effectsMuted());
         if (audio::silent() || audio::effectsMuted()) {
             if (audio::effectsMuted()) audio::noteSeekMusic("loadAndPlayMusic refused", path);
             notedBlocked("loadAndPlayMusic", path);
@@ -164,6 +168,8 @@ class $modify(FMODAudioEngine) {
     void queueStartMusic(std::string path, float pitch, float unk, float volume, bool loop,
                          int start, int end, int fadeIn, int fadeOut, int musicID, bool p10,
                          int channelID, bool noPrepare, bool dontReset) {
+        audio::g_practiceSong = std::string(path.c_str()).find("StayInsideMe") != std::string::npos;   // (T290)
+        if (g_t285) log::info("T290 audio call: queueStartMusic {} start={} silent={} muted={}", std::string(path.c_str()), start, audio::silent(), audio::effectsMuted());
         if (audio::silent() || audio::effectsMuted()) {
             if (audio::effectsMuted()) audio::noteSeekMusic("queueStartMusic refused", path);
             notedBlocked("queueStartMusic", path);
@@ -191,7 +197,17 @@ class $modify(FMODAudioEngine) {
     // with a worker's save took 59 s (the Steam game's 59.5 s). The search plays nothing -- the
     // screen and the sound are off -- so while it runs the seek is skipped. Nothing physical
     // reads the song position.
+    // (T290, cfg testtiming) the game's other music calls, passed through untouched, so a restore's way through the engine can be read: what GD asks for when a death is undone.
+    void stopAllMusic(bool clear) {
+        if (g_t285) log::info("T290 audio call: stopAllMusic clear={}", clear);
+        FMODAudioEngine::stopAllMusic(clear);
+    }
+    void resumeAllMusic() {
+        if (g_t285) log::info("T290 audio call: resumeAllMusic");
+        FMODAudioEngine::resumeAllMusic();
+    }
     void setMusicTimeMS(unsigned int time, bool dontWait, int musicID) {
+        if (g_t285) log::info("T290 audio call: setMusicTimeMS {} dontWait={} id={} (secsearching {})", time, dontWait, musicID, (int)secsolve::g_active);
         if (secsolve::g_active) { ++g_secSongSeeksSkipped; return; }
         FMODAudioEngine::setMusicTimeMS(time, dontWait, musicID);
     }
@@ -223,8 +239,11 @@ class $modify(FMODAudioEngine) {
 // = the whole main loop stops (blocking pauseGame alone is not enough).
 // During an automated session the backgrounding itself is ignored. Outside a session it
 // passes through untouched
+// Windows only. On Android the exported AppDelegate::applicationWillResignActive (libcocos2dcpp.so 2.2091, 0x6e6c08) is a 4-byte function and pauseSound starts 8 bytes behind it: a hook's 16-byte jump
+// overwrites the start of pauseSound, which the game runs when the app goes to the background (SIGILL at pauseSound+4). A phone has no worker whose window loses the focus, so neither focus hook is installed there.
 class $modify(AppDelegate) {
     GDSOLVER_HOOK_GUARD()
+#ifdef GEODE_IS_WINDOWS
     void applicationDidEnterBackground() {
         if (g_started && !g_sessionOver) {
             ++g_bgBlocked;
@@ -245,6 +264,7 @@ class $modify(AppDelegate) {
         }
         AppDelegate::applicationWillResignActive();
     }
+#endif
     // The mod holds the engine's volume at zero while it is driving quietly (audio::hushVolumes),
     // and gives it back when the session ends. If the app goes away first -- a crash, an exit
     // mid-solve -- it has to be given back here, or the player's next launch is silent for a

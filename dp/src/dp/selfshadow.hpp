@@ -226,6 +226,15 @@ public:
             }
     }
 
+    // --pcspawn: what GJBaseGameLayer::activatePlayerControlTrigger (0x31eac0) does to player 1 for a Stop Jump, on the image: nothing while the controls are disabled (+0xa33); else the button latch H / S
+    // (+0x98d / +0x98e) goes to 0, +0x9a4 is set, and a dash is stopped (PlayerObject::stopDashing 0x4f4850). (The branch also calls FUN_1404fec10 when H was set: a streak call, not byte work the model keeps.)
+    void pcStopJump() {
+        Mem& P = img;
+        if (P.u8(0xa33) != 0) return;
+        P.u8(0x98d, 0); P.u8(0x98e, 0); P.u8(0x9a4, 1);
+        if (P.u8(0x9ec)) { Ctx ct(P); ct.L = L; ct.objs = world; ct.dashRot = &dashRot; upd::stopDashing(ct); dashOn = false; }
+    }
+
     void setSpeed(float s) { pendingSpeed = s; speedDirty = true; }
     // A segment that starts mid-level does not know which portals the player has already passed (the once-per-attempt memory is not in the image): the non-solid objects entirely behind the
     // player count as seen, those it overlaps now as the last tick's overlaps.
@@ -236,6 +245,7 @@ public:
     // --shadowturnedever: the world x of the rotation trigger that turned the frame the body is in (0 = not a turned frame, or not known); set by the caller before seedMemory(). In a turned frame the body travels along y and
     // its x is the jump axis: "left of the body" says nothing about what it has passed, but what lies left of where the frame turned was passed before the turn.
     float seedTurnX = 0.0f;
+    int seedChan = 0;   // --objchangate: the layer's swarm channel (State::rotChan) the body is seeded in; set by the caller before seedMemory()
     void seedMemory(bool teleportedAfterPass = false) {
         ever.clear(); gate.clear();
         everRule.on = false;   // (this fills ever whole)
@@ -257,6 +267,7 @@ public:
             if (o.rx + o.rw < rx) { if (seedTurnX <= 0.0f || o.rx + o.rw < seedTurnX) ever.insert(o.uid); continue; }   // (--shadowturnedever: in a turned frame only what lies before the turn counts as passed)
             const bool now = o.rx <= rx + rw && rx <= o.rx + o.rw && o.ry <= ry + rh && ry <= o.ry + o.rh;
             if (!now) continue;
+            if (g_objChanGate && seedChan != 0 && o.chan != 0 && o.chan != seedChan) continue;   // --objchangate: the pass skipped it by channel, so it has not touched it (the layer' channel of the step the body is seeded from: State::rotChan)
             if (teleportedAfterPass) continue;
             // a rotated portal / pad / orb is touched only where the oriented boxes overlap as well (collisionCheckObjects asks them after the rect): the bounding box alone says "seen" a step too early
             const bool oriented = o.radius <= 0.0f && objRotatedBox(o);
